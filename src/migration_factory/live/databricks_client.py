@@ -224,10 +224,26 @@ class LiveDatabricksClient:
             return False, str(exc)
 
     def list_lakeview_dashboards(self) -> list[dict[str, Any]]:
-        resp = httpx.get(f"https://{self.host}/api/2.0/lakeview/dashboards", headers=self._headers(), timeout=20.0)
-        if resp.status_code != 200:
-            return []
-        return resp.json().get("dashboards") or []
+        out: list[dict[str, Any]] = []
+        token: str | None = None
+        for _ in range(20):
+            params: dict[str, Any] = {"page_size": 100}
+            if token:
+                params["page_token"] = token
+            resp = httpx.get(
+                f"https://{self.host}/api/2.0/lakeview/dashboards",
+                headers=self._headers(),
+                params=params,
+                timeout=20.0,
+            )
+            if resp.status_code != 200:
+                break
+            body = resp.json() or {}
+            out.extend(body.get("dashboards") or [])
+            token = body.get("next_page_token")
+            if not token:
+                break
+        return out
 
     def get_lakeview_dashboard(self, dashboard_id: str) -> dict[str, Any] | None:
         resp = httpx.get(
@@ -304,15 +320,117 @@ class LiveDatabricksClient:
         except Exception:
             return []
 
+    def list_schema_table_columns(self, catalog: str, schema: str) -> dict[str, list[tuple[str, str]]]:
+        """
+        Fast bulk fetch of `{table_name: [(col_name, data_type_upper), ...]}` for a Unity Catalog schema.
+        Uses UC REST API `columns` directly when available (1 HTTP call), falling back to parallel
+        SQL `DESCRIBE TABLE` only for tables without inline column metadata.
+        """
+        tables = self.list_tables(catalog, schema)
+        result: dict[str, list[tuple[str, str]]] = {}
+        missing_col_tables: list[str] = []
+        for t in tables:
+            tname = str(t.get("name") or "").strip()
+            if not tname:
+                continue
+            raw_cols = t.get("columns") or []
+            if raw_cols:
+                cols_parsed: list[tuple[str, str]] = []
+                for c in raw_cols:
+                    cname = str(c.get("name") or "").strip()
+                    if not cname:
+                        continue
+                    dtype = str(c.get("type_name") or c.get("type_text") or "STRING").upper()
+                    cols_parsed.append((cname, dtype))
+                result[tname] = cols_parsed
+            else:
+                result[tname] = []
+                missing_col_tables.append(tname)
+
+        if missing_col_tables:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _desc(tn: str) -> tuple[str, list[tuple[str, str]]]:
+                try:
+                    hp = self._resolve_warehouse_http_path()
+                    rows = self.execute_sql(hp, f"DESCRIBE TABLE {_quote_id(catalog)}.{_quote_id(schema)}.{_quote_id(tn)}")
+                    parsed: list[tuple[str, str]] = []
+                    for r in rows:
+                        cn = str(r.get("col_name") or "").strip()
+                        dt = str(r.get("data_type") or "STRING").strip().upper()
+                        if not cn or cn.startswith("#"):
+                            break
+                        parsed.append((cn, dt))
+                    return tn, parsed
+                except Exception:
+                    return tn, []
+
+            with ThreadPoolExecutor(max_workers=min(6, len(missing_col_tables))) as pool:
+                for tn, parsed in pool.map(_desc, missing_col_tables):
+                    result[tn] = parsed
+
+        return result
+
+    def list_catalog_table_columns(self, catalog: str) -> dict[str, dict[str, list[tuple[str, str]]]]:
+        """
+        Scans all accessible schemas in a Unity Catalog catalog in parallel and returns
+        `{schema_name: {table_name: [(col_name, data_type_upper), ...]}}`.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        schemas = [s["value"] for s in self.list_schemas(catalog) if s.get("value")]
+        out: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        if not schemas:
+            return out
+
+        def _scan_schema(sch: str) -> tuple[str, dict[str, list[tuple[str, str]]]]:
+            try:
+                return sch, self.list_schema_table_columns(catalog, sch)
+            except Exception:
+                return sch, {}
+
+        with ThreadPoolExecutor(max_workers=min(6, len(schemas))) as pool:
+            for sch, tbl_cols in pool.map(_scan_schema, schemas):
+                out[sch] = tbl_cols
+        return out
+
     def show_create_object(self, fqn: str) -> str | None:
+        hp = self._resolve_warehouse_http_path()
         try:
-            hp = self._resolve_warehouse_http_path()
             rows = self.execute_sql(hp, f"SHOW CREATE TABLE {fqn}")
             if rows:
                 return str(next(iter(rows[0].values())))
         except Exception:
             pass
+        # Fallback for Unity Catalog METRIC_VIEW objects (reconstruct WITH METRICS LANGUAGE YAML DDL)
+        try:
+            desc_rows = self.execute_sql(hp, f"DESCRIBE TABLE EXTENDED {fqn}")
+            is_mv = False
+            view_text = ""
+            for r in desc_rows:
+                cname = str(r.get("col_name") or "").strip().lower()
+                dtype = str(r.get("data_type") or "")
+                if cname == "type" and "metric_view" in dtype.lower():
+                    is_mv = True
+                elif cname == "view text" and dtype.strip():
+                    view_text = dtype
+            if is_mv and view_text:
+                return f"CREATE OR REPLACE VIEW {fqn}\nWITH METRICS\nLANGUAGE YAML\nAS $$\n{view_text.rstrip()}\n$$"
+        except Exception:
+            pass
         return None
+
+    def deploy_metric_view(self, ddl_sql: str, warehouse_http_path: str = "") -> tuple[bool, str]:
+        """Executes `CREATE OR REPLACE VIEW ... WITH METRICS LANGUAGE YAML` against Databricks SQL Warehouse."""
+        try:
+            hp = warehouse_http_path or self._resolve_warehouse_http_path()
+            self.execute_sql(hp, ddl_sql)
+            return True, "Metric View created/updated in Unity Catalog."
+        except Exception as exc:
+            return False, str(exc)
+
+    def metric_view_explorer_url(self, catalog: str, schema: str, view_name: str) -> str:
+        return f"https://{self.host}/explore/data/{catalog}/{schema}/{view_name}"
 
     def trash_lakeview_dashboard(self, dashboard_id: str) -> tuple[bool, str]:
         """Moves a Databricks AI/BI Dashboard to Trash (recoverable for 30 days)."""

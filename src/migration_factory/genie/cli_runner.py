@@ -29,17 +29,20 @@ def _safe_exists(path: str | None) -> bool:
 
 
 def detect_genie_cli() -> dict[str, Any]:
-    """Detects local Databricks Genie Code CLI & Databricks CLI availability."""
+    """Detects local Databricks Genie Code CLI, Databricks CLI, and hosted Databricks App runtime."""
+    hosted_app = bool(os.environ.get("DATABRICKS_APP_NAME") or os.environ.get("DATABRICKS_APP_PORT"))
     candidates = [
         shutil.which("genie"),
         shutil.which("genie-code"),
         str(Path.home() / ".local" / "bin" / "genie"),
         str(Path.home() / ".databricks" / "bin" / "genie"),
     ]
-    binary = next((c for c in candidates if _safe_exists(c)), "")
-    dbx_cli = shutil.which("databricks") or ""
+    binary = "" if hosted_app else next((c for c in candidates if _safe_exists(c)), "")
+    dbx_candidates = [shutil.which("databricks"), "/opt/homebrew/bin/databricks", "/usr/local/bin/databricks", str(Path.home() / ".local" / "bin" / "databricks")]
+    dbx_cli = "" if hosted_app else next((c for c in dbx_candidates if _safe_exists(c)), "")
     return {
-        "installed": bool(binary),
+        "installed": bool(binary) and not hosted_app,
+        "hosted_databricks_app": hosted_app,
         "binary_path": binary,
         "databricks_cli_installed": bool(dbx_cli),
         "install_command": "curl -fsSL https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh | bash",
@@ -113,9 +116,11 @@ class GenieCliRunner:
         self._append_log(batch_id, f"Starting: {binary} exec --approve-for-me --skip-git-repo-check <prompt> < /dev/null")
         try:
             env = dict(os.environ)
-            local_bin = str(Path.home() / ".local" / "bin")
-            if local_bin not in env.get("PATH", ""):
-                env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+            extra_bins = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+            cur_path = env.get("PATH", "")
+            missing = [b for b in extra_bins if b not in cur_path.split(":")]
+            if missing:
+                env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
             proc = subprocess.Popen(
                 [
                     binary,

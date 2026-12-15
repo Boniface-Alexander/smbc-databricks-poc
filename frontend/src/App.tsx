@@ -84,6 +84,12 @@ export default function App() {
     setWizardStep(step);
   }
 
+  function startNewProject() {
+    setActiveProject(null);
+    setActiveTab('wizard');
+    setWizardStep(1);
+  }
+
   const hasFabric = accounts.some((a) => a.plugin_id === 'fabric' || a.plugin_id === 'fabric_git');
   const hasDatabricks = accounts.some((a) => a.plugin_id === 'databricks');
   const hasGenieCli = Boolean(health?.genie_cli?.installed);
@@ -158,9 +164,9 @@ export default function App() {
               </span>
             )}
           </button>
-          <button className={`sb-nav-item ${activeTab === 'wizard' ? 'active' : ''}`} onClick={() => openWizardAt(1, 'wizard')}>
+          <button className={`sb-nav-item ${activeTab === 'wizard' ? 'active' : ''}`} onClick={startNewProject}>
             <PlusCircle size={16} />
-            {!collapsed && <span>Migration Wizard</span>}
+            {!collapsed && <span>New Migration Project</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'workspaces' ? 'active' : ''}`} onClick={() => openWizardAt(2, 'workspaces')}>
             <Database size={16} />
@@ -251,19 +257,20 @@ export default function App() {
               className="sb-project-select"
               value={activeProject?.project_id || ''}
               onChange={(e) => {
+                if (!e.target.value) {
+                  startNewProject();
+                  return;
+                }
                 const found = projects.find((p) => p.project_id === e.target.value) || null;
                 setActiveProject(found);
               }}
             >
-              {projects.length === 0 ? (
-                <option value="">No projects yet — create one</option>
-              ) : (
-                projects.map((p) => (
-                  <option key={p.project_id} value={p.project_id}>
-                    {p.name}
-                  </option>
-                ))
-              )}
+              <option value="">{projects.length === 0 ? 'No projects yet — create one' : '— New Project —'}</option>
+              {projects.map((p) => (
+                <option key={p.project_id} value={p.project_id}>
+                  {p.name}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -335,39 +342,57 @@ export default function App() {
                     Track Fabric → Databricks migrations, shared Metric Views, live numeric parity, and 1-click recovery points.
                   </p>
                 </div>
-                <button className="sb-btn-primary" onClick={() => openWizardAt(1, 'wizard')}>
+                <button className="sb-btn-primary" onClick={startNewProject}>
                   + New Migration Project
                 </button>
               </div>
 
-              <div className="sb-grid-kpi" style={{ gridTemplateColumns: 'repeat(4, 1fr)', marginBottom: 20 }}>
-                <div className="sb-kpi">
-                  <div className="sb-kpi-label">Active Projects</div>
-                  <div className="sb-kpi-value">{projects.length}</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
-                    {accounts.length} connected account{accounts.length === 1 ? '' : 's'}
+              {(() => {
+                const liveDashboardsCount = runs.reduce(
+                  (acc, r) =>
+                    acc +
+                    r.items.filter(
+                      (i) => i.asset_type === 'report' && Boolean(i.target_object_id && /^[0-9a-f]{32}$/i.test(i.target_object_id))
+                    ).length,
+                  0
+                );
+                const completionPct = runs.length > 0 ? Math.round((completedRunsCount / runs.length) * 100) : 0;
+                return (
+                  <div className="sb-grid-kpi" style={{ gridTemplateColumns: 'repeat(5, 1fr)', marginBottom: 20 }}>
+                    <div className="sb-kpi">
+                      <div className="sb-kpi-label">Active Projects</div>
+                      <div className="sb-kpi-value">{projects.length}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                        {accounts.length} connected account{accounts.length === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <div className="sb-kpi">
+                      <div className="sb-kpi-label">Reports Migrated</div>
+                      <div className="sb-kpi-value">{totalReportsMigrated}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                        Across {runs.length} run{runs.length === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <div className="sb-kpi">
+                      <div className="sb-kpi-label">Live Dashboards</div>
+                      <div className="sb-kpi-value" style={{ color: 'var(--sb-success-text)' }}>{liveDashboardsCount}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--sb-success-text)', marginTop: 4 }}>Verified in Lakeview</div>
+                    </div>
+                    <div className="sb-kpi">
+                      <div className="sb-kpi-label">UC Metric Views</div>
+                      <div className="sb-kpi-value">{totalMetricViews}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>Governed KPI layer</div>
+                    </div>
+                    <div className="sb-kpi">
+                      <div className="sb-kpi-label">Portfolio Completion</div>
+                      <div className="sb-kpi-value">{completionPct}%</div>
+                      <div className="sb-progress-track" style={{ marginTop: 8 }}>
+                        <div className="sb-progress-fill" style={{ width: `${Math.max(completionPct, runs.length ? 8 : 0)}%` }} />
+                      </div>
+                    </div>
                   </div>
-                </div>
-                <div className="sb-kpi">
-                  <div className="sb-kpi-label">Reports Staged / Migrated</div>
-                  <div className="sb-kpi-value">{totalReportsMigrated}</div>
-                  <div className="sb-progress-track" style={{ marginTop: 8 }}>
-                    <div className="sb-progress-fill" style={{ width: totalReportsMigrated > 0 ? '100%' : '8%' }} />
-                  </div>
-                </div>
-                <div className="sb-kpi">
-                  <div className="sb-kpi-label">Shared Metric Views</div>
-                  <div className="sb-kpi-value">{totalMetricViews}</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--sb-success-text)', marginTop: 4 }}>Zero duplicate KPIs</div>
-                </div>
-                <div className="sb-kpi">
-                  <div className="sb-kpi-label">Migration Runs</div>
-                  <div className="sb-kpi-value">{runs.length}</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
-                    {completedRunsCount} completed · rollback ready
-                  </div>
-                </div>
-              </div>
+                );
+              })()}
 
               <div className="sb-card">
                 <div className="sb-card-header">
@@ -391,7 +416,7 @@ export default function App() {
                   <div className="sb-empty">
                     <div className="sb-empty-title">No migration projects yet</div>
                     <p style={{ fontSize: 12.5 }}>Connect your Fabric and Databricks accounts, then launch the Migration Wizard.</p>
-                    <button className="sb-btn-primary" onClick={() => openWizardAt(1, 'wizard')}>
+                    <button className="sb-btn-primary" onClick={startNewProject}>
                       Launch Migration Wizard →
                     </button>
                   </div>
@@ -417,7 +442,24 @@ export default function App() {
                             : 0;
                           const pct = repCount > 0 ? Math.round((doneCount / repCount) * 100) : latest ? 50 : 0;
                           return (
-                            <tr key={p.project_id}>
+                            <tr
+                              key={p.project_id}
+                              style={{ cursor: 'pointer' }}
+                              onClick={() => {
+                                setActiveProject(p);
+                                const targetStep = latest
+                                  ? latest.state.includes('completed')
+                                    ? 6
+                                    : 5
+                                  : 2;
+                                const targetTab = latest
+                                  ? latest.state.includes('completed')
+                                    ? 'validation'
+                                    : 'handoff'
+                                  : 'workspaces';
+                                openWizardAt(targetStep, targetTab);
+                              }}
+                            >
                               <td>
                                 <div style={{ fontWeight: 700 }}>{p.name}</div>
                                 <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)' }}>
@@ -449,17 +491,27 @@ export default function App() {
                                   <span style={{ fontSize: 12, color: 'var(--sb-text-muted)' }}>Not run yet</span>
                                 )}
                               </td>
-                              <td style={{ textAlign: 'right' }}>
+                              <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
                                 <div style={{ display: 'inline-flex', gap: 8 }}>
                                   <button
                                     className="sb-btn-primary"
                                     style={{ height: 30, fontSize: 12 }}
                                     onClick={() => {
                                       setActiveProject(p);
-                                      openWizardAt(latest ? 5 : 2, latest ? 'handoff' : 'workspaces');
+                                      const targetStep = latest
+                                        ? latest.state.includes('completed')
+                                          ? 6
+                                          : 5
+                                        : 2;
+                                      const targetTab = latest
+                                        ? latest.state.includes('completed')
+                                          ? 'validation'
+                                          : 'handoff'
+                                        : 'workspaces';
+                                      openWizardAt(targetStep, targetTab);
                                     }}
                                   >
-                                    {latest ? 'Open Run →' : 'Configure →'}
+                                    {latest ? 'Open Project →' : 'Configure →'}
                                   </button>
                                   <button
                                     className="sb-btn-secondary"

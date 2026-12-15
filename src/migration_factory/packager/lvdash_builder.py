@@ -25,6 +25,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from migration_factory.packager.metric_view_builder import MetricViewSpec
 from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
 
 
@@ -410,6 +411,7 @@ def build_lvdash_from_pbit(
     primary_table_columns: list[tuple[str, str]] | None = None,
     table_columns_map: dict[str, list[tuple[str, str]]] | None = None,
     schema_permission_warning: str = "",
+    metric_view: MetricViewSpec | None = None,
 ) -> str:
     """
     Compiles a full Databricks Lakeview AI/BI Dashboard (.lvdash.json) from a Power BI .pbit file,
@@ -506,15 +508,18 @@ def build_lvdash_from_pbit(
 
     visual_spec = extract_visual_spec_from_pbit(pbit_path, report_name=display_name)
     color_palette = list(visual_spec.get("color_palette") or [])
+    slicer_candidates: list[tuple[str, str]] = []  # [(entity, col_name), ...]
+    dataset_fields_map: dict[str, set[str]] = {}  # {ds_id: {field_id, ...}}
 
     for s_idx, sec in enumerate(pbi_sections[:6]):
         sec_title = str(sec.get("displayName") or f"Page {s_idx + 1}")
         page_w = max(float(sec.get("width") or 1280.0), 600.0)
         visuals = sec.get("visualContainers") or []
 
+        mv_badge = f" · Metric View: `{metric_view.plain_fqn}`" if metric_view else ""
         header_lines = [
             f"## {display_name} — {sec_title}\n",
-            f"Migrated from Power BI → `{target_catalog}.{target_schema}`\n",
+            f"Migrated from Power BI → `{target_catalog}.{target_schema}`{mv_badge}\n",
         ]
         if schema_permission_warning:
             header_lines.append(f"> **Note:** {schema_permission_warning}\n")
@@ -544,6 +549,12 @@ def build_lvdash_from_pbit(
             if str((sv.get("display") or {}).get("mode") or "").lower() == "hidden":
                 continue
             vt = str(sv.get("visualType") or "")
+            if vt == "slicer":
+                _, s_cols, _ = _extract_select_fields(sv)
+                for _, s_ent, s_col in s_cols[:1]:
+                    if (s_ent, s_col) not in slicer_candidates:
+                        slicer_candidates.append((s_ent, s_col))
+                continue
             if vt in SUPPORTED_CARD:
                 # Skip tiny subtitle multiRowCard bars (height < 40px) when they only show ROI caption text
                 if vt == "multiRowCard" and float(vc.get("height") or 0) < 40:
@@ -604,8 +615,10 @@ def build_lvdash_from_pbit(
             )
             base_al = aliases[base_entity]
 
-            # Build WHERE predicates from visual filters
+            # Build WHERE predicates from visual filters (both direct table SQL & Metric View SQL)
             where_clauses: list[str] = []
+            mv_where_clauses: list[str] = []
+            mv_filters_ok = metric_view is not None
             for fe, fcol, fop, fvals in v_filters:
                 if fe not in aliases:
                     continue
@@ -616,19 +629,61 @@ def build_lvdash_from_pbit(
                 elif fop == "=" and fvals:
                     where_clauses.append(f"{aliases[fe]}.`{uc_fc}` = {fvals[0]}")
 
+                if mv_filters_ok and metric_view is not None:
+                    mv_fdim = (
+                        metric_view.dim_lookup.get((fe, fcol))
+                        or metric_view.dim_lookup.get((fe.lower(), fcol.lower()))
+                        or metric_view.dim_lookup.get((fe, uc_fc))
+                        or metric_view.dim_lookup.get((fe.lower(), uc_fc.lower()))
+                    )
+                    if mv_fdim:
+                        if fop == "IN":
+                            mv_where_clauses.append(f"`{mv_fdim}` IN ({', '.join(fvals)})")
+                        elif fop == "=" and fvals:
+                            mv_where_clauses.append(f"`{mv_fdim}` = {fvals[0]}")
+                    else:
+                        mv_filters_ok = False
+
+            def _mv_dim(ent: str, col: str, uc_col: str) -> str | None:
+                if not metric_view:
+                    return None
+                return (
+                    metric_view.dim_lookup.get((ent, col))
+                    or metric_view.dim_lookup.get((ent.lower(), col.lower()))
+                    or metric_view.dim_lookup.get((ent, uc_col))
+                    or metric_view.dim_lookup.get((ent.lower(), uc_col.lower()))
+                )
+
+            def _mv_measure(ent: str, mname: str) -> str | None:
+                if not metric_view:
+                    return None
+                return (
+                    metric_view.measure_lookup.get((ent, mname))
+                    or metric_view.measure_lookup.get((ent.lower(), mname.lower()))
+                    or metric_view.measure_by_name.get(mname.strip().lower())
+                )
+
             ds_id = f"ds_{s_idx}_{v_idx}_{uuid.uuid4().hex[:5]}"
             w_id = f"w_{s_idx}_{v_idx}_{uuid.uuid4().hex[:5]}"
 
             # --- 1. KPI COUNTER WIDGET ---
             if vt in SUPPORTED_CARD:
+                use_mv = False
+                mv_m_name: str | None = None
                 if meas:
                     m_ent, m_name = meas[0][1], meas[0][2]
-                    dax = measures_dax.get((m_ent, m_name), "")
-                    target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
-                    m_al = aliases.get(target_m_ent, base_al)
-                    m_uc = _match_uc_table(target_m_ent, uc_tables)
-                    sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
-                    title = _extract_visual_title(sv, m_name)
+                    mv_m_name = _mv_measure(m_ent, m_name)
+                    if metric_view and mv_filters_ok and mv_m_name:
+                        use_mv = True
+                        sql_agg = f"MEASURE(`{mv_m_name}`)"
+                        title = _extract_visual_title(sv, m_name)
+                    else:
+                        dax = measures_dax.get((m_ent, m_name), "")
+                        target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
+                        m_al = aliases.get(target_m_ent, base_al)
+                        m_uc = _match_uc_table(target_m_ent, uc_tables)
+                        sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                        title = _extract_visual_title(sv, m_name)
                 else:
                     c_ent, c_col = cols[0][1], cols[0][2]
                     c_al = aliases.get(c_ent, base_al)
@@ -638,11 +693,16 @@ def build_lvdash_from_pbit(
                     title = _extract_visual_title(sv, f"Count of {c_col}")
 
                 val_field = _safe_id(title, "kpi_value")
-                where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                if use_mv and metric_view is not None:
+                    where_sql = f"\nWHERE {' AND '.join(mv_where_clauses)}" if mv_where_clauses else ""
+                    card_query = f"SELECT {sql_agg} AS `{val_field}`\nFROM {metric_view.fqn}{where_sql}"
+                else:
+                    where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                    card_query = f"SELECT {sql_agg} AS `{val_field}`\n{from_sql}{where_sql}"
                 ds = {
                     "name": ds_id,
                     "displayName": title,
-                    "queryLines": [f"SELECT {sql_agg} AS `{val_field}`\n{from_sql}{where_sql}"],
+                    "queryLines": [card_query],
                 }
                 widget = {
                     "name": w_id,
@@ -707,8 +767,10 @@ def build_lvdash_from_pbit(
                 uc_dim_col, _ = _match_uc_col(dim_col, cols_map.get(dim_uc))
 
                 # Choose Y measure
+                mv_m_chart: str | None = None
                 if meas:
                     m_ent, m_name = meas[0][1], meas[0][2]
+                    mv_m_chart = _mv_measure(m_ent, m_name)
                     dax = measures_dax.get((m_ent, m_name), "")
                     target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                     m_al = aliases.get(target_m_ent, base_al)
@@ -729,6 +791,7 @@ def build_lvdash_from_pbit(
                 series_field = ""
                 series_sql_col = ""
                 series_label = ""
+                series_ent_col: tuple[str, str, str] | None = None
                 if vt not in SUPPORTED_PIE:
                     cand_series = series_tuple
                     if not cand_series and len(cols) >= 2:
@@ -742,12 +805,7 @@ def build_lvdash_from_pbit(
                             series_field = cand_sf
                             series_sql_col = f"{aliases[s_ent]}.`{uc_s_col}`"
                             series_label = uc_s_col
-
-                all_where = [f"{dim_al}.`{uc_dim_col}` IS NOT NULL"]
-                if series_sql_col:
-                    all_where.append(f"{series_sql_col} IS NOT NULL")
-                all_where.extend(where_clauses)
-                where_sql = f"\nWHERE {' AND '.join(all_where)}"
+                            series_ent_col = (s_ent, s_col, uc_s_col)
 
                 # Sort chronologically if X-axis is a month/date dimension with a MonthNo column, otherwise top by measure
                 dim_cols_list = [c for c, _ in (cols_map.get(dim_uc) or [])]
@@ -755,33 +813,96 @@ def build_lvdash_from_pbit(
                 is_month_dim = month_no_col is not None and any(tok in uc_dim_col.lower() for tok in ("month", "quarter"))
                 row_limit = 15 if vt in SUPPORTED_BAR_HORIZ else 60 if series_field else 25
 
-                if series_field:
-                    order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`), 2" if is_month_dim else "ORDER BY 3 DESC"
-                    query_str = (
-                        f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {series_sql_col} AS `{series_field}`, {sql_agg} AS `{y_field}`\n"
-                        f"{from_sql}{where_sql}\n"
-                        f"GROUP BY 1, 2\n"
-                        f"{order_clause}\n"
-                        f"LIMIT {row_limit}"
-                    )
-                    query_fields = [
-                        {"name": x_field, "expression": f"`{x_field}`"},
-                        {"name": series_field, "expression": f"`{series_field}`"},
-                        {"name": y_field, "expression": f"`{y_field}`"},
-                    ]
+                # Prefer querying the governed Unity Catalog Metric View when dimensions, measure & filters are covered
+                mv_x_dim = _mv_dim(dim_ent, dim_col, uc_dim_col)
+                mv_s_dim = _mv_dim(*series_ent_col) if series_ent_col else None
+                use_mv_chart = bool(
+                    metric_view
+                    and mv_filters_ok
+                    and mv_m_chart
+                    and mv_x_dim
+                    and (not series_field or mv_s_dim)
+                )
+
+                if use_mv_chart and metric_view is not None:
+                    mv_where = [f"`{mv_x_dim}` IS NOT NULL"]
+                    if mv_s_dim:
+                        mv_where.append(f"`{mv_s_dim}` IS NOT NULL")
+                    mv_where.extend(mv_where_clauses)
+                    mv_where_sql = f"\nWHERE {' AND '.join(mv_where)}"
+                    mv_month_no = _mv_dim(dim_ent, month_no_col, month_no_col) if (is_month_dim and month_no_col) else None
+
+                    if series_field and mv_s_dim:
+                        if mv_month_no:
+                            group_clause = f"GROUP BY 1, 2, `{mv_month_no}`"
+                            order_clause = f"ORDER BY `{mv_month_no}`, 2"
+                        else:
+                            group_clause = "GROUP BY 1, 2"
+                            order_clause = "ORDER BY 3 DESC"
+                        query_str = (
+                            f"SELECT `{mv_x_dim}` AS `{x_field}`, `{mv_s_dim}` AS `{series_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
+                            f"FROM {metric_view.fqn}{mv_where_sql}\n"
+                            f"{group_clause}\n"
+                            f"{order_clause}\n"
+                            f"LIMIT {row_limit}"
+                        )
+                        query_fields = [
+                            {"name": x_field, "expression": f"`{x_field}`"},
+                            {"name": series_field, "expression": f"`{series_field}`"},
+                            {"name": y_field, "expression": f"`{y_field}`"},
+                        ]
+                    else:
+                        if mv_month_no:
+                            group_clause = f"GROUP BY 1, `{mv_month_no}`"
+                            order_clause = f"ORDER BY `{mv_month_no}`"
+                        else:
+                            group_clause = "GROUP BY 1"
+                            order_clause = "ORDER BY 2 DESC"
+                        query_str = (
+                            f"SELECT `{mv_x_dim}` AS `{x_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
+                            f"FROM {metric_view.fqn}{mv_where_sql}\n"
+                            f"{group_clause}\n"
+                            f"{order_clause}\n"
+                            f"LIMIT {row_limit}"
+                        )
+                        query_fields = [
+                            {"name": x_field, "expression": f"`{x_field}`"},
+                            {"name": y_field, "expression": f"`{y_field}`"},
+                        ]
                 else:
-                    order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`)" if is_month_dim else "ORDER BY 2 DESC"
-                    query_str = (
-                        f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {sql_agg} AS `{y_field}`\n"
-                        f"{from_sql}{where_sql}\n"
-                        f"GROUP BY 1\n"
-                        f"{order_clause}\n"
-                        f"LIMIT {row_limit}"
-                    )
-                    query_fields = [
-                        {"name": x_field, "expression": f"`{x_field}`"},
-                        {"name": y_field, "expression": f"`{y_field}`"},
-                    ]
+                    all_where = [f"{dim_al}.`{uc_dim_col}` IS NOT NULL"]
+                    if series_sql_col:
+                        all_where.append(f"{series_sql_col} IS NOT NULL")
+                    all_where.extend(where_clauses)
+                    where_sql = f"\nWHERE {' AND '.join(all_where)}"
+
+                    if series_field:
+                        order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`), 2" if is_month_dim else "ORDER BY 3 DESC"
+                        query_str = (
+                            f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {series_sql_col} AS `{series_field}`, {sql_agg} AS `{y_field}`\n"
+                            f"{from_sql}{where_sql}\n"
+                            f"GROUP BY 1, 2\n"
+                            f"{order_clause}\n"
+                            f"LIMIT {row_limit}"
+                        )
+                        query_fields = [
+                            {"name": x_field, "expression": f"`{x_field}`"},
+                            {"name": series_field, "expression": f"`{series_field}`"},
+                            {"name": y_field, "expression": f"`{y_field}`"},
+                        ]
+                    else:
+                        order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`)" if is_month_dim else "ORDER BY 2 DESC"
+                        query_str = (
+                            f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {sql_agg} AS `{y_field}`\n"
+                            f"{from_sql}{where_sql}\n"
+                            f"GROUP BY 1\n"
+                            f"{order_clause}\n"
+                            f"LIMIT {row_limit}"
+                        )
+                        query_fields = [
+                            {"name": x_field, "expression": f"`{x_field}`"},
+                            {"name": y_field, "expression": f"`{y_field}`"},
+                        ]
 
                 ds = {
                     "name": ds_id,
@@ -836,6 +957,8 @@ def build_lvdash_from_pbit(
             # --- 3. TABLE / MATRIX WIDGET ---
             if vt in SUPPORTED_TABLE:
                 select_exprs: list[str] = []
+                mv_select_exprs: list[str] = []
+                mv_table_ok = bool(metric_view and mv_filters_ok and meas)
                 out_cols: list[tuple[str, str]] = []
                 seen_names: set[str] = set()
 
@@ -850,6 +973,12 @@ def build_lvdash_from_pbit(
                     seen_names.add(f_id)
                     select_exprs.append(f"{aliases[c_ent]}.`{uc_c}` AS `{f_id}`")
                     out_cols.append((f_id, c_t))
+                    if mv_table_ok:
+                        mv_d = _mv_dim(c_ent, c_col, uc_c)
+                        if mv_d:
+                            mv_select_exprs.append(f"`{mv_d}` AS `{f_id}`")
+                        else:
+                            mv_table_ok = False
 
                 group_count = len(select_exprs)
                 for _, m_ent, m_name in meas[:3]:
@@ -863,17 +992,28 @@ def build_lvdash_from_pbit(
                     seen_names.add(f_id)
                     select_exprs.append(f"{sql_agg} AS `{f_id}`")
                     out_cols.append((f_id, "double"))
+                    if mv_table_ok:
+                        mv_m = _mv_measure(m_ent, m_name)
+                        if mv_m:
+                            mv_select_exprs.append(f"MEASURE(`{mv_m}`) AS `{f_id}`")
+                        else:
+                            mv_table_ok = False
 
                 if not select_exprs:
                     return None
 
                 title = _extract_visual_title(sv, f"{sec_title} — Breakdown Table")
-                where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
                 group_clause = f"\nGROUP BY {', '.join(str(i + 1) for i in range(group_count))}" if group_count > 0 and meas else ""
+                if mv_table_ok and metric_view is not None and mv_select_exprs:
+                    mv_w_sql = f"\nWHERE {' AND '.join(mv_where_clauses)}" if mv_where_clauses else ""
+                    tbl_query = f"SELECT {', '.join(mv_select_exprs)}\nFROM {metric_view.fqn}{mv_w_sql}{group_clause}\nLIMIT 200"
+                else:
+                    where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                    tbl_query = f"SELECT {', '.join(select_exprs)}\n{from_sql}{where_sql}{group_clause}\nLIMIT 200"
                 ds = {
                     "name": ds_id,
                     "displayName": title,
-                    "queryLines": [f"SELECT {', '.join(select_exprs)}\n{from_sql}{where_sql}{group_clause}\nLIMIT 200"],
+                    "queryLines": [tbl_query],
                 }
                 widget = {
                     "name": w_id,
@@ -983,6 +1123,66 @@ def build_lvdash_from_pbit(
                 "displayName": sec_title,
                 "pageType": "PAGE_TYPE_CANVAS",
                 "layout": layout_items,
+            }
+        )
+        # Track compiled dataset field names for binding Power BI slicers as Lakeview Global Filters
+        for lay_item in layout_items:
+            w_obj = lay_item.get("widget") or {}
+            for q_entry in w_obj.get("queries") or []:
+                q_body = q_entry.get("query") or {}
+                d_id = str(q_body.get("datasetName") or "")
+                if d_id:
+                    fset = dataset_fields_map.setdefault(d_id, set())
+                    for fld in q_body.get("fields") or []:
+                        if fld.get("name"):
+                            fset.add(str(fld["name"]))
+
+    # Compile Power BI slicers into native Lakeview Global Filter widgets (when matching compiled dataset fields)
+    filter_layout: list[dict[str, Any]] = []
+    for f_idx, (s_ent, s_col) in enumerate(slicer_candidates[:6]):
+        s_uc = _match_uc_table(s_ent, uc_tables)
+        uc_sc, _ = _match_uc_col(s_col, cols_map.get(s_uc))
+        field_id = _safe_id(uc_sc, "filter_field")
+        matched_ds = [d_id for d_id, flds in dataset_fields_map.items() if field_id in flds]
+        if not matched_ds:
+            continue
+        f_queries = []
+        f_encodings = []
+        for q_i, d_id in enumerate(matched_ds[:6]):
+            q_name = f"filter_q_{f_idx}_{q_i}"
+            f_queries.append(
+                {
+                    "name": q_name,
+                    "query": {
+                        "datasetName": d_id,
+                        "fields": [{"name": field_id, "expression": f"`{field_id}`"}],
+                        "disaggregated": False,
+                    },
+                }
+            )
+            f_encodings.append({"fieldName": field_id, "displayName": uc_sc, "queryName": q_name})
+        filter_layout.append(
+            {
+                "widget": {
+                    "name": f"flt_{f_idx}_{field_id}",
+                    "queries": f_queries,
+                    "spec": {
+                        "version": 2,
+                        "widgetType": "filter-multi-select",
+                        "encodings": {"fields": f_encodings},
+                        "frame": {"showTitle": True, "title": uc_sc},
+                    },
+                },
+                "position": {"x": (f_idx % 3) * 2, "y": (f_idx // 3) * 2, "width": 2, "height": 2},
+            }
+        )
+    if filter_layout:
+        pages_spec.append(
+            {
+                "name": "global_filters",
+                "displayName": "Global Filters",
+                "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+                "layout": filter_layout,
             }
         )
 

@@ -457,6 +457,326 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("sales_exec.pdf", names)
         self.assertIn("sales_exec_visual_spec.json", names)
 
+    def test_direct_automated_compiles_metric_view_and_binds_dashboard(self) -> None:
+        from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
+        from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit
+
+        pbip_root = Path(self.tmp.name) / "pbip_direct_mv"
+        ws = pbip_root / "Direct_MV_Workspace"
+        model_dir = ws / "Sales_Model.SemanticModel"
+        report_dir = ws / "Sales_Exec.Report"
+        model_dir.mkdir(parents=True)
+        report_dir.mkdir(parents=True)
+        (model_dir / "model.bim").write_text(
+            json.dumps(
+                {
+                    "model": {
+                        "tables": [
+                            {
+                                "name": "SalesFact",
+                                "columns": [
+                                    {"name": "ProductID", "dataType": "int64"},
+                                    {"name": "Revenue", "dataType": "double"},
+                                    {"name": "Units", "dataType": "int64"},
+                                ],
+                                "measures": [
+                                    {"name": "Total Revenue", "expression": "SUM(SalesFact[Revenue])"},
+                                    {"name": "Total Units", "expression": "SUM(SalesFact[Units])"},
+                                    {"name": "Avg Price", "expression": "DIVIDE([Total Revenue], [Total Units])"},
+                                ],
+                            },
+                            {
+                                "name": "Product",
+                                "columns": [
+                                    {"name": "ProductID", "dataType": "int64"},
+                                    {"name": "CategoryID", "dataType": "int64"},
+                                    {"name": "ProductName", "dataType": "string"},
+                                ],
+                            },
+                            {
+                                "name": "Category",
+                                "columns": [
+                                    {"name": "CategoryID", "dataType": "int64"},
+                                    {"name": "CategoryName", "dataType": "string"},
+                                ],
+                            },
+                        ],
+                        "relationships": [
+                            {"fromTable": "SalesFact", "fromColumn": "ProductID", "toTable": "Product", "toColumn": "ProductID"},
+                            {"fromTable": "Product", "fromColumn": "CategoryID", "toTable": "Category", "toColumn": "CategoryID"},
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (report_dir / "definition.pbir").write_text(
+            json.dumps({"datasetReference": {"byPath": {"path": "../Sales_Model.SemanticModel"}}}),
+            encoding="utf-8",
+        )
+        (report_dir / "report.json").write_text(
+            json.dumps(
+                {
+                    "sections": [
+                        {
+                            "displayName": "Overview",
+                            "width": 1280,
+                            "height": 720,
+                            "visualContainers": [
+                                {
+                                    "x": 10,
+                                    "y": 10,
+                                    "width": 300,
+                                    "height": 140,
+                                    "config": json.dumps(
+                                        {
+                                            "singleVisual": {
+                                                "visualType": "card",
+                                                "prototypeQuery": {
+                                                    "From": [{"Name": "s", "Entity": "SalesFact"}],
+                                                    "Select": [
+                                                        {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total Revenue"}, "Name": "SalesFact.Total Revenue"}
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    ),
+                                },
+                                {
+                                    "x": 10,
+                                    "y": 180,
+                                    "width": 600,
+                                    "height": 340,
+                                    "config": json.dumps(
+                                        {
+                                            "singleVisual": {
+                                                "visualType": "barChart",
+                                                "prototypeQuery": {
+                                                    "From": [
+                                                        {"Name": "s", "Entity": "SalesFact"},
+                                                        {"Name": "c", "Entity": "Category"},
+                                                    ],
+                                                    "Select": [
+                                                        {"Column": {"Expression": {"SourceRef": {"Source": "c"}}, "Property": "CategoryName"}, "Name": "Category.CategoryName"},
+                                                        {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Avg Price"}, "Name": "SalesFact.Avg Price"},
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    ),
+                                },
+                            ],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Local Git Mirror MV",
+            plugin_id="fabric_git",
+            auth_mode="local_path",
+            config={"local_repo_path": str(pbip_root)},
+            secrets={},
+            actor="engineer@bank.com",
+            correlation_id="req_mv_0",
+        )
+        proj = self.svc.create_project(
+            name="Direct MV Test",
+            execution_mode=ExecutionMode.DIRECT_AUTOMATED,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Direct_MV_Workspace",
+            source_workspace_name="Direct_MV_Workspace",
+            target_catalog="prod_gold",
+            target_schema="sales_migrated",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_mv_1",
+        )
+        mf = self.svc.freeze_manifest(proj.project_id, ["Sales_Exec"], "engineer@bank.com", "req_mv_3")
+        self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_mv_4")
+
+        run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_mv_1", "req_mv_5")
+        # Direct Automated run should create both a semantic_model (Metric View) item and a report item
+        mv_items = [i for i in run.items if i.asset_type == "semantic_model"]
+        rep_items = [i for i in run.items if i.asset_type == "report"]
+        self.assertEqual(len(mv_items), 1)
+        self.assertEqual(len(rep_items), 1)
+        self.assertTrue((mv_items[0].target_object_id or "").startswith("prod_gold.sales_migrated.mv_"))
+        ev_list = self.svc.repo.list_validation_results(run.run_id)
+        self.assertTrue(any(e.check_code == "V3" for e in ev_list))
+
+        # Verify generated SQL DDL & YAML structure (including nested snowflake join & DIVIDE ratio!)
+        mv_sql_path = Path(mv_items[0].artifact_path or "")
+        self.assertTrue(mv_sql_path.exists())
+        ddl = mv_sql_path.read_text(encoding="utf-8")
+        self.assertIn("CREATE OR REPLACE VIEW", ddl)
+        self.assertIn("WITH METRICS", ddl)
+        self.assertIn("LANGUAGE YAML", ddl)
+        self.assertIn("version: 1.1", ddl)
+        self.assertIn("dim_product.dim_category.CategoryName", ddl)
+        self.assertIn("try_divide(MEASURE(`Total Revenue`), MEASURE(`Total Units`))", ddl)
+
+        # Verify Lakeview compiler binds both KPI card & bar chart directly to MEASURE(...) on the Metric View
+        mv_spec = build_metric_view_from_pbit(
+            view_base_name="Sales_Model",
+            target_catalog="prod_gold",
+            target_schema="sales_migrated",
+            pbit_path=rep_items[0].artifact_path,
+        )
+        self.assertIsNotNone(mv_spec)
+        assert mv_spec is not None
+        lvdash = json.loads(
+            build_lvdash_from_pbit(
+                pbit_path=rep_items[0].artifact_path or "",
+                display_name="Sales_Exec",
+                target_catalog="prod_gold",
+                target_schema="sales_migrated",
+                metric_view=mv_spec,
+            )
+        )
+        all_sql = "\n".join("\n".join(ds.get("queryLines") or []) for ds in lvdash["datasets"])
+        self.assertIn(f"FROM {mv_spec.fqn}", all_sql)
+        self.assertIn("MEASURE(`Total Revenue`)", all_sql)
+        self.assertIn("MEASURE(`Avg Price`)", all_sql)
+
+        # Verify DABs release export picks up the compiled Metric View DDL
+        promo = self.svc.promote_run(run.run_id, "engineer@bank.com", "req_mv_6")
+        exported_mv_files = [f for f in promo["exported_files"] if "/metric_views/" in f and f.endswith(".sql")]
+        self.assertTrue(exported_mv_files)
+        self.assertIn("WITH METRICS", Path(exported_mv_files[0]).read_text(encoding="utf-8"))
+
+    def test_data_availability_advisor_classifies_ready_missing_cols_and_missing_tables(self) -> None:
+        from unittest.mock import MagicMock
+
+        pbip_root = Path(self.tmp.name) / "pbip_avail"
+        ws = pbip_root / "Avail_Workspace"
+        for mname, tables in [
+            ("Model_Ready", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "Revenue", "dataType": "double"}]}]),
+            ("Model_Cols", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "MissingCol", "dataType": "double"}]}]),
+            ("Model_Tbls", [{"name": "MissingTable", "columns": [{"name": "Id", "dataType": "int64"}]}]),
+        ]:
+            mdir = ws / f"{mname}.SemanticModel"
+            rdir = ws / f"Rep_{mname}.Report"
+            mdir.mkdir(parents=True)
+            rdir.mkdir(parents=True)
+            (mdir / "model.bim").write_text(json.dumps({"model": {"tables": tables}}), encoding="utf-8")
+            (rdir / "definition.pbir").write_text(
+                json.dumps({"datasetReference": {"byPath": {"path": f"../{mname}.SemanticModel"}}}),
+                encoding="utf-8",
+            )
+            (rdir / "report.json").write_text(json.dumps({"sections": [{"displayName": "P1", "visualContainers": []}]}), encoding="utf-8")
+
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Avail Git",
+            plugin_id="fabric_git",
+            auth_mode="local_path",
+            config={"local_repo_path": str(pbip_root)},
+            secrets={},
+            actor="engineer@bank.com",
+            correlation_id="req_av_0",
+        )
+        proj = self.svc.create_project(
+            name="Availability Advisor Test",
+            execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Avail_Workspace",
+            source_workspace_name="Avail_Workspace",
+            target_catalog="prod_gold",
+            target_schema="sales_analytics",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_av_1",
+        )
+
+        fake_dbx = MagicMock()
+        fake_dbx.list_schema_table_columns.return_value = {
+            "sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE")],
+        }
+        fake_dbx.list_catalog_table_columns.return_value = {
+            "sales_analytics": {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE")]},
+            "other_schema": {"missing_table": [("Id", "BIGINT")]},
+        }
+        orig_fn = self.svc._databricks_client
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        try:
+            res = self.svc.check_data_availability(proj.project_id, scope="schema")
+        finally:
+            self.svc._databricks_client = orig_fn  # type: ignore[method-assign]
+
+        self.assertEqual(res["summary"]["total_checked"], 3)
+        self.assertEqual(res["summary"]["ready"], 1)
+        self.assertEqual(res["summary"]["missing_columns"], 1)
+        self.assertEqual(res["summary"]["missing_tables"], 1)
+        by_name = {r["report_name"]: r for r in res["reports"]}
+        self.assertTrue(by_name["Rep_Model_Ready"]["can_proceed"])
+        self.assertEqual(by_name["Rep_Model_Cols"]["status"], "missing_columns")
+        self.assertFalse(by_name["Rep_Model_Cols"]["can_proceed"])
+        self.assertEqual(by_name["Rep_Model_Cols"]["missing_columns"], 1)
+        self.assertEqual(by_name["Rep_Model_Tbls"]["status"], "missing_tables")
+        self.assertFalse(by_name["Rep_Model_Tbls"]["can_proceed"])
+        self.assertEqual(by_name["Rep_Model_Tbls"]["missing_tables"], 1)
+
+        # Verify freeze_manifest strictly enforces Ready-only migration
+        with self.assertRaises(GovernanceError) as ctx:
+            self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Cols", "Rep_Model_Tbls"], "engineer@bank.com", "req_av_blk")
+        self.assertEqual(ctx.exception.code, "DATA_AVAILABILITY_BLOCKED")
+
+        mf_ready = self.svc.freeze_manifest(
+            proj.project_id,
+            ["Rep_Model_Ready", "Rep_Model_Cols", "Rep_Model_Tbls"],
+            "engineer@bank.com",
+            "req_av_ok",
+        )
+        self.assertEqual(mf_ready.report_ids, ["Rep_Model_Ready"])
+
+        # Now run Full Catalog scan — Rep_Model_Tbls should match `other_schema.missing_table` and become ready!
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        try:
+            cat_res = self.svc.check_data_availability(proj.project_id, scope="catalog")
+        finally:
+            self.svc._databricks_client = orig_fn  # type: ignore[method-assign]
+
+        self.assertEqual(cat_res["scope"], "catalog")
+        self.assertEqual(cat_res["summary"]["ready"], 2)
+        cat_by_name = {r["report_name"]: r for r in cat_res["reports"]}
+        self.assertTrue(cat_by_name["Rep_Model_Tbls"]["can_proceed"])
+        self.assertEqual(cat_by_name["Rep_Model_Tbls"]["matched_schema"], "other_schema")
+        self.assertIn("other_schema", cat_res["available_uc_tables"])
+
+        # Verify persisted availability survives a simulated server restart & routes matched_schema into /importBI prompt
+        self.svc._availability_cache.clear()
+        saved = self.svc.get_saved_availability(proj.project_id)
+        self.assertIsNotNone(saved)
+        mf_tbls = self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Tbls"], "engineer@bank.com", "req_av_cat_mf")
+        self.svc.approve_manifest(mf_tbls.manifest_id, mf_tbls.sha256, mf_tbls.target_catalog, mf_tbls.target_schema, "approver@bank.com", "ok", "req_av_cat_apr")
+        run_cat = self.svc.start_run(mf_tbls.manifest_id, "engineer@bank.com", "idem_av_cat_1", "req_av_cat_run")
+        w2_b = next(b for b in run_cat.batches if b.wave == 2)
+        self.assertIn("prod_gold.other_schema", w2_b.generated_prompt)
+
+        # Verify Databricks App runtime detection disables local CLI cleanly
+        import os
+        from migration_factory.genie.cli_runner import detect_genie_cli
+
+        old_app = os.environ.get("DATABRICKS_APP_NAME")
+        os.environ["DATABRICKS_APP_NAME"] = "bi-migration-factory-prod"
+        try:
+            cli_info = detect_genie_cli()
+            self.assertTrue(cli_info["hosted_databricks_app"])
+            self.assertFalse(cli_info["installed"])
+        finally:
+            if old_app is None:
+                os.environ.pop("DATABRICKS_APP_NAME", None)
+            else:
+                os.environ["DATABRICKS_APP_NAME"] = old_app
+
 
 class TestRestApiLiveStartup(unittest.TestCase):
     def test_health_and_oauth_routes(self) -> None:

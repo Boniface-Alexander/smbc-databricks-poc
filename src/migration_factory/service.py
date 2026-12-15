@@ -62,6 +62,7 @@ from migration_factory.models import (
     ValidationResultRecord,
 )
 from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
+from migration_factory.packager.metric_view_builder import MetricViewSpec, build_metric_view_from_pbit
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager
 from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit, format_visual_spec_for_prompt
 from migration_factory.platform.discovery import discover_resources, test_account_connection
@@ -88,6 +89,9 @@ class MigrationFactoryService:
         self.cli_runner = GenieCliRunner(max_concurrent=3)
         self._model_cache: dict[tuple[str, str], tuple[float, ModelBundle]] = {}
         self._model_cache_lock = threading.Lock()
+        self._availability_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        self._availability_progress: dict[str, dict[str, Any]] = {}
+        self._availability_progress_lock = threading.Lock()
         self._model_cache_ttl_s = 900.0
         self._run_progress: dict[str, dict[str, Any]] = {}
         self._progress_lock = threading.Lock()
@@ -745,6 +749,507 @@ class MigrationFactoryService:
         )
         return self.evaluate_preflight(project_id)
 
+    def get_saved_availability(self, project_id: str) -> dict[str, Any] | None:
+        return self.repo.get_availability(project_id)
+
+    def get_availability_progress(self, project_id: str) -> dict[str, Any]:
+        with self._availability_progress_lock:
+            prog = self._availability_progress.get(project_id)
+            if prog:
+                return dict(prog)
+        saved = self.repo.get_availability(project_id)
+        if saved:
+            return {
+                "project_id": project_id,
+                "status": "ready",
+                "percent": 100,
+                "stage": f"Loaded saved availability ({saved.get('summary', {}).get('total_checked', 0)} report(s)).",
+                "completed_reports": saved.get("summary", {}).get("total_checked", 0),
+                "total_reports": saved.get("summary", {}).get("total_checked", 0),
+                "result": saved,
+            }
+        return {
+            "project_id": project_id,
+            "status": "idle",
+            "percent": 0,
+            "stage": "Not scanned yet.",
+            "completed_reports": 0,
+            "total_reports": 0,
+            "result": None,
+        }
+
+    def start_availability_scan_async(
+        self,
+        project_id: str,
+        report_ids: list[str] | None = None,
+        scope: str = "schema",
+    ) -> dict[str, Any]:
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+
+        init_prog = {
+            "project_id": project_id,
+            "status": "scanning",
+            "percent": 5,
+            "stage": "Starting Unity Catalog & Fabric availability scan…",
+            "completed_reports": 0,
+            "total_reports": len(report_ids) if report_ids else 0,
+            "result": None,
+            "error": None,
+        }
+        with self._availability_progress_lock:
+            self._availability_progress[project_id] = init_prog
+
+        def _bg() -> None:
+            try:
+                res = self.check_data_availability(
+                    project_id=project_id,
+                    report_ids=report_ids,
+                    scope=scope,
+                    _track_progress=True,
+                )
+                with self._availability_progress_lock:
+                    self._availability_progress[project_id] = {
+                        "project_id": project_id,
+                        "status": "ready",
+                        "percent": 100,
+                        "stage": f"Scan complete — {res['summary']['ready']} Ready, {res['summary']['missing_columns'] + res['summary']['missing_tables']} Blocked.",
+                        "completed_reports": res["summary"]["total_checked"],
+                        "total_reports": res["summary"]["total_checked"],
+                        "result": res,
+                        "error": None,
+                    }
+            except Exception as exc:
+                with self._availability_progress_lock:
+                    self._availability_progress[project_id] = {
+                        "project_id": project_id,
+                        "status": "failed",
+                        "percent": 100,
+                        "stage": f"Scan failed: {exc}",
+                        "completed_reports": 0,
+                        "total_reports": 0,
+                        "result": None,
+                        "error": str(exc),
+                    }
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return init_prog
+
+    def _update_avail_progress(self, project_id: str, **fields: Any) -> None:
+        with self._availability_progress_lock:
+            cur = self._availability_progress.setdefault(project_id, {"project_id": project_id, "status": "scanning"})
+            cur.update(fields)
+
+    def _persisted_availability_map(self, project_id: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        saved = self.repo.get_availability(project_id)
+        if saved and isinstance(saved.get("reports"), list):
+            for r in saved["reports"]:
+                if r.get("report_id"):
+                    out[str(r["report_id"])] = r
+        out.update(self._availability_cache.get(project_id, {}))
+        return out
+
+    def check_data_availability(
+        self,
+        project_id: str,
+        report_ids: list[str] | None = None,
+        scope: str = "schema",
+        _track_progress: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Live Table & Column Availability Advisor:
+        Inspects each selected report's Power BI semantic model tables & columns and checks
+        their availability against Databricks Unity Catalog:
+          - scope='schema': checks only `target_catalog.target_schema`
+          - scope='catalog': scans ALL accessible schemas in `target_catalog`
+        Returns per-report availability status (`ready` | `missing_columns` | `missing_tables` | `error`)
+        plus a complete table-by-table and column-by-column breakdown.
+        """
+        from migration_factory.packager.metric_view_builder import _camel_to_snake, _norm_key
+
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+
+        scan_scope = "catalog" if str(scope or "").lower() == "catalog" else "schema"
+        kind, client, cfg = self._source_client(proj)
+        ws_id = proj.source_workspace_id or "default"
+        raw_models = client.list_semantic_models(ws_id)
+        raw_reports = client.list_reports(ws_id)
+        model_lookup = {m["model_id"]: m for m in raw_models}
+        models_by_slug = {slugify(m["name"]): m["model_id"] for m in raw_models if m.get("name")}
+
+        selected_set = set(report_ids) if report_ids else None
+        target_reports = [r for r in raw_reports if selected_set is None or r["report_id"] in selected_set]
+
+        # Fetch UC tables & columns for either the target schema or the full catalog
+        if _track_progress:
+            self._update_avail_progress(
+                project_id,
+                percent=15,
+                total_reports=len(target_reports),
+                stage=f"Scanning Databricks {'full catalog ' + proj.target_catalog if scan_scope == 'catalog' else proj.target_catalog + '.' + proj.target_schema}…",
+            )
+        dbx = self._databricks_client(proj)
+        uc_catalog_map: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        dbx_error: str | None = None
+        if dbx and proj.target_catalog:
+            try:
+                if scan_scope == "catalog":
+                    uc_catalog_map = dbx.list_catalog_table_columns(proj.target_catalog)
+                elif proj.target_schema:
+                    uc_catalog_map = {
+                        proj.target_schema: dbx.list_schema_table_columns(proj.target_catalog, proj.target_schema)
+                    }
+            except Exception as exc:
+                dbx_error = str(exc)
+        elif not dbx:
+            dbx_error = "No target Databricks account configured for this project."
+
+        schema_indexes: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        total_uc_tables = 0
+        for sch_name, tbl_map in uc_catalog_map.items():
+            tnames = list(tbl_map.keys())
+            total_uc_tables += len(tnames)
+            schema_indexes[sch_name] = (
+                {t.lower(): t for t in tnames},
+                {_norm_key(t): t for t in tnames},
+            )
+
+        mappings_by_key: dict[tuple[str, str], TableMappingRule] = {
+            (m.source_model_id, m.pbi_table.lower()): m for m in self.repo.get_mappings(project_id)
+        }
+        mappings_by_table: dict[str, TableMappingRule] = {
+            m.pbi_table.lower(): m for m in self.repo.get_mappings(project_id)
+        }
+
+        def _match_in_schema(sch_name: str, mid: str, pbi_tbl: str) -> tuple[str | None, dict[str, str]]:
+            rule = mappings_by_key.get((mid, pbi_tbl.lower())) or mappings_by_table.get(pbi_tbl.lower())
+            renames = dict(rule.column_renames) if rule and rule.column_renames else {}
+            by_ex, by_nm = schema_indexes.get(sch_name, ({}, {}))
+            if rule and rule.uc_table and (not rule.uc_schema or rule.uc_schema.lower() == sch_name.lower()):
+                cand = by_ex.get(rule.uc_table.lower()) or by_nm.get(_norm_key(rule.uc_table))
+                if cand:
+                    return cand, renames
+            hit = by_ex.get(pbi_tbl.lower()) or by_ex.get(_camel_to_snake(pbi_tbl)) or by_nm.get(_norm_key(pbi_tbl))
+            return hit, renames
+
+        def _pick_best_schema(mid: str, rname: str, pbi_table_names: list[str]) -> str:
+            if not uc_catalog_map:
+                return proj.target_schema
+            if scan_scope == "schema" or len(uc_catalog_map) == 1:
+                return next(iter(uc_catalog_map.keys()))
+            r_slug = slugify(rname)
+            best_sch = proj.target_schema if proj.target_schema in uc_catalog_map else next(iter(uc_catalog_map.keys()))
+            best_score: tuple[int, int, int] = (-1, -1, -1)
+            for sch_name in uc_catalog_map:
+                hits = sum(1 for tn in pbi_table_names if _match_in_schema(sch_name, mid, tn)[0] is not None)
+                slug_bonus = 1 if slugify(sch_name) == r_slug else 0
+                pref_bonus = 1 if sch_name == proj.target_schema else 0
+                score = (hits, slug_bonus, pref_bonus)
+                if score > best_score:
+                    best_score = score
+                    best_sch = sch_name
+            return best_sch
+
+        def _match_uc_tbl(mid: str, pbi_tbl: str, preferred_schema: str) -> tuple[str | None, str | None, dict[str, str]]:
+            # 1. Check preferred schema first
+            hit, renames = _match_in_schema(preferred_schema, mid, pbi_tbl)
+            if hit:
+                return preferred_schema, hit, renames
+            # 2. In full-catalog mode, check all other schemas in the catalog
+            if scan_scope == "catalog":
+                for sch_name in uc_catalog_map:
+                    if sch_name == preferred_schema:
+                        continue
+                    h2, r2 = _match_in_schema(sch_name, mid, pbi_tbl)
+                    if h2:
+                        return sch_name, h2, r2
+            return None, None, renames
+
+        def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]], renames: dict[str, str]) -> tuple[str, str] | None:
+            mapped_name = renames.get(pbi_col) or renames.get(pbi_col.lower()) or pbi_col
+            by_ex = {c.lower(): (c, t) for c, t in uc_cols}
+            if mapped_name.lower() in by_ex:
+                return by_ex[mapped_name.lower()]
+            snake = _camel_to_snake(mapped_name)
+            if snake in by_ex:
+                return by_ex[snake]
+            by_nm = {_norm_key(c): (c, t) for c, t in uc_cols}
+            if _norm_key(mapped_name) in by_nm:
+                return by_nm[_norm_key(mapped_name)]
+            return None
+
+        # Pre-fetch each unique semantic model ONCE in parallel (skip slow Report/Layout downloads!)
+        unique_models: dict[str, str] = {}
+        report_model_map: dict[str, tuple[str, str]] = {}
+        for rep in target_reports:
+            rid = rep["report_id"]
+            rname = str(rep.get("name") or rid)
+            mid = rep.get("model_id") or models_by_slug.get(slugify(rname)) or (raw_models[0]["model_id"] if raw_models else "")
+            m_name = str(model_lookup.get(mid, {}).get("name") or mid or "Unbound Model")
+            report_model_map[rid] = (mid, m_name)
+            if mid and mid not in unique_models:
+                unique_models[mid] = m_name
+
+        fetched_models: dict[str, tuple[ModelBundle | None, str | None]] = {}
+        if not dbx_error and unique_models:
+            done_models = 0
+            total_models = len(unique_models)
+            model_lock = threading.Lock()
+            if _track_progress:
+                self._update_avail_progress(
+                    project_id,
+                    percent=35,
+                    stage=f"Inspecting {total_models} Power BI semantic model(s) across {len(target_reports)} report(s)…",
+                )
+
+            def _load_model(pair: tuple[str, str]) -> tuple[str, ModelBundle | None, str | None]:
+                nonlocal done_models
+                m_id, m_nm = pair
+                try:
+                    mb = self._fetch_model_cached(proj, kind, client, cfg, m_id, m_nm)
+                    res_m = (m_id, mb, None)
+                except Exception as exc:
+                    res_m = (m_id, None, str(exc)[:260])
+                if _track_progress:
+                    with model_lock:
+                        done_models += 1
+                        pct = min(92, 35 + int(55 * done_models / max(1, total_models)))
+                        self._update_avail_progress(
+                            project_id,
+                            percent=pct,
+                            completed_reports=min(len(target_reports), done_models),
+                            stage=f"Inspected {done_models}/{total_models} semantic model(s) ({m_nm})…",
+                        )
+                return res_m
+
+            items_m = list(unique_models.items())
+            if len(items_m) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(items_m))) as pool:
+                    for m_id, mb, merr in pool.map(_load_model, items_m):
+                        fetched_models[m_id] = (mb, merr)
+            else:
+                m_id, mb, merr = _load_model(items_m[0])
+                fetched_models[m_id] = (mb, merr)
+
+        def _inspect_one(rep: dict[str, Any]) -> dict[str, Any]:
+            rid = rep["report_id"]
+            rname = str(rep.get("name") or rid)
+            mid, m_name = report_model_map[rid]
+
+            if dbx_error:
+                return {
+                    "report_id": rid,
+                    "report_name": rname,
+                    "model_id": mid,
+                    "model_name": m_name,
+                    "status": "error",
+                    "can_proceed": False,
+                    "total_tables": 0,
+                    "available_tables": 0,
+                    "missing_tables": 0,
+                    "total_columns": 0,
+                    "available_columns": 0,
+                    "missing_columns": 0,
+                    "error": dbx_error,
+                    "tables": [],
+                }
+
+            try:
+                mb, merr = fetched_models.get(mid, (None, "No semantic model bound to this report."))
+                if merr or mb is None:
+                    raise RuntimeError(merr or "Failed to load semantic model definition.")
+                model_node = mb.tmsl_bim.get("model") or {}
+                rels = model_node.get("relationships") or []
+                rel_tables = {
+                    str(r.get("fromTable") or "").lower() for r in rels
+                } | {
+                    str(r.get("toTable") or "").lower() for r in rels
+                }
+
+                cand_pbi_tables = [
+                    str(t.get("name") or "").strip()
+                    for t in (model_node.get("tables") or [])
+                    if str(t.get("name") or "").strip()
+                    and not str(t.get("name") or "").startswith(("LocalDateTable_", "DateTableTemplate_"))
+                ]
+                preferred_schema = _pick_best_schema(mid, rname, cand_pbi_tables)
+
+                table_reports: list[dict[str, Any]] = []
+                total_tables = 0
+                avail_tables = 0
+                total_cols = 0
+                avail_cols = 0
+
+                for tbl in model_node.get("tables") or []:
+                    tname = str(tbl.get("name") or "").strip()
+                    if not tname or tname.startswith(("LocalDateTable_", "DateTableTemplate_")):
+                        continue
+
+                    part_types = {str((p.get("source") or {}).get("type") or "").lower() for p in (tbl.get("partitions") or [])}
+                    is_param_only = bool(part_types) and part_types == {"calculated"} and tname.lower() not in rel_tables
+
+                    raw_cols = [
+                        c
+                        for c in (tbl.get("columns") or [])
+                        if str(c.get("name") or "").strip()
+                        and not str(c.get("name") or "").startswith("RowNumber")
+                        and str(c.get("type") or "").lower() != "rownumber"
+                    ]
+                    # Skip disconnected parameter-only tables that aren't in Databricks (e.g. What-If slider tables)
+                    matched_sch, matched_tbl, renames = _match_uc_tbl(mid, tname, preferred_schema)
+                    if is_param_only and not matched_tbl:
+                        continue
+
+                    uc_cols = uc_catalog_map.get(matched_sch or "", {}).get(matched_tbl or "", []) if matched_tbl else []
+                    col_rows: list[dict[str, Any]] = []
+                    t_avail_cols = 0
+                    for c in raw_cols:
+                        cname = str(c.get("name") or "").strip()
+                        is_calc_col = str(c.get("type") or "").lower() in ("calculated", "calculatedtablecolumn")
+                        mc = _match_uc_col(cname, uc_cols, renames) if matched_tbl else None
+                        if mc:
+                            t_avail_cols += 1
+                            col_rows.append(
+                                {
+                                    "pbi_column": cname,
+                                    "dbx_column": mc[0],
+                                    "data_type": mc[1],
+                                    "available": True,
+                                    "is_calculated": is_calc_col,
+                                }
+                            )
+                        else:
+                            col_rows.append(
+                                {
+                                    "pbi_column": cname,
+                                    "dbx_column": None,
+                                    "data_type": "MISSING",
+                                    "available": False,
+                                    "is_calculated": is_calc_col,
+                                }
+                            )
+
+                    t_total_cols = len(col_rows)
+                    t_missing_cols = t_total_cols - t_avail_cols
+                    total_tables += 1
+                    total_cols += t_total_cols
+                    avail_cols += t_avail_cols
+
+                    if not matched_tbl:
+                        t_status = "missing"
+                    elif t_missing_cols > 0:
+                        avail_tables += 1
+                        t_status = "partial"
+                    else:
+                        avail_tables += 1
+                        t_status = "available"
+
+                    table_reports.append(
+                        {
+                            "pbi_table": tname,
+                            "dbx_schema": matched_sch,
+                            "dbx_table": matched_tbl,
+                            "status": t_status,
+                            "total_columns": t_total_cols,
+                            "available_columns": t_avail_cols,
+                            "missing_columns": t_missing_cols,
+                            "columns": col_rows,
+                        }
+                    )
+
+                # Sort missing tables first, then partial, then available
+                rank = {"missing": 0, "partial": 1, "available": 2}
+                table_reports.sort(key=lambda x: (rank.get(x["status"], 9), x["pbi_table"].lower()))
+
+                missing_tables = total_tables - avail_tables
+                missing_cols = total_cols - avail_cols
+                if missing_tables > 0:
+                    r_status = "missing_tables"
+                    can_proceed = False
+                elif missing_cols > 0:
+                    r_status = "missing_columns"
+                    can_proceed = False
+                else:
+                    r_status = "ready"
+                    can_proceed = total_tables > 0
+
+                return {
+                    "report_id": rid,
+                    "report_name": rname,
+                    "model_id": mid,
+                    "model_name": m_name,
+                    "matched_schema": preferred_schema if avail_tables > 0 else None,
+                    "status": r_status,
+                    "can_proceed": can_proceed,
+                    "total_tables": total_tables,
+                    "available_tables": avail_tables,
+                    "missing_tables": missing_tables,
+                    "total_columns": total_cols,
+                    "available_columns": avail_cols,
+                    "missing_columns": missing_cols,
+                    "error": None,
+                    "tables": table_reports,
+                }
+            except Exception as exc:
+                return {
+                    "report_id": rid,
+                    "report_name": rname,
+                    "model_id": mid,
+                    "model_name": m_name,
+                    "status": "error",
+                    "can_proceed": False,
+                    "total_tables": 0,
+                    "available_tables": 0,
+                    "missing_tables": 0,
+                    "total_columns": 0,
+                    "available_columns": 0,
+                    "missing_columns": 0,
+                    "error": str(exc)[:260],
+                    "tables": [],
+                }
+
+        report_results = [_inspect_one(r) for r in target_reports]
+
+        # Merge into persisted per-project availability so single-report re-checks keep other reports intact
+        proj_cache = self._availability_cache.setdefault(project_id, {})
+        prev_saved = self.repo.get_availability(project_id)
+        merged_by_id: dict[str, dict[str, Any]] = {}
+        if selected_set is not None and prev_saved and prev_saved.get("scope") == scan_scope:
+            for prev_r in prev_saved.get("reports") or []:
+                if prev_r.get("report_id"):
+                    merged_by_id[str(prev_r["report_id"])] = prev_r
+        for rr in report_results:
+            proj_cache[rr["report_id"]] = rr
+            merged_by_id[rr["report_id"]] = rr
+        final_reports = list(merged_by_id.values())
+
+        summary = {
+            "total_checked": len(final_reports),
+            "ready": sum(1 for r in final_reports if r["status"] == "ready"),
+            "missing_columns": sum(1 for r in final_reports if r["status"] == "missing_columns"),
+            "missing_tables": sum(1 for r in final_reports if r["status"] == "missing_tables"),
+            "errors": sum(1 for r in final_reports if r["status"] == "error"),
+        }
+        payload = {
+            "project_id": project_id,
+            "scope": scan_scope,
+            "target_catalog": proj.target_catalog,
+            "target_schema": proj.target_schema,
+            "schemas_scanned": sorted(uc_catalog_map.keys()),
+            "available_uc_tables": {sch: sorted(tbls.keys()) for sch, tbls in uc_catalog_map.items()},
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "schema_table_count": total_uc_tables,
+            "dbx_error": dbx_error,
+            "summary": summary,
+            "reports": final_reports,
+        }
+        self.repo.save_availability(project_id, payload)
+        return payload
+
     # --- Mappings ---
     def get_mappings(self, project_id: str) -> list[TableMappingRule]:
         return self.repo.get_mappings(project_id)
@@ -773,6 +1278,25 @@ class MigrationFactoryService:
             raise GovernanceError("EMPTY_SELECTION", "Select at least one active report before freezing a manifest.", 400)
 
         active_reports = [r for r in selected if not r["retired"] and r["readiness"] != ReadinessState.UNSUPPORTED.value]
+        # Enforce Data Availability Gate (persisted across restarts): exclude any report checked as blocked
+        avail_cache = self._persisted_availability_map(project_id)
+        avail_blocked = [
+            r["name"]
+            for r in active_reports
+            if r["report_id"] in avail_cache and not avail_cache[r["report_id"]].get("can_proceed", True)
+        ]
+        if avail_blocked:
+            active_reports = [
+                r
+                for r in active_reports
+                if r["report_id"] not in avail_cache or avail_cache[r["report_id"]].get("can_proceed", True)
+            ]
+            if not active_reports:
+                raise GovernanceError(
+                    "DATA_AVAILABILITY_BLOCKED",
+                    f"Cannot proceed — missing required Databricks tables/columns for: {', '.join(avail_blocked)}. Fix them and re-check availability first.",
+                    409,
+                )
         retired_ids = [r["report_id"] for r in all_reports.values() if r["retired"]]
         blockers = [r["name"] for r in active_reports if r["readiness"] == ReadinessState.NEEDS_GOLD_VIEW.value]
         if blockers:
@@ -1359,11 +1883,41 @@ class MigrationFactoryService:
                             batch_pdf_filenames.append(res["pdf_filename"])
 
                 batch_lbl = f"Batch {b_idx}/{len(report_chunks)} " if len(report_chunks) > 1 else ""
+                # Route each batch to the exact data schema verified by Data Availability (when present)
+                avail_map = self._persisted_availability_map(proj.project_id)
+                batch_schemas = [
+                    str(avail_map[rid].get("matched_schema"))
+                    for rid in chunk_rids
+                    if rid in avail_map and avail_map[rid].get("matched_schema")
+                ]
+                eff_schema = batch_schemas[0] if (batch_schemas and len(set(batch_schemas)) == 1) else proj.target_schema
+                eff_mappings_dict: dict[tuple[str, str], TableMappingRule] = {
+                    (m.source_model_id, m.pbi_table.lower()): m for m in mappings
+                }
+                for rid in chunk_rids:
+                    av_r = avail_map.get(rid)
+                    if not av_r:
+                        continue
+                    mid_r = str(av_r.get("model_id") or "")
+                    for tr in av_r.get("tables") or []:
+                        if tr.get("dbx_table") and tr.get("dbx_schema"):
+                            k_m = (mid_r, str(tr["pbi_table"]).lower())
+                            if k_m not in eff_mappings_dict:
+                                eff_mappings_dict[k_m] = TableMappingRule(
+                                    source_model_id=mid_r or "model",
+                                    pbi_table=str(tr["pbi_table"]),
+                                    uc_catalog=proj.target_catalog,
+                                    uc_schema=str(tr["dbx_schema"]),
+                                    uc_table=str(tr["dbx_table"]),
+                                    uc_verified=True,
+                                )
+                eff_mappings = list(eff_mappings_dict.values())
+
                 if has_shared_model:
                     prompt = genie.generate_wave2_prompt(
                         volume_path=display_vol,
                         target_catalog=proj.target_catalog,
-                        target_schema=proj.target_schema,
+                        target_schema=eff_schema,
                         validated_metric_views=shared_mv_fqns,
                         report_names=batch_report_names,
                         visual_briefs=batch_visual_briefs,
@@ -1374,9 +1928,9 @@ class MigrationFactoryService:
                     prompt = genie.generate_single_pass_prompt(
                         volume_path=display_vol,
                         target_catalog=proj.target_catalog,
-                        target_schema=proj.target_schema,
+                        target_schema=eff_schema,
                         dim_date_table=proj.dim_date_table,
-                        mappings=mappings,
+                        mappings=eff_mappings,
                         report_names=batch_report_names,
                         visual_briefs=batch_visual_briefs,
                         pdf_filenames=batch_pdf_filenames,
@@ -1439,21 +1993,29 @@ class MigrationFactoryService:
         catalog: str,
         configured_schema: str,
         report_name: str,
+        preferred_schema: str | None = None,
     ) -> tuple[str, list[str], dict[str, list[tuple[str, str]]], str]:
         """
         Resolves the Databricks schema holding the report's actual source tables.
-        If `configured_schema` (e.g. 'default') has no tables, auto-matches a sibling schema
-        in `catalog` matching the report name (e.g. 'competitive_marketing_analysis').
+        Prefers `preferred_schema` (from Data Availability scan) first, then `configured_schema`,
+        and only falls back to slug-matching a sibling schema when no tables exist in the primary schema.
         """
         if not dbx or not catalog:
-            return configured_schema, [], {}, ""
+            return preferred_schema or configured_schema, [], {}, ""
 
-        chosen_schema = configured_schema
+        chosen_schema = preferred_schema or configured_schema
         uc_tables: list[str] = []
         try:
-            uc_tables = [str(t.get("name")) for t in dbx.list_tables(catalog, configured_schema) if t.get("name")]
+            uc_tables = [str(t.get("name")) for t in dbx.list_tables(catalog, chosen_schema) if t.get("name")]
         except Exception:
             uc_tables = []
+
+        if not uc_tables and preferred_schema and preferred_schema != configured_schema:
+            chosen_schema = configured_schema
+            try:
+                uc_tables = [str(t.get("name")) for t in dbx.list_tables(catalog, configured_schema) if t.get("name")]
+            except Exception:
+                uc_tables = []
 
         if not uc_tables:
             rep_slug = slugify(report_name)
@@ -1488,6 +2050,146 @@ class MigrationFactoryService:
                         f"Run: GRANT USE SCHEMA, SELECT ON SCHEMA {catalog}.{chosen_schema} TO `<your_user>`;"
                     )
         return chosen_schema, uc_tables, cols_map, perm_warning
+
+    def _compile_and_deploy_metric_view(
+        self,
+        *,
+        dbx: LiveDatabricksClient | None,
+        proj: MigrationProject,
+        run_id: str,
+        batch_id: str,
+        view_base_name: str,
+        source_model_id: str,
+        data_schema: str,
+        pbit_path: str,
+        uc_tables: list[str],
+        cols_map: dict[str, list[tuple[str, str]]],
+        local_dir: Path,
+        record_item: bool = True,
+    ) -> tuple[MetricViewSpec | None, bool, str, Path | None]:
+        """
+        Compiles a Power BI semantic model (.pbit) into a Databricks Unity Catalog Metric View
+        (YAML v1.1), deploys it via Databricks SQL Warehouse, saves pre-deploy rollback snapshots,
+        and records V3 validation evidence + a semantic_model migration item.
+        """
+        now = datetime.now(timezone.utc)
+        # Prefer creating the Metric View in `data_schema` (where the data lives!) first
+        view_schema = data_schema or proj.target_schema
+        mv_spec = build_metric_view_from_pbit(
+            view_base_name=view_base_name,
+            target_catalog=proj.target_catalog,
+            target_schema=view_schema,
+            source_catalog=proj.target_catalog,
+            source_schema=data_schema,
+            pbit_path=pbit_path,
+            available_uc_tables=uc_tables,
+            table_columns_map=cols_map,
+        )
+        if mv_spec is None:
+            return None, False, "Skipped Metric View (no matching UC tables resolved).", None
+
+        deployed = False
+        summary = (
+            f"Compiled Metric View `{mv_spec.plain_fqn}` locally "
+            f"({mv_spec.dimension_count} dims, {mv_spec.measure_count} measures, {mv_spec.join_count} joins)."
+        )
+        check_status = CheckStatus.REVIEW
+        mv_item_id = f"itm_{uuid.uuid4().hex[:8]}"
+
+        if dbx:
+            candidate_schemas = list(dict.fromkeys(s for s in (data_schema, proj.target_schema) if s))
+            prev_ddl: str | None = None
+            ok = False
+            detail = ""
+            for idx_s, cand_schema in enumerate(candidate_schemas):
+                cand_spec = (
+                    mv_spec
+                    if idx_s == 0
+                    else build_metric_view_from_pbit(
+                        view_base_name=view_base_name,
+                        target_catalog=proj.target_catalog,
+                        target_schema=cand_schema,
+                        source_catalog=proj.target_catalog,
+                        source_schema=data_schema,
+                        pbit_path=pbit_path,
+                        available_uc_tables=uc_tables,
+                        table_columns_map=cols_map,
+                    )
+                )
+                if cand_spec is None:
+                    continue
+                cand_prev = dbx.show_create_object(cand_spec.plain_fqn)
+                cand_ok, cand_detail = dbx.deploy_metric_view(cand_spec.ddl_sql, proj.target_warehouse_path)
+                mv_spec, prev_ddl, ok, detail = cand_spec, cand_prev, cand_ok, cand_detail
+                if ok or "PERMISSION_DENIED" not in detail.upper():
+                    break
+
+            if ok:
+                deployed = True
+                check_status = CheckStatus.PASS
+                action_taken = "updated" if prev_ddl else "created"
+                self.repo.save_rollback_snapshot(
+                    run_id=run_id,
+                    item_id=mv_item_id,
+                    asset_type="metric_view",
+                    display_name=mv_spec.view_name,
+                    target_object_id=mv_spec.plain_fqn,
+                    action_taken=action_taken,
+                    previous_payload=prev_ddl or "",
+                )
+                summary = (
+                    f"{'Updated' if prev_ddl else 'Created'} live Unity Catalog Metric View `{mv_spec.plain_fqn}` "
+                    f"({mv_spec.dimension_count} dimensions, {mv_spec.measure_count} measures, {mv_spec.join_count} joins)."
+                )
+            else:
+                check_status = CheckStatus.REVIEW
+                summary = (
+                    f"Metric View `{mv_spec.plain_fqn}` SQL deploy skipped ({detail[:180]}); "
+                    f"dashboard fell back to direct UC table queries."
+                )
+
+        mv_sql_path = local_dir / f"{mv_spec.view_name}.sql"
+        mv_yaml_path = local_dir / f"{mv_spec.view_name}.metric_view.yaml"
+        mv_sql_path.write_text(mv_spec.ddl_sql, encoding="utf-8")
+        mv_yaml_path.write_text(mv_spec.yaml_body, encoding="utf-8")
+        mv_sha = hashlib.sha256(mv_spec.ddl_sql.encode("utf-8")).hexdigest()
+
+        if record_item:
+            self.repo.save_item(
+                MigrationItemRecord(
+                    item_id=mv_item_id,
+                    run_id=run_id,
+                    batch_id=batch_id,
+                    asset_type="semantic_model",
+                    source_id=source_model_id or mv_spec.view_name,
+                    display_name=mv_spec.view_name,
+                    readiness_state=ReadinessState.READY if deployed or not dbx else ReadinessState.NEEDS_REVIEW,
+                    artifact_sha256=mv_sha,
+                    artifact_path=str(mv_sql_path),
+                    target_object_id=mv_spec.plain_fqn if (deployed or not dbx) else None,
+                    state="promoted" if deployed else "validated",
+                    updated_at=now,
+                )
+            )
+            self.repo.save_validation_results(
+                [
+                    ValidationResultRecord(
+                        evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        item_id=mv_item_id,
+                        asset_name=mv_spec.view_name,
+                        check_code="V3",
+                        check_name="Unity Catalog Metric View Deployment",
+                        status=check_status,
+                        summary=summary,
+                        executed_at=now,
+                    )
+                ]
+            )
+
+        # Only bind Lakeview dashboard SQL to the Metric View if it was deployed live (or offline compile mode)
+        active_mv = mv_spec if (deployed or not dbx) else None
+        return active_mv, deployed, summary, mv_sql_path
 
     def _execute_direct_automated_run(
         self,
@@ -1544,6 +2246,7 @@ class MigrationFactoryService:
         item_ids: list[str] = []
         artifacts: list[dict[str, Any]] = []
         any_errors = False
+        deployed_mv_cache: dict[tuple[str, str], MetricViewSpec | None] = {}
 
         # Pre-fetch models + report layouts in parallel (uses shared model cache)
         def _prefetch_direct(rid: str) -> tuple[str, dict[str, Any], ModelBundle | None, LayoutBundle | None, Exception | None]:
@@ -1596,9 +2299,46 @@ class MigrationFactoryService:
                     out_path=out_pbit,
                     static_resources=l_bundle.static_resources,
                 )
+                avail_rec = self._persisted_availability_map(proj.project_id).get(rid) or {}
                 data_schema, uc_tables, cols_map, perm_warn = self._resolve_report_data_schema(
-                    dbx, proj.target_catalog, proj.target_schema, rmeta["name"]
+                    dbx,
+                    proj.target_catalog,
+                    proj.target_schema,
+                    rmeta["name"],
+                    preferred_schema=avail_rec.get("matched_schema"),
                 )
+                mid = str(rmeta.get("model_id") or (manifest.model_ids[0] if manifest.model_ids else ""))
+                m_base_name = models_meta.get(mid) or rmeta["name"]
+                mv_cache_key = (mid or slug, data_schema)
+                if mv_cache_key not in deployed_mv_cache:
+                    mv_spec, mv_deployed, _, mv_sql_path = self._compile_and_deploy_metric_view(
+                        dbx=dbx,
+                        proj=proj,
+                        run_id=run_id,
+                        batch_id=batch_id,
+                        view_base_name=m_base_name,
+                        source_model_id=mid or rid,
+                        data_schema=data_schema,
+                        pbit_path=out_pbit,
+                        uc_tables=uc_tables,
+                        cols_map=cols_map,
+                        local_dir=local_dir,
+                        record_item=True,
+                    )
+                    deployed_mv_cache[mv_cache_key] = mv_spec
+                    if mv_spec and mv_sql_path and mv_sql_path.exists():
+                        artifacts.append(
+                            {
+                                "item_id": f"mv_{slugify(m_base_name)}",
+                                "filename": mv_sql_path.name,
+                                "sha256": hashlib.sha256(mv_sql_path.read_bytes()).hexdigest(),
+                                "byte_size": mv_sql_path.stat().st_size,
+                                "format": "metric_view_sql",
+                                "uploaded_to_uc": mv_deployed,
+                            }
+                        )
+                active_mv = deployed_mv_cache.get(mv_cache_key)
+
                 serialized = build_lvdash_from_pbit(
                     pbit_path=out_pbit,
                     display_name=rmeta["name"],
@@ -1607,6 +2347,7 @@ class MigrationFactoryService:
                     available_uc_tables=uc_tables,
                     table_columns_map=cols_map,
                     schema_permission_warning=perm_warn,
+                    metric_view=active_mv,
                 )
 
                 deployed_id: str | None = None
@@ -2043,13 +2784,26 @@ class MigrationFactoryService:
             self.repo.update_run(run_id, RunState.WAVE2_AWAITING_OPERATOR, current_wave=2)
             self.repo.append_audit(actor, "WAVE1_VALIDATED_WAVE2_STAGED", "run", run_id, correlation_id, {"wave2_pbit_count": len(wave2_item_ids), "notes": notes})
         else:
-            # Wave 2 live Lakeview Dashboard reconciliation
+            # Wave 2 live Lakeview Dashboard reconciliation (exact slug OR Genie timestamp/Migrated prefix match)
             live_dashboards = dbx.list_lakeview_dashboards() if dbx else []
-            dash_by_name = {slugify(str(d.get("display_name") or "")): d for d in live_dashboards}
+            live_dashboards_sorted = sorted(
+                live_dashboards,
+                key=lambda d: str(d.get("update_time") or d.get("create_time") or ""),
+                reverse=True,
+            )
+            dash_by_name = {slugify(str(d.get("display_name") or "")): d for d in live_dashboards_sorted}
             has_open_reviews = False
 
             for item in [i for i in run.items if i.batch_id == batch_id]:
-                matched = dash_by_name.get(slugify(item.display_name))
+                target_slug = slugify(item.display_name)
+                matched = dash_by_name.get(target_slug) or next(
+                    (
+                        d
+                        for d in live_dashboards_sorted
+                        if target_slug and (target_slug in slugify(str(d.get("display_name") or "")))
+                    ),
+                    None,
+                )
                 found = matched is not None
                 if not found:
                     has_open_reviews = True
@@ -2192,10 +2946,48 @@ class MigrationFactoryService:
         hp = dbx._resolve_warehouse_http_path()
 
         report_items = [i for i in run.items if i.asset_type == "report" and i.artifact_path and Path(i.artifact_path).exists()]
+        mv_items = [i for i in run.items if i.asset_type == "semantic_model" and i.target_object_id]
+        avail_map = self._persisted_availability_map(proj.project_id)
+
         for item in report_items:
             try:
+                avail_rec = avail_map.get(item.source_id) or {}
                 data_schema, uc_tables, cols_map, _ = self._resolve_report_data_schema(
-                    dbx, proj.target_catalog, proj.target_schema, item.display_name
+                    dbx,
+                    proj.target_catalog,
+                    proj.target_schema,
+                    item.display_name,
+                    preferred_schema=avail_rec.get("matched_schema"),
+                )
+                # Prefer querying the deployed Unity Catalog Metric View (MEASURE(...)) when present!
+                mv_fqn_for_item = ""
+                rep_slug = slugify(item.display_name)
+                matched_mv_item = next(
+                    (
+                        mi
+                        for mi in mv_items
+                        if slugify(mi.display_name) == rep_slug
+                        or rep_slug in slugify(mi.display_name)
+                        or slugify(mi.display_name) in rep_slug
+                    ),
+                    mv_items[0] if len(mv_items) == 1 else None,
+                )
+                if matched_mv_item and matched_mv_item.target_object_id:
+                    mv_fqn_for_item = matched_mv_item.target_object_id
+
+                mv_spec_parity = (
+                    build_metric_view_from_pbit(
+                        view_base_name=mv_fqn_for_item.split(".")[-1] if mv_fqn_for_item else item.display_name,
+                        target_catalog=mv_fqn_for_item.split(".")[0] if mv_fqn_for_item.count(".") == 2 else proj.target_catalog,
+                        target_schema=mv_fqn_for_item.split(".")[1] if mv_fqn_for_item.count(".") == 2 else data_schema,
+                        source_catalog=proj.target_catalog,
+                        source_schema=data_schema,
+                        pbit_path=item.artifact_path or "",
+                        available_uc_tables=uc_tables,
+                        table_columns_map=cols_map,
+                    )
+                    if mv_fqn_for_item
+                    else None
                 )
                 lvdash_json = build_lvdash_from_pbit(
                     pbit_path=item.artifact_path or "",
@@ -2204,6 +2996,7 @@ class MigrationFactoryService:
                     target_schema=data_schema,
                     available_uc_tables=uc_tables,
                     table_columns_map=cols_map,
+                    metric_view=mv_spec_parity,
                 )
                 doc = json.loads(lvdash_json)
                 datasets = doc.get("datasets") or []
@@ -2223,7 +3016,29 @@ class MigrationFactoryService:
                                 break
 
                 dbx_sql = (chosen_ds.get("queryLines") or [""])[0]
-                dbx_rows = dbx.execute_sql(hp, dbx_sql)
+                try:
+                    dbx_rows = dbx.execute_sql(hp, dbx_sql)
+                except Exception:
+                    # If Metric View wasn't deployed yet on Databricks, gracefully fall back to direct table SQL
+                    if mv_spec_parity is not None:
+                        fallback_doc = json.loads(
+                            build_lvdash_from_pbit(
+                                pbit_path=item.artifact_path or "",
+                                display_name=item.display_name,
+                                target_catalog=proj.target_catalog,
+                                target_schema=data_schema,
+                                available_uc_tables=uc_tables,
+                                table_columns_map=cols_map,
+                            )
+                        )
+                        fb_ds = next(
+                            (d for d in (fallback_doc.get("datasets") or []) if d.get("displayName") == chosen_ds.get("displayName")),
+                            (fallback_doc.get("datasets") or [chosen_ds])[0],
+                        )
+                        dbx_sql = (fb_ds.get("queryLines") or [""])[0]
+                        dbx_rows = dbx.execute_sql(hp, dbx_sql)
+                    else:
+                        raise
                 dbx_val: float | None = None
                 if dbx_rows:
                     first_val = next(iter(dbx_rows[0].values()), None)
@@ -2475,8 +3290,29 @@ class MigrationFactoryService:
         if not item:
             raise GovernanceError("ITEM_NOT_FOUND", f"Migration item '{item_id}' not found.", 404)
 
+        avail_rec = self._persisted_availability_map(proj.project_id).get(item.source_id) or {}
         data_schema, uc_tables, cols_map, perm_warn = self._resolve_report_data_schema(
-            dbx, proj.target_catalog, proj.target_schema, item.display_name
+            dbx,
+            proj.target_catalog,
+            proj.target_schema,
+            item.display_name,
+            preferred_schema=avail_rec.get("matched_schema"),
+        )
+        local_dir = Path(item.artifact_path).parent if item.artifact_path else Path(self.settings.staging_root) / "runs" / run_id
+        local_dir.mkdir(parents=True, exist_ok=True)
+        active_mv, mv_deployed, mv_summary, _ = self._compile_and_deploy_metric_view(
+            dbx=dbx,
+            proj=proj,
+            run_id=run_id,
+            batch_id=item.batch_id or "",
+            view_base_name=item.display_name,
+            source_model_id=item.source_id,
+            data_schema=data_schema,
+            pbit_path=item.artifact_path or "",
+            uc_tables=uc_tables,
+            cols_map=cols_map,
+            local_dir=local_dir,
+            record_item=True,
         )
 
         serialized = build_lvdash_from_pbit(
@@ -2487,6 +3323,7 @@ class MigrationFactoryService:
             available_uc_tables=uc_tables,
             table_columns_map=cols_map,
             schema_permission_warning=perm_warn,
+            metric_view=active_mv,
         )
 
         # Capture pre-deploy snapshot if a live dashboard already exists for this item/name
@@ -2550,6 +3387,12 @@ class MigrationFactoryService:
         item.state = "promoted"
         item.updated_at = datetime.now(timezone.utc)
         self.repo.save_item(item)
+        if active_mv and mv_deployed:
+            deployed["metric_view"] = active_mv.plain_fqn
+            deployed["metric_view_url"] = dbx.metric_view_explorer_url(
+                active_mv.catalog, active_mv.schema, active_mv.view_name
+            )
+            deployed["metric_view_summary"] = mv_summary
         self.repo.append_audit(actor, "DASHBOARD_DEPLOYED_TO_DATABRICKS", "item", item_id, correlation_id, deployed)
         return deployed
 
@@ -2743,11 +3586,13 @@ class MigrationFactoryService:
             except Exception:
                 pass
 
-        # Export Metric View DDL (real SHOW CREATE TABLE from Databricks if created, otherwise YAML template)
+        # Export Metric View DDL (real SHOW CREATE TABLE / DESCRIBE from Databricks, else local compiled SQL)
         for item in [i for i in run.items if i.asset_type == "semantic_model"]:
             fqn = item.target_object_id or f"{proj.target_catalog}.{proj.target_schema}.mv_{slugify(item.display_name)}"
             short = fqn.split(".")[-1]
             ddl = dbx.show_create_object(fqn) if dbx else None
+            if not ddl and item.artifact_path and Path(item.artifact_path).exists() and str(item.artifact_path).endswith(".sql"):
+                ddl = Path(item.artifact_path).read_text(encoding="utf-8")
             mv_path = out_dir / "metric_views" / f"{short}.sql"
             mv_path.write_text(
                 ddl or f"-- Pending Wave 1 Genie /importBI creation for {fqn}\n-- Manifest SHA-256: {manifest.sha256}\n",

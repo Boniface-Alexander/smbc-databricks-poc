@@ -93,6 +93,72 @@ def _extract_hex_colors(obj: Any) -> list[str]:
     return out
 
 
+def _parse_pbi_filters(raw_filters: Any) -> list[str]:
+    """Parses Power BI report/page/visual filters JSON into concise human-readable predicates."""
+    if not raw_filters:
+        return []
+    try:
+        flist = json.loads(raw_filters) if isinstance(raw_filters, str) else raw_filters
+    except Exception:
+        return []
+    if not isinstance(flist, list):
+        return []
+
+    cmp_ops = {0: "=", 1: ">", 2: ">=", 3: "<", 4: "<="}
+    out: list[str] = []
+    for f in flist:
+        if not isinstance(f, dict):
+            continue
+        fnode = f.get("filter") or {}
+        f_from = {str(x.get("Name")): str(x.get("Entity")) for x in (fnode.get("From") or []) if x.get("Name") and x.get("Entity")}
+        for w in fnode.get("Where") or []:
+            cond = (w or {}).get("Condition") or {}
+            if "In" in cond:
+                in_n = cond["In"]
+                exprs = in_n.get("Expressions") or []
+                vals = in_n.get("Values") or []
+                if not exprs or not vals:
+                    continue
+                col_n = (exprs[0] or {}).get("Column") or {}
+                src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+                ent = f_from.get(src, src)
+                prop = str(col_n.get("Property") or "")
+                rendered_vals = [
+                    str((vrow[0] or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
+                    for vrow in vals[:6]
+                    if isinstance(vrow, list) and vrow
+                ]
+                if ent and prop and rendered_vals:
+                    suffix = ", …" if len(vals) > 6 else ""
+                    out.append(f"{ent}[{prop}] IN ({', '.join(rendered_vals)}{suffix})")
+            elif "Comparison" in cond:
+                cmp = cond["Comparison"]
+                op = cmp_ops.get(int(cmp.get("ComparisonKind", -1)))
+                col_n = (cmp.get("Left") or {}).get("Column") or {}
+                src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+                ent = f_from.get(src, src)
+                prop = str(col_n.get("Property") or "")
+                lit = str((cmp.get("Right") or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
+                if ent and prop and op and lit:
+                    out.append(f"{ent}[{prop}] {op} {lit}")
+    return list(dict.fromkeys(out))
+
+
+def _extract_textbox_text(sv: dict[str, Any]) -> str:
+    """Extracts readable title/banner text from a Power BI textbox visual."""
+    chunks: list[str] = []
+    try:
+        for gen in ((sv.get("objects") or {}).get("general")) or []:
+            for para in ((gen.get("properties") or {}).get("paragraphs")) or []:
+                for run in (para.get("textRuns") or []):
+                    val = str((run or {}).get("value") or "").strip()
+                    if val:
+                        chunks.append(val)
+    except Exception:
+        pass
+    return " ".join(chunks).strip()[:160]
+
+
 def extract_visual_spec(
     report_json: dict[str, Any],
     static_resources: dict[str, bytes] | None = None,
@@ -134,7 +200,8 @@ def extract_visual_spec(
         except Exception:
             continue
 
-    # 2. Walk every page & visual container
+    # 2. Extract report-level global filters & walk every page / visual container
+    report_filters = _parse_pbi_filters(report_json.get("filters"))
     visual_type_counts: dict[str, int] = {}
     accent_colors: list[str] = []
     all_explicit_colors: list[str] = []
@@ -149,7 +216,10 @@ def extract_visual_spec(
             continue
         page_w = int(sec.get("width") or 1280)
         page_h = int(sec.get("height") or 720)
+        page_filters = _parse_pbi_filters(sec.get("filters"))
         page_visuals: list[dict[str, Any]] = []
+        page_slicers: list[dict[str, Any]] = []
+        page_headers: list[str] = []
 
         for vc in sec.get("visualContainers") or []:
             try:
@@ -165,7 +235,36 @@ def extract_visual_spec(
                 continue
             visual_type_counts[vt] = visual_type_counts.get(vt, 0) + 1
 
+            # Capture readable banner/header textboxes so Genie Code preserves section headings
+            if vt == "textbox":
+                txt = _extract_textbox_text(sv)
+                if txt and txt not in page_headers:
+                    page_headers.append(txt)
+                continue
+
             if vt in _DECORATIVE_VISUALS:
+                continue
+
+            # Capture slicers explicitly with their bound field & position
+            if vt == "slicer":
+                s_fields: list[str] = []
+                for role, items in (sv.get("projections") or {}).items():
+                    if isinstance(items, list):
+                        for it in items:
+                            qref = str((it or {}).get("queryRef") or "")
+                            if qref:
+                                s_fields.append(qref)
+                page_slicers.append(
+                    {
+                        "title": _extract_title(sv) or (s_fields[0] if s_fields else "Slicer"),
+                        "fields": s_fields,
+                        "x": round(float(vc.get("x") or 0), 1),
+                        "y": round(float(vc.get("y") or 0), 1),
+                        "width": round(float(vc.get("width") or 0), 1),
+                        "height": round(float(vc.get("height") or 0), 1),
+                        "filters": _parse_pbi_filters(vc.get("filters")),
+                    }
+                )
                 continue
 
             # Extract explicit series/dataPoint colors ONLY from active selectors matching this visual's actual Select columns
@@ -232,6 +331,7 @@ def extract_visual_spec(
                     "width": round(float(vc.get("width") or 0), 1),
                     "height": round(float(vc.get("height") or 0), 1),
                     "fields": proj_fields[:8],
+                    "filters": _parse_pbi_filters(vc.get("filters")),
                     "colors": [h for h in dp_colors if not _is_low_saturation_grey(h)][:6],
                 }
             )
@@ -241,6 +341,9 @@ def extract_visual_spec(
                 "page_name": page_name,
                 "width": page_w,
                 "height": page_h,
+                "header_texts": page_headers[:6],
+                "page_filters": page_filters,
+                "slicers": page_slicers,
                 "data_visual_count": len(page_visuals),
                 "visuals": page_visuals,
             }
@@ -263,6 +366,7 @@ def extract_visual_spec(
         "background_color": bg_color or "#FFFFFF",
         "foreground_color": fg_color or "#1A1A1A",
         "all_explicit_colors": all_explicit_colors[:20],
+        "report_filters": report_filters,
         "visual_type_counts": data_visual_types,
         "total_visual_containers": sum(visual_type_counts.values()),
         "pages": pages_out,
@@ -308,9 +412,20 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
         lines.append(f"      Visual Reference PDF: `{pdf_filename}` (MATCH exact layout, chart types & colors from this PDF)")
     lines.append(f"      Color Palette ({spec.get('theme_name', 'Theme')}): {pal_str}")
     lines.append(f"      Chart Types: {vt_str}")
+    rep_filters = spec.get("report_filters") or []
+    if rep_filters:
+        lines.append(f"      Report Filters: {'; '.join(rep_filters[:5])}")
     for pg in pages[:5]:
         v_brief = ", ".join(f"{v['visual_type']}({v['title'][:28]})" for v in (pg.get("visuals") or [])[:6])
-        if v_brief:
-            lines.append(f"      Page '{pg['page_name']}': {v_brief}")
+        slicers = [s["title"] for s in (pg.get("slicers") or [])]
+        pg_flts = pg.get("page_filters") or []
+        extras: list[str] = []
+        if slicers:
+            extras.append(f"Slicers: {', '.join(slicers[:4])}")
+        if pg_flts:
+            extras.append(f"Filters: {'; '.join(pg_flts[:3])}")
+        extra_txt = f" | {' | '.join(extras)}" if extras else ""
+        if v_brief or extras:
+            lines.append(f"      Page '{pg['page_name']}': {v_brief}{extra_txt}")
     return "\n".join(lines)
 

@@ -25,12 +25,15 @@ import { api } from '../api';
 import { FabricDeviceLoginButton } from './FabricDeviceLoginButton';
 import { SmartResourceField } from './SmartResourceField';
 import type {
+  AvailabilityProgress,
+  DataAvailabilityResponse,
   ManifestRecord,
   MigrationProject,
   MigrationRunRecord,
   PlatformAccount,
   PreflightResponse,
   ProjectReadiness,
+  ReportAvailability,
   RunProgress,
   TableMappingRule,
   ValidationResultRecord,
@@ -115,7 +118,16 @@ export const WizardView: React.FC<WizardProps> = ({
   const [batchSize, setBatchSize] = useState<number>(10);
   const [runningParity, setRunningParity] = useState(false);
   const [reportSearch, setReportSearch] = useState('');
-  const [reportFilter, setReportFilter] = useState<'all' | 'ready' | 'gold' | 'excluded'>('all');
+  const [reportFilter, setReportFilter] = useState<'all' | 'ready' | 'missing_cols' | 'missing_tables' | 'gold' | 'excluded'>('all');
+  const [availability, setAvailability] = useState<DataAvailabilityResponse | null>(null);
+  const [availabilityScope, setAvailabilityScope] = useState<'schema' | 'catalog'>('schema');
+  const [availabilityProgress, setAvailabilityProgress] = useState<AvailabilityProgress | null>(null);
+  const [checkingAvailability, setCheckingAvailability] = useState(false);
+  const [inlineMapSelections, setInlineMapSelections] = useState<Record<string, string>>({});
+  const [savingInlineMap, setSavingInlineMap] = useState<string | null>(null);
+  const [showPdfCompare, setShowPdfCompare] = useState<string | null>(null);
+  const [inspectedReportId, setInspectedReportId] = useState<string | null>(null);
+  const [inspectorFilter, setInspectorFilter] = useState<'all' | 'missing'>('all');
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
   const [pendingRollbackStage, setPendingRollbackStage] = useState<'full_rollback' | 'wave2' | 'wave1' | null>(null);
   const [snapshots, setSnapshots] = useState<
@@ -150,7 +162,28 @@ export const WizardView: React.FC<WizardProps> = ({
   const selectedTargetAccount = targetAccounts.find((a) => a.account_id === targetAccountId);
 
   useEffect(() => {
-    if (!activeProject) return;
+    if (!activeProject) {
+      setProjName('');
+      setSourceWorkspaceId('');
+      setSourceWorkspaceName('');
+      setPreflight(null);
+      setAvailability(null);
+      setAvailabilityProgress(null);
+      setInspectedReportId(null);
+      setSelectedReportIds([]);
+      setActiveStub(null);
+      setMappings([]);
+      setManifest(null);
+      setRun(null);
+      setRunProgress(null);
+      setValidation([]);
+      setSnapshots([]);
+      setPromotion(null);
+      setDeployedUrls({});
+      setReadiness(null);
+      setError(null);
+      return;
+    }
     setProjName(activeProject.name);
     setExecutionMode(activeProject.execution_mode || 'genie_two_wave');
     if (activeProject.source_mode !== 'demo') setSourceMode(activeProject.source_mode);
@@ -166,6 +199,8 @@ export const WizardView: React.FC<WizardProps> = ({
     setTargetWarehousePath(activeProject.target_warehouse_path || '');
     setStagingVolumePath(activeProject.staging_volume_path || '');
     setDimDateTable(activeProject.dim_date_table || 'prod_gold.common.dim_date');
+    setAvailability(null);
+    setInspectedReportId(null);
     loadProjectState(activeProject.project_id, Boolean(activeProject.source_account_id && activeProject.source_workspace_id));
   }, [activeProject?.project_id]);
 
@@ -188,13 +223,22 @@ export const WizardView: React.FC<WizardProps> = ({
 
   async function loadProjectState(projectId: string, runPreflight: boolean) {
     try {
-      const [mp, mfs, rns] = await Promise.all([
+      const [mp, mfs, rns, savedAv] = await Promise.all([
         api.getMappings(projectId),
         api.listManifests(projectId),
         api.listRuns(projectId),
+        api.getSavedAvailability(projectId).catch(() => ({ availability: null })),
       ]);
       setMappings(mp.mappings);
       setManifest(mfs.manifests[0] || null);
+      if (savedAv?.availability) {
+        setAvailability(savedAv.availability);
+        if (savedAv.availability.scope === 'catalog' || savedAv.availability.scope === 'schema') {
+          setAvailabilityScope(savedAv.availability.scope);
+        }
+      } else {
+        setAvailability(null);
+      }
       if (rns.runs.length > 0) {
         setRun(rns.runs[0]);
         const [val, snps, prog] = await Promise.all([
@@ -218,7 +262,14 @@ export const WizardView: React.FC<WizardProps> = ({
         ]);
         setPreflight(pf);
         setReadiness(rdy);
-        setSelectedReportIds(pf.reports.filter((r) => !r.retired && r.readiness !== 'unsupported').map((r) => r.report_id));
+        const blockedSaved = new Set(
+          (savedAv?.availability?.reports || []).filter((r) => !r.can_proceed).map((r) => r.report_id)
+        );
+        setSelectedReportIds(
+          pf.reports
+            .filter((r) => !r.retired && r.readiness !== 'unsupported' && !blockedSaved.has(r.report_id))
+            .map((r) => r.report_id)
+        );
       }
     } catch {
       // Errors surfaced when user explicitly inspects workspace
@@ -679,6 +730,193 @@ export const WizardView: React.FC<WizardProps> = ({
     setTimeout(() => setCopiedId(null), 1800);
   }
 
+  async function handleCheckAvailability(
+    checkAll: boolean = false,
+    scopeOverride?: 'schema' | 'catalog',
+    explicitReportIds?: string[]
+  ) {
+    if (!activeProject) return;
+    const activeScope = scopeOverride || availabilityScope;
+    setCheckingAvailability(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const targetIds = explicitReportIds
+        ? explicitReportIds
+        : !checkAll && selectedReportIds.length > 0
+        ? selectedReportIds
+        : undefined;
+
+      // Launch async background scan so large workspaces (50-70+ reports) stream live progress without timing out
+      const init = (await api.checkDataAvailability(
+        activeProject.project_id,
+        targetIds,
+        activeScope,
+        true
+      )) as AvailabilityProgress;
+      setAvailabilityProgress(init);
+
+      let finalRes: DataAvailabilityResponse | null = init.result || null;
+      for (let attempt = 0; attempt < 240 && !finalRes; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        const prog = await api.getAvailabilityProgress(activeProject.project_id);
+        setAvailabilityProgress(prog);
+        if (prog.status === 'ready' && prog.result) {
+          finalRes = prog.result;
+          break;
+        }
+        if (prog.status === 'failed') {
+          throw new Error(prog.error || prog.stage || 'Availability scan failed');
+        }
+      }
+      if (!finalRes) {
+        throw new Error('Availability scan timed out.');
+      }
+
+      const res = finalRes;
+      setAvailability(res);
+      setAvailabilityProgress(null);
+      const blockedIds = new Set(res.reports.filter((r) => !r.can_proceed).map((r) => r.report_id));
+      setSelectedReportIds((prev) => prev.filter((id) => !blockedIds.has(id)));
+      const firstBlocked = res.reports.find((r) => !r.can_proceed);
+      const nextInspect =
+        inspectedReportId && res.reports.some((r) => r.report_id === inspectedReportId)
+          ? inspectedReportId
+          : firstBlocked?.report_id || res.reports[0]?.report_id || null;
+      if (nextInspect) {
+        setActiveStub(null);
+        setInspectedReportId(nextInspect);
+      }
+      if (res.dbx_error) {
+        setError(`Databricks availability check warning: ${res.dbx_error}`);
+      } else {
+        const blockedCnt = res.summary.missing_columns + res.summary.missing_tables + res.summary.errors;
+        const scopeLabel =
+          res.scope === 'catalog'
+            ? `full catalog ${res.target_catalog} (${res.schemas_scanned?.length || 0} schemas)`
+            : `${res.target_catalog}.${res.target_schema}`;
+        setNotice(
+          `Checked ${res.summary.total_checked} report(s) against ${scopeLabel}: ` +
+            `${res.summary.ready} Ready to Proceed, ${blockedCnt} Blocked.`
+        );
+      }
+    } catch (e: unknown) {
+      setAvailabilityProgress(null);
+      setError(e instanceof Error ? e.message : 'Data availability check failed');
+    } finally {
+      setCheckingAvailability(false);
+    }
+  }
+
+  function exportAvailabilityCsv() {
+    if (!availability) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'Report',
+      'Semantic Model',
+      'Status',
+      'Can Proceed',
+      'Matched Schema',
+      'Tables Available',
+      'Tables Total',
+      'Columns Available',
+      'Columns Total',
+      'Missing Tables',
+      'Missing Columns',
+    ];
+    const rows = availability.reports.map((rep) => {
+      const missTbls = rep.tables
+        .filter((t) => t.status === 'missing')
+        .map((t) => t.pbi_table)
+        .join('; ');
+      const missCols = rep.tables
+        .filter((t) => t.status === 'partial')
+        .map((t) => `${t.dbx_table || t.pbi_table}: ${t.columns.filter((c) => !c.available).map((c) => c.pbi_column).join(', ')}`)
+        .join('; ');
+      return [
+        rep.report_name,
+        rep.model_name,
+        rep.status,
+        rep.can_proceed ? 'YES' : 'NO',
+        rep.matched_schema || availability.target_schema,
+        rep.available_tables,
+        rep.total_tables,
+        rep.available_columns,
+        rep.total_columns,
+        missTbls,
+        missCols,
+      ]
+        .map(esc)
+        .join(',');
+    });
+    const csv = [headers.map(esc).join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `readiness_${(activeProject?.name || 'migration').replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice('Downloaded Readiness Report (.csv).');
+  }
+
+  async function handleInlineMapTable(rep: ReportAvailability, pbiTable: string) {
+    if (!activeProject) return;
+    const key = `${rep.report_id}::${pbiTable}`;
+    const selectedTarget = inlineMapSelections[key];
+    if (!selectedTarget) return;
+    const [ucSch, ucTbl] = selectedTarget.includes('.')
+      ? selectedTarget.split('.', 2)
+      : [rep.matched_schema || targetSchema, selectedTarget];
+    setSavingInlineMap(key);
+    setError(null);
+    try {
+      const nextRule: TableMappingRule = {
+        source_model_id: rep.model_id || 'model',
+        pbi_table: pbiTable,
+        uc_catalog: targetCatalog,
+        uc_schema: ucSch,
+        uc_table: ucTbl,
+        column_renames: {},
+        uc_verified: true,
+        has_uc_comments: false,
+        has_pk_fk: false,
+      };
+      const filtered = mappings.filter(
+        (m) => !(m.source_model_id === nextRule.source_model_id && m.pbi_table.toLowerCase() === pbiTable.toLowerCase())
+      );
+      const saved = await api.saveMappings(activeProject.project_id, [...filtered, nextRule]);
+      setMappings(saved.mappings);
+      setNotice(`Mapped "${pbiTable}" → ${ucSch}.${ucTbl} — re-checking report…`);
+      await handleCheckAvailability(false, undefined, [rep.report_id]);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to save inline table mapping');
+    } finally {
+      setSavingInlineMap(null);
+    }
+  }
+
+  function formatMissingChecklist(reps: ReportAvailability[], schemaFqn: string): string {
+    const lines: string[] = [`Missing Databricks Tables & Columns (${schemaFqn}):`];
+    reps.forEach((rep) => {
+      if (rep.can_proceed) return;
+      lines.push(`\nReport: ${rep.report_name} (${rep.model_name})`);
+      if (rep.error) {
+        lines.push(`  - ERROR: ${rep.error}`);
+        return;
+      }
+      rep.tables.forEach((t) => {
+        if (t.status === 'missing') {
+          lines.push(`  - MISSING TABLE: ${t.pbi_table} (${t.columns.map((c) => c.pbi_column).join(', ')})`);
+        } else if (t.status === 'partial') {
+          const miss = t.columns.filter((c) => !c.available).map((c) => c.pbi_column);
+          lines.push(`  - TABLE ${t.dbx_table || t.pbi_table} MISSING COLUMNS: ${miss.join(', ')}`);
+        }
+      });
+    });
+    return lines.join('\n');
+  }
+
   return (
     <div>
       {/* Header + 6-Step Circular Stepper (Exact SemaBridge Style) */}
@@ -688,7 +926,7 @@ export const WizardView: React.FC<WizardProps> = ({
             {step === 1 ? 'Create BI Migration Project' : `${step}. ${STEP_LABELS[step - 1]}`}
           </h1>
           <p className="sb-page-subtitle">
-            Connect live Fabric &amp; Databricks accounts · Clean-Data Pre-Flight · Two-Wave Genie /importBI
+            Connect live Fabric &amp; Databricks accounts · Data Availability &amp; Clean-Up · Genie Code /importBI
           </p>
         </div>
 
@@ -698,7 +936,13 @@ export const WizardView: React.FC<WizardProps> = ({
               <button
                 type="button"
                 title={STEP_LABELS[idx]}
-                onClick={() => setStep(n)}
+                onClick={() => {
+                  if (n > 1 && !activeProject && !projName.trim()) {
+                    setError('Enter a Project Name in Step 1 first.');
+                    return;
+                  }
+                  setStep(n);
+                }}
                 className={`sb-step-circle ${step === n ? 'active' : step > n ? 'done' : ''}`}
               >
                 {step > n ? <Check size={13} /> : n}
@@ -763,9 +1007,9 @@ export const WizardView: React.FC<WizardProps> = ({
               className={`sb-mode-card ${executionMode === 'genie_two_wave' ? 'selected' : ''}`}
               onClick={() => setExecutionMode('genie_two_wave')}
             >
-              <div className="sb-mode-card-title">Genie Code /importBI (Two-Wave + PDF Visual Ref)</div>
+              <div className="sb-mode-card-title">Genie Code /importBI</div>
               <div className="sb-mode-card-desc">
-                Wave 1 stages .tmdl Metric Views &amp; Wave 2 stages sanitized .pbit + rendered PDF + Power BI color spec to UC Volume with tailored /importBI prompts.
+                Stages sanitized .pbit templates, shared .tmdl models, visual specs &amp; PDF snapshots to UC Volume with tailored /importBI prompts.
               </div>
             </button>
 
@@ -774,9 +1018,9 @@ export const WizardView: React.FC<WizardProps> = ({
               className={`sb-mode-card ${executionMode === 'direct_automated' ? 'selected' : ''}`}
               onClick={() => setExecutionMode('direct_automated')}
             >
-              <div className="sb-mode-card-title">Direct Automated Migration (Single-Pass Lakeview API)</div>
+              <div className="sb-mode-card-title">Direct Automated Migration (Lakeview API)</div>
               <div className="sb-mode-card-desc">
-                Fastest &amp; 100% unattended — compiles Power BI charts &amp; theme colors to .lvdash.json and deploys live AI/BI Dashboards directly with rollback snapshots.
+                Fastest &amp; 100% unattended — deploys governed Unity Catalog Metric Views + Lakeview AI/BI Dashboards with filters, theme colors &amp; rollback snapshots.
               </div>
             </button>
           </div>
@@ -804,10 +1048,17 @@ export const WizardView: React.FC<WizardProps> = ({
           </div>
 
           <div className="sb-footer-actions">
-            <span style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
-              Next: connect accounts and pick your live Source Fabric Workspace &amp; Target Databricks Catalog/Schema.
+            <span style={{ fontSize: 12, color: !projName.trim() ? 'var(--sb-warn-text)' : 'var(--sb-text-secondary)' }}>
+              {!projName.trim()
+                ? 'Enter a project name above to continue to configuration.'
+                : 'Next: connect accounts and pick your live Source Fabric Workspace & Target Databricks Catalog/Schema.'}
             </span>
-            <button className="sb-btn-primary" onClick={handleStep1Continue} disabled={busy}>
+            <button
+              className="sb-btn-primary"
+              onClick={handleStep1Continue}
+              disabled={busy || !projName.trim()}
+              title={!projName.trim() ? 'Enter a project name first' : undefined}
+            >
               Continue to Configuration <ArrowRight size={15} />
             </button>
           </div>
@@ -1086,60 +1337,199 @@ export const WizardView: React.FC<WizardProps> = ({
                   Workspace: <strong style={{ color: 'var(--sb-text-primary)' }}>{activeProject?.source_workspace_name}</strong> · Target:{' '}
                   <strong className="sb-mono" style={{ color: 'var(--sb-text-primary)' }}>{targetCatalog}.{targetSchema}</strong>
                 </div>
-                <div className="sb-seg-tabs">
-                  <button className={`sb-seg-tab ${step3Tab === 'preflight' ? 'active' : ''}`} onClick={() => setStep3Tab('preflight')}>
-                    Reports &amp; Readiness ({preflight.summary.total_reports})
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="sb-seg-tabs" title="Choose whether to check only the configured target schema or scan all schemas in the catalog">
+                    <button
+                      type="button"
+                      className={`sb-seg-tab ${availabilityScope === 'schema' ? 'active' : ''}`}
+                      onClick={() => setAvailabilityScope('schema')}
+                      style={{ padding: '4px 10px', fontSize: 11.5 }}
+                    >
+                      Target Schema
+                    </button>
+                    <button
+                      type="button"
+                      className={`sb-seg-tab ${availabilityScope === 'catalog' ? 'active' : ''}`}
+                      onClick={() => setAvailabilityScope('catalog')}
+                      style={{ padding: '4px 10px', fontSize: 11.5 }}
+                    >
+                      Full Catalog
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="sb-btn-primary"
+                    style={{ height: 34, fontSize: 12 }}
+                    onClick={() => handleCheckAvailability(false)}
+                    disabled={checkingAvailability}
+                  >
+                    <Database size={13} />
+                    {checkingAvailability
+                      ? 'Scanning Tables & Columns…'
+                      : selectedReportIds.length > 0
+                      ? `Check Selected (${selectedReportIds.length})`
+                      : availability
+                      ? 'Re-check Availability'
+                      : 'Check Availability'}
                   </button>
-                  <button className={`sb-seg-tab ${step3Tab === 'mappings' ? 'active' : ''}`} onClick={() => setStep3Tab('mappings')}>
-                    UC Table Mapping ({mappings.length})
-                  </button>
+                  {selectedReportIds.length > 0 && selectedReportIds.length < preflight.summary.total_reports && (
+                    <button
+                      type="button"
+                      className="sb-btn-secondary"
+                      style={{ height: 34, fontSize: 12 }}
+                      onClick={() => handleCheckAvailability(true)}
+                      disabled={checkingAvailability}
+                    >
+                      Check All ({preflight.summary.total_reports})
+                    </button>
+                  )}
+                  {availability && (
+                    <button
+                      type="button"
+                      className="sb-btn-secondary"
+                      style={{ height: 34, fontSize: 12 }}
+                      onClick={exportAvailabilityCsv}
+                    >
+                      <Download size={13} /> Export Readiness CSV
+                    </button>
+                  )}
+                  {availability && (availability.summary.missing_columns + availability.summary.missing_tables > 0) && (
+                    <button
+                      type="button"
+                      className="sb-btn-secondary"
+                      style={{ height: 34, fontSize: 12 }}
+                      onClick={() => {
+                        const txt = formatMissingChecklist(
+                          availability.reports,
+                          `${availability.target_catalog}.${availability.target_schema}`
+                        );
+                        copyText(txt, 'all_gaps');
+                        setNotice('Copied missing tables & columns checklist for all blocked reports.');
+                      }}
+                    >
+                      <Copy size={13} /> {copiedId === 'all_gaps' ? 'Copied Gaps ✓' : 'Copy Missing Gaps'}
+                    </button>
+                  )}
+                  <div className="sb-seg-tabs">
+                    <button className={`sb-seg-tab ${step3Tab === 'preflight' ? 'active' : ''}`} onClick={() => setStep3Tab('preflight')}>
+                      Reports &amp; Readiness ({preflight.summary.total_reports})
+                    </button>
+                    <button className={`sb-seg-tab ${step3Tab === 'mappings' ? 'active' : ''}`} onClick={() => setStep3Tab('mappings')}>
+                      UC Table Mapping ({mappings.length})
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {step3Tab === 'preflight' && (
                 <>
-                  <div className="sb-grid-kpi">
-                    <div className="sb-kpi">
-                      <div className="sb-kpi-label">Reports Found</div>
-                      <div className="sb-kpi-value">{preflight.summary.total_reports}</div>
+                  {checkingAvailability && availabilityProgress && (
+                    <div className="sb-card" style={{ padding: '12px 16px', marginBottom: 14, borderColor: 'var(--sb-primary-border)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
+                        <strong style={{ color: 'var(--sb-text-primary)' }}>{availabilityProgress.stage}</strong>
+                        <span className="sb-mono" style={{ color: 'var(--sb-primary)', fontWeight: 700 }}>
+                          {availabilityProgress.percent}%
+                        </span>
+                      </div>
+                      <div className="sb-progress-track">
+                        <div className="sb-progress-fill" style={{ width: `${Math.max(6, availabilityProgress.percent)}%` }} />
+                      </div>
                     </div>
-                    <div className="sb-kpi">
-                      <div className="sb-kpi-label">Ready</div>
-                      <div className="sb-kpi-value" style={{ color: 'var(--sb-success-text)' }}>{preflight.summary.ready}</div>
+                  )}
+                  {availability ? (
+                    <div className="sb-grid-kpi">
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Reports Checked</div>
+                        <div className="sb-kpi-value">{availability.summary.total_checked}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Ready to Proceed</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-success-text)' }}>{availability.summary.ready}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Blocked · Missing Cols</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-warn-text)' }}>{availability.summary.missing_columns}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Blocked · Missing Tables</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-danger-text)' }}>{availability.summary.missing_tables}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">
+                          {availability.scope === 'catalog'
+                            ? `Catalog Tables (${availability.schemas_scanned?.length || 0} schemas)`
+                            : 'UC Schema Tables'}
+                        </div>
+                        <div className="sb-kpi-value">{availability.schema_table_count}</div>
+                      </div>
                     </div>
-                    <div className="sb-kpi">
-                      <div className="sb-kpi-label">Needs Gold View</div>
-                      <div className="sb-kpi-value" style={{ color: 'var(--sb-danger-text)' }}>{preflight.summary.needs_gold_view}</div>
+                  ) : (
+                    <div className="sb-grid-kpi">
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Reports Found</div>
+                        <div className="sb-kpi-value">{preflight.summary.total_reports}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Ready</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-success-text)' }}>{preflight.summary.ready}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Needs Gold View</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-danger-text)' }}>{preflight.summary.needs_gold_view}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Needs Review</div>
+                        <div className="sb-kpi-value" style={{ color: 'var(--sb-warn-text)' }}>{preflight.summary.needs_review}</div>
+                      </div>
+                      <div className="sb-kpi">
+                        <div className="sb-kpi-label">Semantic Models</div>
+                        <div className="sb-kpi-value">{preflight.summary.shared_models}</div>
+                      </div>
                     </div>
-                    <div className="sb-kpi">
-                      <div className="sb-kpi-label">Needs Review</div>
-                      <div className="sb-kpi-value" style={{ color: 'var(--sb-warn-text)' }}>{preflight.summary.needs_review}</div>
-                    </div>
-                    <div className="sb-kpi">
-                      <div className="sb-kpi-label">Semantic Models</div>
-                      <div className="sb-kpi-value">{preflight.summary.shared_models}</div>
-                    </div>
-                  </div>
+                  )}
 
-                  {/* Bulk Search & Filter Bar */}
+                  {/* Bulk Search, Filter Bar & Table/Column Availability Advisor */}
                   {(() => {
+                    const availByReportId: Record<string, ReportAvailability> = {};
+                    if (availability) {
+                      for (const ar of availability.reports) availByReportId[ar.report_id] = ar;
+                    }
+                    const inspectedAvail = inspectedReportId ? availByReportId[inspectedReportId] || null : null;
+
                     const filteredReports = preflight.reports.filter((r) => {
-                      if (reportFilter === 'ready' && (r.retired || r.readiness !== 'ready')) return false;
+                      const av = availByReportId[r.report_id];
+                      if (reportFilter === 'ready') {
+                        if (r.retired) return false;
+                        if (av ? !av.can_proceed : r.readiness !== 'ready') return false;
+                      }
+                      if (reportFilter === 'missing_cols' && av?.status !== 'missing_columns') return false;
+                      if (reportFilter === 'missing_tables' && av?.status !== 'missing_tables') return false;
                       if (reportFilter === 'gold' && (r.retired || r.readiness !== 'needs_gold_view')) return false;
                       if (reportFilter === 'excluded' && !r.retired) return false;
                       const q = reportSearch.trim().toLowerCase();
                       if (!q) return true;
                       return r.name.toLowerCase().includes(q) || (r.model_name || '').toLowerCase().includes(q);
                     });
-                    const selectableVisible = filteredReports.filter((r) => !r.retired && r.readiness !== 'unsupported');
+
+                    const isBlockedByAvail = (rid: string) => {
+                      const av = availByReportId[rid];
+                      return Boolean(av && !av.can_proceed);
+                    };
+
+                    const selectableVisible = filteredReports.filter(
+                      (r) => !r.retired && r.readiness !== 'unsupported' && !isBlockedByAvail(r.report_id)
+                    );
                     const allVisibleChecked =
                       selectableVisible.length > 0 && selectableVisible.every((r) => selectedReportIds.includes(r.report_id));
+                    const blockedCount = availability
+                      ? availability.reports.filter((r) => !r.can_proceed).length
+                      : 0;
 
                     return (
-                      <div className={activeStub ? 'sb-split-triage' : ''}>
+                      <div className={activeStub || inspectedAvail ? 'sb-split-triage' : ''}>
                         <div className="sb-card" style={{ marginBottom: 0 }}>
                           <div className="sb-filter-bar">
-                            <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 340 }}>
+                            <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320 }}>
                               <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--sb-text-muted)' }} />
                               <input
                                 className="sb-input"
@@ -1162,15 +1552,35 @@ export const WizardView: React.FC<WizardProps> = ({
                                 className={`sb-filter-pill ${reportFilter === 'ready' ? 'active' : ''}`}
                                 onClick={() => setReportFilter('ready')}
                               >
-                                Ready ({preflight.summary.ready})
+                                Ready ({availability ? availability.summary.ready : preflight.summary.ready})
                               </button>
-                              <button
-                                type="button"
-                                className={`sb-filter-pill ${reportFilter === 'gold' ? 'active' : ''}`}
-                                onClick={() => setReportFilter('gold')}
-                              >
-                                Needs Gold View ({preflight.summary.needs_gold_view})
-                              </button>
+                              {availability && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className={`sb-filter-pill ${reportFilter === 'missing_cols' ? 'active' : ''}`}
+                                    onClick={() => setReportFilter('missing_cols')}
+                                  >
+                                    Missing Cols ({availability.summary.missing_columns})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`sb-filter-pill ${reportFilter === 'missing_tables' ? 'active' : ''}`}
+                                    onClick={() => setReportFilter('missing_tables')}
+                                  >
+                                    Missing Tables ({availability.summary.missing_tables})
+                                  </button>
+                                </>
+                              )}
+                              {preflight.summary.needs_gold_view > 0 && (
+                                <button
+                                  type="button"
+                                  className={`sb-filter-pill ${reportFilter === 'gold' ? 'active' : ''}`}
+                                  onClick={() => setReportFilter('gold')}
+                                >
+                                  Needs Gold View ({preflight.summary.needs_gold_view})
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className={`sb-filter-pill ${reportFilter === 'excluded' ? 'active' : ''}`}
@@ -1190,7 +1600,7 @@ export const WizardView: React.FC<WizardProps> = ({
                               <table className="sb-table">
                                 <thead>
                                   <tr>
-                                    <th style={{ width: 40 }}>
+                                    <th style={{ width: 38 }}>
                                       <input
                                         type="checkbox"
                                         checked={allVisibleChecked}
@@ -1204,26 +1614,56 @@ export const WizardView: React.FC<WizardProps> = ({
                                             setSelectedReportIds((prev) => prev.filter((id) => !visSet.has(id)));
                                           }
                                         }}
-                                        title="Select or deselect all visible reports"
+                                        title="Select or deselect all visible ready reports"
                                       />
                                     </th>
                                     <th>Report &amp; Semantic Model</th>
-                                    <th>Layout</th>
-                                    <th>Readiness &amp; Notes</th>
-                                    <th style={{ width: 140 }}>Actions</th>
+                                    {availability ? (
+                                      <>
+                                        <th style={{ width: 92 }}>Tables</th>
+                                        <th style={{ width: 92 }}>Columns</th>
+                                        <th>Availability</th>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <th>Layout</th>
+                                        <th>Readiness &amp; Notes</th>
+                                      </>
+                                    )}
+                                    <th style={{ width: 155 }}>Actions</th>
                                   </tr>
                                 </thead>
                                 <tbody>
                                   {filteredReports.map((r) => {
-                                    const checked = selectedReportIds.includes(r.report_id);
+                                    const av = availByReportId[r.report_id];
+                                    const blocked = Boolean(av && !av.can_proceed);
+                                    const checked = selectedReportIds.includes(r.report_id) && !blocked && !r.retired;
                                     const stubFinding = r.findings.find((f) => f.gold_view_sql_stub);
+                                    const isInspecting = inspectedReportId === r.report_id;
+                                    const tblPct = av && av.total_tables > 0 ? Math.round((av.available_tables / av.total_tables) * 100) : 0;
+                                    const colPct = av && av.total_columns > 0 ? Math.round((av.available_columns / av.total_columns) * 100) : 0;
+
                                     return (
-                                      <tr key={r.report_id} style={{ opacity: r.retired ? 0.55 : 1 }}>
-                                        <td>
+                                      <tr
+                                        key={r.report_id}
+                                        style={{
+                                          opacity: r.retired ? 0.55 : 1,
+                                          background: isInspecting ? 'var(--sb-primary-soft)' : undefined,
+                                          cursor: av ? 'pointer' : undefined,
+                                        }}
+                                        onClick={() => {
+                                          if (av) {
+                                            setActiveStub(null);
+                                            setInspectedReportId(r.report_id);
+                                          }
+                                        }}
+                                      >
+                                        <td onClick={(e) => e.stopPropagation()}>
                                           <input
                                             type="checkbox"
-                                            disabled={r.retired}
-                                            checked={checked && !r.retired}
+                                            disabled={r.retired || blocked}
+                                            title={blocked ? 'Blocked — fix missing tables/columns in Databricks first' : undefined}
+                                            checked={checked}
                                             onChange={(e) => {
                                               if (e.target.checked) setSelectedReportIds((prev) => [...prev, r.report_id]);
                                               else setSelectedReportIds((prev) => prev.filter((id) => id !== r.report_id));
@@ -1236,39 +1676,129 @@ export const WizardView: React.FC<WizardProps> = ({
                                             Model: {r.model_name}
                                           </div>
                                         </td>
-                                        <td>
-                                          <span className={`sb-badge ${r.layout_format === 'PBIR_LEGACY' ? 'pass' : 'review'}`}>
-                                            {r.layout_format}
-                                          </span>
-                                        </td>
-                                        <td>
-                                          <span className={`sb-badge ${r.retired ? 'retired' : r.readiness}`}>
-                                            {r.retired ? 'excluded' : r.readiness}
-                                          </span>
-                                          {r.findings.slice(0, 1).map((f, i) => (
-                                            <div key={i} style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
-                                              {f.message}
-                                            </div>
-                                          ))}
-                                        </td>
-                                        <td>
+                                        {availability ? (
+                                          <>
+                                            <td className="sb-mono" style={{ fontSize: 12 }}>
+                                              {av && av.status !== 'error' ? (
+                                                <>
+                                                  <div style={{ fontWeight: 600, color: av.missing_tables === 0 ? 'var(--sb-success-text)' : 'var(--sb-danger-text)' }}>
+                                                    {av.available_tables} / {av.total_tables}
+                                                  </div>
+                                                  <div className="sb-avail-bar">
+                                                    <div
+                                                      className={`sb-avail-bar-fill ${av.missing_tables === 0 ? 'ok' : 'err'}`}
+                                                      style={{ width: `${tblPct}%` }}
+                                                    />
+                                                  </div>
+                                                </>
+                                              ) : (
+                                                <span style={{ color: 'var(--sb-text-muted)' }}>—</span>
+                                              )}
+                                            </td>
+                                            <td className="sb-mono" style={{ fontSize: 12 }}>
+                                              {av && av.status !== 'error' ? (
+                                                <>
+                                                  <div
+                                                    style={{
+                                                      fontWeight: 600,
+                                                      color:
+                                                        av.missing_columns === 0
+                                                          ? 'var(--sb-success-text)'
+                                                          : av.missing_tables > 0
+                                                          ? 'var(--sb-danger-text)'
+                                                          : 'var(--sb-warn-text)',
+                                                    }}
+                                                  >
+                                                    {av.available_columns} / {av.total_columns}
+                                                  </div>
+                                                  <div className="sb-avail-bar">
+                                                    <div
+                                                      className={`sb-avail-bar-fill ${
+                                                        av.missing_columns === 0 ? 'ok' : av.missing_tables > 0 ? 'err' : 'warn'
+                                                      }`}
+                                                      style={{ width: `${colPct}%` }}
+                                                    />
+                                                  </div>
+                                                </>
+                                              ) : (
+                                                <span style={{ color: 'var(--sb-text-muted)' }}>—</span>
+                                              )}
+                                            </td>
+                                            <td>
+                                              {!av ? (
+                                                <span className="sb-badge info">Not checked</span>
+                                              ) : av.status === 'ready' ? (
+                                                <span className="sb-badge pass">✓ Ready to Proceed</span>
+                                              ) : av.status === 'missing_columns' ? (
+                                                <span className="sb-badge review">
+                                                  ⚠ Blocked · {av.missing_columns} col{av.missing_columns === 1 ? '' : 's'} missing
+                                                </span>
+                                              ) : av.status === 'missing_tables' ? (
+                                                <span className="sb-badge fail">
+                                                  ✕ Blocked · {av.missing_tables} table{av.missing_tables === 1 ? '' : 's'} missing
+                                                </span>
+                                              ) : (
+                                                <span className="sb-badge fail" title={av.error || ''}>
+                                                  ✕ Check Error
+                                                </span>
+                                              )}
+                                            </td>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <td>
+                                              <span className={`sb-badge ${r.layout_format === 'PBIR_LEGACY' ? 'pass' : 'review'}`}>
+                                                {r.layout_format}
+                                              </span>
+                                            </td>
+                                            <td>
+                                              <span className={`sb-badge ${r.retired ? 'retired' : r.readiness}`}>
+                                                {r.retired ? 'excluded' : r.readiness}
+                                              </span>
+                                              {r.findings.slice(0, 1).map((f, i) => (
+                                                <div key={i} style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                                                  {f.message}
+                                                </div>
+                                              ))}
+                                            </td>
+                                          </>
+                                        )}
+                                        <td onClick={(e) => e.stopPropagation()}>
                                           <div style={{ display: 'flex', gap: 6 }}>
+                                            {av && (
+                                              <button
+                                                type="button"
+                                                className={isInspecting ? 'sb-btn-primary' : 'sb-btn-secondary'}
+                                                style={{ height: 28, fontSize: 11.5, padding: '0 10px' }}
+                                                onClick={() => {
+                                                  setActiveStub(null);
+                                                  setInspectedReportId(r.report_id);
+                                                }}
+                                              >
+                                                {isInspecting ? 'Viewing' : 'Inspect'}
+                                              </button>
+                                            )}
                                             {stubFinding && (
                                               <button
+                                                type="button"
                                                 className="sb-btn-secondary"
-                                                onClick={() =>
+                                                style={{ height: 28, fontSize: 11.5, padding: '0 8px' }}
+                                                onClick={() => {
+                                                  setInspectedReportId(null);
                                                   setActiveStub({
                                                     report_id: r.report_id,
                                                     table_name: stubFinding.table_name || 'table',
                                                     sql_stub: stubFinding.gold_view_sql_stub || '',
-                                                  })
-                                                }
+                                                  });
+                                                }}
                                               >
                                                 SQL
                                               </button>
                                             )}
                                             <button
+                                              type="button"
                                               className="sb-btn-secondary"
+                                              style={{ height: 28, fontSize: 11.5, padding: '0 8px' }}
                                               onClick={() => handleOverride(r.report_id, { retired: !r.retired })}
                                             >
                                               <Trash2 size={12} /> {r.retired ? 'Restore' : 'Exclude'}
@@ -1283,6 +1813,239 @@ export const WizardView: React.FC<WizardProps> = ({
                             </div>
                           )}
                         </div>
+
+                        {/* Right Side-Panel: Live Table & Column Availability Inspector */}
+                        {inspectedAvail && !activeStub && (
+                          <div className="sb-card" style={{ borderColor: 'var(--sb-primary-border)', marginBottom: 0 }}>
+                            <div className="sb-card-header" style={{ marginBottom: 10 }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 11, color: 'var(--sb-text-muted)' }}>Table &amp; Column Availability</div>
+                                <h3 className="sb-card-title" style={{ fontSize: 14, marginTop: 2 }}>{inspectedAvail.report_name}</h3>
+                              </div>
+                              <button
+                                type="button"
+                                className="sb-btn-secondary"
+                                style={{ height: 26, fontSize: 11 }}
+                                onClick={() => setInspectedReportId(null)}
+                              >
+                                Close
+                              </button>
+                            </div>
+
+                            {inspectedAvail.status === 'ready' ? (
+                              <div className="sb-avail-banner ok">
+                                <strong>All {inspectedAvail.total_tables} table(s) &amp; {inspectedAvail.total_columns} column(s) available</strong> in{' '}
+                                <code className="sb-mono">
+                                  {availability?.target_catalog}.{inspectedAvail.matched_schema || availability?.target_schema}
+                                </code>
+                                . Cleared to proceed.
+                              </div>
+                            ) : inspectedAvail.status === 'missing_columns' ? (
+                              <div className="sb-avail-banner warn">
+                                <strong>Blocked — {inspectedAvail.missing_columns} column(s) missing.</strong> All required tables exist, but missing columns must be added in Databricks before migrating.
+                              </div>
+                            ) : inspectedAvail.status === 'missing_tables' ? (
+                              <div className="sb-avail-banner err">
+                                <strong>Blocked — {inspectedAvail.missing_tables} table(s) missing</strong> in{' '}
+                                <code className="sb-mono">
+                                  {availability?.scope === 'catalog'
+                                    ? `catalog ${availability.target_catalog}`
+                                    : `${availability?.target_catalog}.${availability?.target_schema}`}
+                                </code>
+                                . Load missing tables and click Re-check.
+                              </div>
+                            ) : (
+                              <div className="sb-avail-banner err">
+                                <strong>Error inspecting report:</strong> {inspectedAvail.error || 'Unknown error'}
+                              </div>
+                            )}
+
+                            {inspectedAvail.tables.length > 0 && (
+                              <>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--sb-text-secondary)' }}>
+                                    Required Tables ({inspectedAvail.available_tables}/{inspectedAvail.total_tables})
+                                  </span>
+                                  <div className="sb-seg-tabs" style={{ padding: 2 }}>
+                                    <button
+                                      type="button"
+                                      className={`sb-seg-tab ${inspectorFilter === 'all' ? 'active' : ''}`}
+                                      style={{ padding: '3px 10px', fontSize: 11 }}
+                                      onClick={() => setInspectorFilter('all')}
+                                    >
+                                      All
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`sb-seg-tab ${inspectorFilter === 'missing' ? 'active' : ''}`}
+                                      style={{ padding: '3px 10px', fontSize: 11 }}
+                                      onClick={() => setInspectorFilter('missing')}
+                                    >
+                                      Missing Only
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div style={{ maxHeight: 420, overflowY: 'auto', paddingRight: 2 }}>
+                                  {(() => {
+                                    const visTables =
+                                      inspectorFilter === 'missing'
+                                        ? inspectedAvail.tables.filter((t) => t.status !== 'available')
+                                        : inspectedAvail.tables;
+                                    if (visTables.length === 0) {
+                                      return (
+                                        <div style={{ padding: '20px 10px', textAlign: 'center', fontSize: 12, color: 'var(--sb-success-text)', fontWeight: 600 }}>
+                                          ✓ Zero missing tables or columns for this report!
+                                        </div>
+                                      );
+                                    }
+                                    return visTables.map((tbl) => {
+                                      const visCols =
+                                        inspectorFilter === 'missing'
+                                          ? tbl.columns.filter((c) => !c.available)
+                                          : tbl.columns;
+                                      return (
+                                        <div className="sb-avail-table-card" key={tbl.pbi_table}>
+                                          <div className="sb-avail-table-head">
+                                            <div>
+                                              <strong>{tbl.pbi_table}</strong>
+                                              <span style={{ color: 'var(--sb-text-muted)', margin: '0 6px' }}>→</span>
+                                              {tbl.dbx_table ? (
+                                                <code className="sb-mono">
+                                                  {availability?.scope === 'catalog' && tbl.dbx_schema
+                                                    ? `${tbl.dbx_schema}.${tbl.dbx_table}`
+                                                    : tbl.dbx_table}
+                                                </code>
+                                              ) : (
+                                                <span className="sb-mono" style={{ color: 'var(--sb-danger-text)', fontWeight: 700 }}>
+                                                  NOT FOUND
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span
+                                              className={`sb-badge ${
+                                                tbl.status === 'available' ? 'pass' : tbl.status === 'partial' ? 'review' : 'fail'
+                                              }`}
+                                            >
+                                              {tbl.status === 'available'
+                                                ? `✓ ${tbl.available_columns}/${tbl.total_columns}`
+                                                : tbl.status === 'partial'
+                                                ? `⚠ ${tbl.missing_columns} missing`
+                                                : '✕ Missing'}
+                                            </span>
+                                          </div>
+                                          <div className="sb-avail-col-list">
+                                            {tbl.status === 'missing' && availability?.available_uc_tables && (
+                                              (() => {
+                                                const ucOpts = Object.entries(availability.available_uc_tables).flatMap(([sch, tbls]) =>
+                                                  tbls.map((tn) => ({ value: `${sch}.${tn}`, label: `${sch}.${tn}` }))
+                                                );
+                                                if (!ucOpts.length) return null;
+                                                const mapKey = `${inspectedAvail.report_id}::${tbl.pbi_table}`;
+                                                return (
+                                                  <div
+                                                    style={{
+                                                      display: 'flex',
+                                                      gap: 6,
+                                                      alignItems: 'center',
+                                                      padding: '4px 6px 8px',
+                                                      borderBottom: '1px dashed var(--sb-border)',
+                                                      marginBottom: 4,
+                                                    }}
+                                                  >
+                                                    <select
+                                                      className="sb-select"
+                                                      style={{ height: 28, fontSize: 11, flex: 1 }}
+                                                      value={inlineMapSelections[mapKey] || ''}
+                                                      onChange={(e) =>
+                                                        setInlineMapSelections((prev) => ({ ...prev, [mapKey]: e.target.value }))
+                                                      }
+                                                    >
+                                                      <option value="">Map to existing UC table…</option>
+                                                      {ucOpts.slice(0, 200).map((opt) => (
+                                                        <option key={opt.value} value={opt.value}>
+                                                          {opt.label}
+                                                        </option>
+                                                      ))}
+                                                    </select>
+                                                    <button
+                                                      type="button"
+                                                      className="sb-btn-secondary"
+                                                      style={{ height: 28, fontSize: 11, padding: '0 8px', whiteSpace: 'nowrap' }}
+                                                      disabled={!inlineMapSelections[mapKey] || savingInlineMap === mapKey}
+                                                      onClick={() => handleInlineMapTable(inspectedAvail, tbl.pbi_table)}
+                                                    >
+                                                      {savingInlineMap === mapKey ? 'Saving…' : 'Map & Re-check'}
+                                                    </button>
+                                                  </div>
+                                                );
+                                              })()
+                                            )}
+                                            {visCols.map((c) => (
+                                              <div
+                                                key={c.pbi_column}
+                                                className={`sb-avail-col-row ${c.available ? '' : 'missing'}`}
+                                              >
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                                  <span style={{ fontWeight: 700, color: c.available ? 'var(--sb-success-text)' : 'var(--sb-danger-text)' }}>
+                                                    {c.available ? '✓' : '✕'}
+                                                  </span>
+                                                  <span className="sb-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                    {c.pbi_column}
+                                                  </span>
+                                                </div>
+                                                <span
+                                                  className="sb-mono"
+                                                  style={{
+                                                    fontSize: 10.5,
+                                                    color: c.available ? 'var(--sb-text-muted)' : 'var(--sb-danger-text)',
+                                                    flexShrink: 0,
+                                                  }}
+                                                >
+                                                  {c.data_type}
+                                                </span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      );
+                                    });
+                                  })()}
+                                </div>
+
+                                {!inspectedAvail.can_proceed && (
+                                  <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                                    <button
+                                      type="button"
+                                      className="sb-btn-secondary"
+                                      style={{ flex: 1, fontSize: 12 }}
+                                      onClick={() => {
+                                        const txt = formatMissingChecklist(
+                                          [inspectedAvail],
+                                          `${availability?.target_catalog}.${availability?.target_schema}`
+                                        );
+                                        copyText(txt, `gap_${inspectedAvail.report_id}`);
+                                        setNotice(`Copied missing list for "${inspectedAvail.report_name}".`);
+                                      }}
+                                    >
+                                      <Copy size={13} />{' '}
+                                      {copiedId === `gap_${inspectedAvail.report_id}` ? 'Copied ✓' : 'Copy Missing List'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="sb-btn-primary"
+                                      style={{ flex: 1, fontSize: 12 }}
+                                      onClick={() => handleCheckAvailability(false)}
+                                      disabled={checkingAvailability}
+                                    >
+                                      <RotateCcw size={13} /> Re-check
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
 
                         {/* Side-Panel Gold View SQL Inspector */}
                         {activeStub && (
@@ -1320,9 +2083,11 @@ export const WizardView: React.FC<WizardProps> = ({
                   {/* Sticky Bottom Selection Action Bar */}
                   <div className="sb-sticky-bar">
                     <div style={{ fontSize: 12.5 }}>
-                      <strong>{selectedReportIds.length} Report{selectedReportIds.length === 1 ? '' : 's'} Selected</strong>
+                      <strong>{selectedReportIds.length} Ready Report{selectedReportIds.length === 1 ? '' : 's'} Selected</strong>
                       <span style={{ color: 'var(--sb-text-secondary)', marginLeft: 8 }}>
-                        · {preflight.summary.shared_models} Semantic Model{preflight.summary.shared_models === 1 ? '' : 's'} · Single-Wait Parallel Staging
+                        {availability && availability.reports.some((r) => !r.can_proceed)
+                          ? `· ${availability.reports.filter((r) => !r.can_proceed).length} Blocked report(s) held until missing tables/columns are fixed`
+                          : `· ${preflight.summary.shared_models} Semantic Model${preflight.summary.shared_models === 1 ? '' : 's'} · Single-Wait Parallel Staging`}
                       </span>
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -1635,6 +2400,17 @@ export const WizardView: React.FC<WizardProps> = ({
                   <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
                     {runProgress?.stage || 'Extracting Power BI semantic models, report layouts, PDFs & uploading to Databricks UC Volume…'}
                   </div>
+                </div>
+              )}
+
+              {/* Hosted Databricks App Mode Banner (when running inside Databricks Apps) */}
+              {runProgress?.genie_cli?.hosted_databricks_app && (
+                <div className="sb-alert info" style={{ marginBottom: 14 }}>
+                  <span>
+                    <strong>Hosted Databricks App Mode:</strong> Local Genie Code CLI is disabled inside Databricks Apps (U2M browser OAuth is unsupported there). Use{' '}
+                    <strong>Copy Command + Open in Databricks ↗</strong> under your native SSO identity, or switch to{' '}
+                    <strong>Direct Automated Migration (Lakeview API)</strong> for zero-click publishing.
+                  </span>
                 </div>
               )}
 
@@ -2033,6 +2809,62 @@ export const WizardView: React.FC<WizardProps> = ({
             </div>
           )}
 
+          {/* Unity Catalog Metric Views — Direct Catalog Explorer Links */}
+          {run.items.some((i) => i.asset_type === 'semantic_model') && (
+            <div style={{ marginBottom: 18 }}>
+              <div className="sb-label" style={{ marginBottom: 8 }}>
+                Governed Unity Catalog Metric Views ({run.items.filter((i) => i.asset_type === 'semantic_model').length})
+              </div>
+              <div className="sb-table-wrap">
+                <table className="sb-table">
+                  <thead>
+                    <tr>
+                      <th>Metric View</th>
+                      <th>State</th>
+                      <th>Unity Catalog FQN</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {run.items
+                      .filter((i) => i.asset_type === 'semantic_model')
+                      .map((mv) => {
+                        const dbxHost = selectedTargetAccount?.config?.host?.replace(/^https?:\/\//, '').replace(/\/$/, '');
+                        const fqn = mv.target_object_id || '';
+                        const parts = fqn.split('.');
+                        const explorerUrl =
+                          dbxHost && parts.length === 3
+                            ? `https://${dbxHost}/explore/data/${parts[0]}/${parts[1]}/${parts[2]}`
+                            : '';
+                        return (
+                          <tr key={mv.item_id}>
+                            <td style={{ fontWeight: 600 }}>{mv.display_name}</td>
+                            <td><span className={`sb-badge ${mv.state}`}>{mv.state}</span></td>
+                            <td className="sb-mono" style={{ fontSize: 11.5 }}>{fqn || 'Pending creation'}</td>
+                            <td>
+                              {explorerUrl ? (
+                                <a
+                                  href={explorerUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="sb-btn-secondary"
+                                  style={{ textDecoration: 'none', height: 28, fontSize: 11.5 }}
+                                >
+                                  <ExternalLink size={12} /> Open in Catalog Explorer
+                                </a>
+                              ) : (
+                                <span style={{ fontSize: 11.5, color: 'var(--sb-text-muted)' }}>—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* Direct Deploy / Open Live Dashboards Table */}
           <div style={{ marginBottom: 18 }}>
             <div className="sb-label" style={{ marginBottom: 8 }}>
@@ -2057,13 +2889,16 @@ export const WizardView: React.FC<WizardProps> = ({
                       const isRealLakeviewId = (id?: string | null) => Boolean(id && /^[0-9a-f]{32}$/i.test(id));
                       const liveId = dep?.dashboard_id || (isRealLakeviewId(item.target_object_id) ? item.target_object_id! : '');
                       const liveUrl = dep?.url || (liveId && dbxHost ? `https://${dbxHost}/dashboardsv3/${liveId}` : '');
+                      const hasPdf = run.batches.some((b) =>
+                        b.artifact_files.some((af) => af.item_id === item.item_id && Boolean(af.pdf_filename))
+                      );
                       return (
                         <tr key={item.item_id}>
                           <td style={{ fontWeight: 600 }}>{item.display_name}</td>
                           <td><span className={`sb-badge ${item.state}`}>{item.state}</span></td>
                           <td className="sb-mono" style={{ fontSize: 11.5 }}>{liveId || 'Not yet in Databricks'}</td>
                           <td>
-                            <div style={{ display: 'flex', gap: 8 }}>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                               <button
                                 className="sb-btn-primary"
                                 style={{ height: 30, fontSize: 12, padding: '0 12px' }}
@@ -2073,6 +2908,16 @@ export const WizardView: React.FC<WizardProps> = ({
                                 <Rocket size={13} />
                                 {deployingItemId === item.item_id ? 'Deploying...' : 'Deploy to Databricks'}
                               </button>
+                              {hasPdf && (
+                                <button
+                                  type="button"
+                                  className="sb-btn-secondary"
+                                  style={{ height: 30, fontSize: 12 }}
+                                  onClick={() => setShowPdfCompare((cur) => (cur === item.item_id ? null : item.item_id))}
+                                >
+                                  {showPdfCompare === item.item_id ? 'Hide PDF Compare' : 'PDF vs. Parity'}
+                                </button>
+                              )}
                               {liveUrl && (
                                 <>
                                   <a
@@ -2105,6 +2950,67 @@ export const WizardView: React.FC<WizardProps> = ({
               </table>
             </div>
           </div>
+
+          {/* Side-by-Side Power BI Visual PDF vs. Live Numeric Parity Sign-Off Panel */}
+          {showPdfCompare && (() => {
+            const cmpItem = run.items.find((i) => i.item_id === showPdfCompare);
+            const itemChecks = validation.filter((v) => v.item_id === showPdfCompare || v.asset_name === cmpItem?.display_name);
+            const pdfUrl = `/api/v1/migration-factory/runs/${run.run_id}/items/${showPdfCompare}/pdf`;
+            return (
+              <div className="sb-card" style={{ marginBottom: 18, borderColor: 'var(--sb-primary-border)' }}>
+                <div className="sb-card-header" style={{ marginBottom: 10 }}>
+                  <div>
+                    <div className="sb-section-tag">Visual &amp; Numeric Sign-Off</div>
+                    <h4 className="sb-card-title" style={{ fontSize: 14 }}>
+                      {cmpItem?.display_name || 'Report'} — Source Power BI PDF vs. Live Databricks Parity
+                    </h4>
+                  </div>
+                  <button className="sb-btn-secondary" style={{ height: 28, fontSize: 11.5 }} onClick={() => setShowPdfCompare(null)}>
+                    Close
+                  </button>
+                </div>
+                <div className="sb-grid-2">
+                  <div>
+                    <div className="sb-label">Source Power BI Visual Snapshot (.pdf)</div>
+                    <iframe
+                      src={pdfUrl}
+                      title="Power BI Visual Reference PDF"
+                      style={{ width: '100%', height: 360, border: '1px solid var(--sb-border)', borderRadius: 8, background: '#fff' }}
+                    />
+                  </div>
+                  <div>
+                    <div className="sb-label">Live Databricks Verification &amp; KPI Parity</div>
+                    {itemChecks.length === 0 ? (
+                      <div className="sb-empty" style={{ padding: 24 }}>
+                        Click <strong>Run Live Numeric Parity</strong> above to populate live KPI totals.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360, overflowY: 'auto' }}>
+                        {itemChecks.map((chk) => (
+                          <div key={chk.evidence_id} style={{ padding: 10, borderRadius: 8, border: '1px solid var(--sb-border)', background: 'var(--sb-surface-muted)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                              <strong style={{ fontSize: 12 }}>{chk.check_code} · {chk.check_name}</strong>
+                              <span className={`sb-badge ${chk.status}`}>{chk.status}</span>
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)' }}>{chk.summary}</div>
+                            {chk.diffs && chk.diffs.length > 0 && (
+                              <div style={{ marginTop: 6, fontSize: 11.5 }} className="sb-mono">
+                                {chk.diffs.map((d, di) => (
+                                  <div key={di}>
+                                    {d.measure}: PBI={Number(d.pbi).toLocaleString()} vs DBX={Number(d.dbx).toLocaleString()} ({d.status})
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {snapshots.length > 0 && (
             <div style={{ marginBottom: 18 }}>

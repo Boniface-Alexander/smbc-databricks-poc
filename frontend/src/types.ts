@@ -106,6 +106,74 @@ export interface PreflightResponse {
   }[];
 }
 
+export interface ColumnAvailability {
+  pbi_column: string;
+  dbx_column: string | null;
+  data_type: string;
+  available: boolean;
+  is_calculated?: boolean;
+}
+
+export interface TableAvailability {
+  pbi_table: string;
+  dbx_schema?: string | null;
+  dbx_table: string | null;
+  status: 'available' | 'partial' | 'missing';
+  total_columns: number;
+  available_columns: number;
+  missing_columns: number;
+  columns: ColumnAvailability[];
+}
+
+export interface ReportAvailability {
+  report_id: string;
+  report_name: string;
+  model_id: string;
+  model_name: string;
+  matched_schema?: string | null;
+  status: 'ready' | 'missing_columns' | 'missing_tables' | 'error';
+  can_proceed: boolean;
+  total_tables: number;
+  available_tables: number;
+  missing_tables: number;
+  total_columns: number;
+  available_columns: number;
+  missing_columns: number;
+  error: string | null;
+  tables: TableAvailability[];
+}
+
+export interface DataAvailabilityResponse {
+  project_id: string;
+  scope?: 'schema' | 'catalog';
+  target_catalog: string;
+  target_schema: string;
+  schemas_scanned?: string[];
+  available_uc_tables?: Record<string, string[]>;
+  checked_at: string;
+  schema_table_count: number;
+  dbx_error: string | null;
+  summary: {
+    total_checked: number;
+    ready: number;
+    missing_columns: number;
+    missing_tables: number;
+    errors: number;
+  };
+  reports: ReportAvailability[];
+}
+
+export interface AvailabilityProgress {
+  project_id: string;
+  status: 'idle' | 'scanning' | 'ready' | 'failed';
+  percent: number;
+  stage: string;
+  completed_reports: number;
+  total_reports: number;
+  result?: DataAvailabilityResponse | null;
+  error?: string | null;
+}
+
 export interface TableMappingRule {
   source_model_id: string;
   pbi_table: string;
@@ -236,6 +304,7 @@ export interface AuditEventRecord {
 
 export interface GenieCliInfo {
   installed: boolean;
+  hosted_databricks_app?: boolean;
   binary_path: string;
   databricks_cli_installed: boolean;
   install_command: string;

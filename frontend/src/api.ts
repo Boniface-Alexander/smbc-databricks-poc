@@ -1,5 +1,7 @@
 import type {
   AuditEventRecord,
+  AvailabilityProgress,
+  DataAvailabilityResponse,
   DiscoveredOption,
   GenieCliInfo,
   GenieCliJob,
@@ -115,6 +117,23 @@ export const api = {
   getPreflight: (projectId: string) => request<PreflightResponse>(`/projects/${projectId}/preflight`),
 
   getProjectReadiness: (projectId: string) => request<ProjectReadiness>(`/projects/${projectId}/readiness`),
+
+  getSavedAvailability: (projectId: string) =>
+    request<{ availability: DataAvailabilityResponse | null }>(`/projects/${projectId}/availability`),
+
+  getAvailabilityProgress: (projectId: string) =>
+    request<AvailabilityProgress>(`/projects/${projectId}/availability/progress`),
+
+  checkDataAvailability: (
+    projectId: string,
+    reportIds?: string[],
+    scope: 'schema' | 'catalog' = 'schema',
+    asyncMode: boolean = false
+  ) =>
+    request<DataAvailabilityResponse | AvailabilityProgress>(`/projects/${projectId}/availability`, {
+      method: 'POST',
+      body: JSON.stringify({ ...(reportIds ? { report_ids: reportIds } : {}), scope, async: asyncMode }),
+    }),
 
   overrideReport: (projectId: string, reportId: string, body: { retired?: boolean; gold_view_resolved?: boolean }) =>
     request<PreflightResponse>(`/projects/${projectId}/reports/${reportId}/override`, {

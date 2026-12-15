@@ -226,6 +226,46 @@ async def get_project_readiness(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def get_project_availability(request: Request) -> Response:
+    rid = _req_id(request)
+    project_id = request.path_params["project_id"]
+    saved = service.get_saved_availability(project_id)
+    return _json({"availability": saved}, rid)
+
+
+async def get_project_availability_progress(request: Request) -> Response:
+    rid = _req_id(request)
+    project_id = request.path_params["project_id"]
+    return _json(service.get_availability_progress(project_id), rid)
+
+
+async def check_project_availability(request: Request) -> Response:
+    rid = _req_id(request)
+    project_id = request.path_params["project_id"]
+    try:
+        body = await request.json() if (await request.body()) else {}
+    except Exception:
+        body = {}
+    try:
+        if body.get("async"):
+            prog = service.start_availability_scan_async(
+                project_id=project_id,
+                report_ids=body.get("report_ids"),
+                scope=str(body.get("scope") or "schema"),
+            )
+            return _json(prog, rid, status_code=202)
+        res = service.check_data_availability(
+            project_id=project_id,
+            report_ids=body.get("report_ids"),
+            scope=str(body.get("scope") or "schema"),
+        )
+        return _json(res, rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+    except Exception as exc:
+        return _error("AVAILABILITY_CHECK_FAILED", str(exc), rid, 502)
+
+
 async def update_report_override(request: Request) -> Response:
     rid = _req_id(request)
     project_id = request.path_params["project_id"]
@@ -564,6 +604,9 @@ routes: list[Any] = [
     Route(f"{PREFIX}/workspaces", list_workspaces, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/preflight", get_preflight, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/readiness", get_project_readiness, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/availability", get_project_availability, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/availability", check_project_availability, methods=["POST"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/availability/progress", get_project_availability_progress, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/reports/{{report_id}}/override", update_report_override, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", get_mappings, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", put_mappings, methods=["PUT"]),

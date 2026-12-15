@@ -111,6 +111,11 @@ class FactoryRepository:
                   gold_view_resolved INT NOT NULL DEFAULT 0,
                   PRIMARY KEY (project_id, report_id)
                 );
+                CREATE TABLE IF NOT EXISTS project_availability (
+                  project_id TEXT PRIMARY KEY,
+                  payload_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS manifest (
                   manifest_id TEXT PRIMARY KEY,
                   project_id TEXT NOT NULL,
@@ -443,6 +448,7 @@ class FactoryRepository:
             conn.execute("DELETE FROM manifest WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_mapping WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM report_override WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM project_availability WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM migration_project WHERE project_id = ?", (project_id,))
         return run_ids
 
@@ -465,6 +471,30 @@ class FactoryRepository:
                 (project_id,),
             ).fetchall()
         return [TableMappingRule.model_validate_json(r["payload_json"]) for r in rows]
+
+    def save_availability(self, project_id: str, payload: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO project_availability (project_id, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (project_id, json.dumps(payload), now),
+            )
+
+    def get_availability(self, project_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM project_availability WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload_json"])
+        except Exception:
+            return None
 
     def set_report_override(self, project_id: str, report_id: str, retired: bool | None = None, gold_view_resolved: bool | None = None) -> None:
         with self._conn() as conn:
