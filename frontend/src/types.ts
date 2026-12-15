@@ -234,3 +234,64 @@ export interface AuditEventRecord {
   payload: Record<string, unknown>;
 }
 
+export interface GenieCliInfo {
+  installed: boolean;
+  binary_path: string;
+  databricks_cli_installed: boolean;
+  install_command: string;
+  login_command: string;
+}
+
+export interface GenieCliJob {
+  run_id: string;
+  batch_id: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  logs: string[];
+  exit_code: number | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface ProjectReadiness {
+  project_id: string;
+  fabric: {
+    dedicated_capacity: boolean;
+    auto_pdf_supported: boolean;
+    workspace_type: string;
+    message: string;
+  };
+  databricks: {
+    schema_ok: boolean;
+    schema_message: string;
+    table_count: number;
+    volume_ok: boolean;
+    volume_message: string;
+    workspace_url: string;
+    volume_explorer_url: string;
+    dashboards_url: string;
+  };
+  genie_cli: GenieCliInfo;
+}
+
+export interface RunProgress {
+  run_id: string;
+  status: 'staging' | 'ready' | 'failed';
+  percent: number;
+  stage: string;
+  total_reports: number;
+  completed_reports: number;
+  failed_reports: number;
+  batches_ready: number;
+  total_batches: number;
+  has_shared_model: boolean;
+  error: string;
+  cli_jobs: Record<string, GenieCliJob>;
+  genie_cli: GenieCliInfo;
+  databricks_urls: {
+    workspace_url?: string;
+    volume_explorer_url?: string;
+    dashboards_url?: string;
+  };
+  run: MigrationRunRecord;
+}
+

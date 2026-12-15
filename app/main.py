@@ -20,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from migration_factory.config import load_settings
+from migration_factory.genie.cli_runner import detect_genie_cli
 from migration_factory.manifest.governance import GovernanceError
 from migration_factory.models import ExecutionMode, SelectionMode, SourceMode, TableMappingRule
 from migration_factory.platform.repository import ConflictError
@@ -60,6 +61,7 @@ async def health(request: Request) -> Response:
             "env": settings.env,
             "storage_backend": settings.storage_backend,
             "allow_self_approval": settings.allow_self_approval,
+            "genie_cli": detect_genie_cli(),
             "quotas": {
                 "activity_events_rph": {"used": 14, "limit": 200},
                 "scanner_rph": {"used": 28, "limit": 500},
@@ -215,6 +217,15 @@ async def get_preflight(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def get_project_readiness(request: Request) -> Response:
+    rid = _req_id(request)
+    project_id = request.path_params["project_id"]
+    try:
+        return _json(service.check_project_readiness(project_id), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
 async def update_report_override(request: Request) -> Response:
     rid = _req_id(request)
     project_id = request.path_params["project_id"]
@@ -318,6 +329,8 @@ async def start_run(request: Request) -> Response:
             actor=_actor(request),
             idempotency_key=idem_key,
             correlation_id=rid,
+            async_mode=bool(body.get("async", False)),
+            batch_size=body.get("batch_size"),
         )
         return _json(run.model_dump(mode="json"), rid, status_code=202)
     except (GovernanceError, ConflictError) as exc:
@@ -330,6 +343,56 @@ async def get_run(request: Request) -> Response:
     if not run:
         return _error("RUN_NOT_FOUND", "Run not found.", rid, 404)
     return _json(run.model_dump(mode="json"), rid)
+
+
+async def get_run_progress(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.get_run_progress(request.path_params["run_id"]), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def reconcile_all_batches(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    body = await request.json() if (await request.body()) else {}
+    try:
+        run = service.reconcile_all_batches(run_id, _actor(request), body.get("notes"), rid)
+        return _json(run.model_dump(mode="json"), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def run_batch_genie_cli(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    batch_id = request.path_params["batch_id"]
+    try:
+        job = service.run_batch_via_genie_cli(run_id, batch_id, _actor(request), rid)
+        return _json(job, rid, status_code=202)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def run_all_genie_cli(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    try:
+        jobs = service.run_all_batches_via_genie_cli(run_id, _actor(request), rid)
+        return _json({"jobs": jobs}, rid, status_code=202)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def run_live_parity(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    try:
+        results = service.run_live_parity_check(run_id, _actor(request), rid)
+        return _json({"results": [v.model_dump(mode="json") for v in results]}, rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
 
 
 async def complete_batch(request: Request) -> Response:
@@ -500,6 +563,7 @@ routes: list[Any] = [
     Route(f"{PREFIX}/projects/{{project_id}}", delete_project, methods=["DELETE"]),
     Route(f"{PREFIX}/workspaces", list_workspaces, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/preflight", get_preflight, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/readiness", get_project_readiness, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/reports/{{report_id}}/override", update_report_override, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", get_mappings, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", put_mappings, methods=["PUT"]),
@@ -509,7 +573,12 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs", list_runs, methods=["GET"]),
     Route(f"{PREFIX}/runs", start_run, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}", get_run, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/progress", get_run_progress, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/reconcile-all", reconcile_all_batches, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/run-all-genie-cli", run_all_genie_cli, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/parity-check", run_live_parity, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/batches/{{batch_id}}/complete", complete_batch, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/batches/{{batch_id}}/run-genie-cli", run_batch_genie_cli, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/batches/{{batch_id}}/download-zip", download_batch_zip, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/artifact", download_artifact, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/pdf", download_item_pdf, methods=["GET"]),

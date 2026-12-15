@@ -142,6 +142,11 @@ def extract_visual_spec(
 
     for s_idx, sec in enumerate(report_json.get("sections") or []):
         page_name = str(sec.get("displayName") or f"Page {s_idx + 1}")
+        # Skip hidden tooltip / drillthrough-only helper pages so Genie Code doesn't create junk tabs
+        sec_cfg_raw = sec.get("config")
+        sec_cfg = json.loads(sec_cfg_raw) if isinstance(sec_cfg_raw, str) else (sec_cfg_raw or {})
+        if page_name.strip().lower() in ("tooltip", "tooltips") or int(sec_cfg.get("visibility", 0)) == 1:
+            continue
         page_w = int(sec.get("width") or 1280)
         page_h = int(sec.get("height") or 720)
         page_visuals: list[dict[str, Any]] = []

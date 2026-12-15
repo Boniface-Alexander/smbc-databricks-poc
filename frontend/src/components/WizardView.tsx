@@ -14,8 +14,10 @@ import {
   Play,
   Rocket,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -28,6 +30,8 @@ import type {
   MigrationRunRecord,
   PlatformAccount,
   PreflightResponse,
+  ProjectReadiness,
+  RunProgress,
   TableMappingRule,
   ValidationResultRecord,
 } from '../types';
@@ -104,6 +108,16 @@ export const WizardView: React.FC<WizardProps> = ({
   const [deployingItemId, setDeployingItemId] = useState<string | null>(null);
   const [rollingBackItemId, setRollingBackItemId] = useState<string | null>(null);
   const [uploadingPdfItemId, setUploadingPdfItemId] = useState<string | null>(null);
+  const [readiness, setReadiness] = useState<ProjectReadiness | null>(null);
+  const [checkingReadiness, setCheckingReadiness] = useState(false);
+  const [runProgress, setRunProgress] = useState<RunProgress | null>(null);
+  const [showTechnicalJson, setShowTechnicalJson] = useState(false);
+  const [batchSize, setBatchSize] = useState<number>(10);
+  const [runningParity, setRunningParity] = useState(false);
+  const [reportSearch, setReportSearch] = useState('');
+  const [reportFilter, setReportFilter] = useState<'all' | 'ready' | 'gold' | 'excluded'>('all');
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
+  const [pendingRollbackStage, setPendingRollbackStage] = useState<'full_rollback' | 'wave2' | 'wave1' | null>(null);
   const [snapshots, setSnapshots] = useState<
     {
       snapshot_id: string;
@@ -123,6 +137,12 @@ export const WizardView: React.FC<WizardProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 5000);
+    return () => clearTimeout(t);
+  }, [notice]);
 
   const sourcePluginId = sourceMode === 'fabric_git' ? 'fabric_git' : 'fabric';
   const sourceAccounts = accounts.filter((a) => a.plugin_id === sourcePluginId);
@@ -177,24 +197,86 @@ export const WizardView: React.FC<WizardProps> = ({
       setManifest(mfs.manifests[0] || null);
       if (rns.runs.length > 0) {
         setRun(rns.runs[0]);
-        const [val, snps] = await Promise.all([
+        const [val, snps, prog] = await Promise.all([
           api.getValidation(rns.runs[0].run_id),
           api.listSnapshots(rns.runs[0].run_id),
+          api.getRunProgress(rns.runs[0].run_id).catch(() => null),
         ]);
         setValidation(val.results);
         setSnapshots(snps.snapshots);
+        setRunProgress(prog);
       } else {
         setRun(null);
         setValidation([]);
         setSnapshots([]);
+        setRunProgress(null);
       }
       if (runPreflight) {
-        const pf = await api.getPreflight(projectId);
+        const [pf, rdy] = await Promise.all([
+          api.getPreflight(projectId),
+          api.getProjectReadiness(projectId).catch(() => null),
+        ]);
         setPreflight(pf);
+        setReadiness(rdy);
         setSelectedReportIds(pf.reports.filter((r) => !r.retired && r.readiness !== 'unsupported').map((r) => r.report_id));
       }
     } catch {
       // Errors surfaced when user explicitly inspects workspace
+    }
+  }
+
+  // Live polling while background staging or any Genie Code CLI subprocess is running
+  useEffect(() => {
+    if (!run) return;
+    const isStaging = runProgress?.status === 'staging' || run.state === 'preflight_sanitizing' || run.state === 'queued';
+    const cliActive = Object.values(runProgress?.cli_jobs || {}).some((j) => j.status === 'queued' || j.status === 'running');
+    if (!isStaging && !cliActive) return;
+
+    const timer = setInterval(async () => {
+      try {
+        const prog = await api.getRunProgress(run.run_id);
+        setRunProgress(prog);
+        setRun(prog.run);
+        onRunUpdated(prog.run);
+        if (prog.status === 'ready' && executionMode === 'direct_automated') {
+          const [val, snps] = await Promise.all([api.getValidation(run.run_id), api.listSnapshots(run.run_id)]);
+          setValidation(val.results);
+          setSnapshots(snps.snapshots);
+          setStep(6);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [run?.run_id, run?.state, runProgress?.status, JSON.stringify(Object.values(runProgress?.cli_jobs || {}).map((j) => j.status))]);
+
+  async function handleCheckReadiness() {
+    if (!activeProject) return;
+    setCheckingReadiness(true);
+    setError(null);
+    try {
+      const updated = await api.updateProject(activeProject.project_id, {
+        execution_mode: executionMode,
+        source_mode: sourceMode,
+        selection_mode: selectionMode,
+        source_account_id: sourceAccountId,
+        source_workspace_id: sourceWorkspaceId,
+        source_workspace_name: sourceWorkspaceName || sourceWorkspaceId,
+        target_account_id: targetAccountId,
+        target_catalog: targetCatalog.trim(),
+        target_schema: targetSchema.trim(),
+        target_warehouse_path: targetWarehousePath.trim(),
+        staging_volume_path: stagingVolumePath.trim() || `/Volumes/${targetCatalog.trim()}/${targetSchema.trim()}/staging`,
+        dim_date_table: dimDateTable.trim(),
+      });
+      onProjectUpdated(updated);
+      const rdy = await api.getProjectReadiness(updated.project_id);
+      setReadiness(rdy);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Readiness check failed');
+    } finally {
+      setCheckingReadiness(false);
     }
   }
 
@@ -276,10 +358,14 @@ export const WizardView: React.FC<WizardProps> = ({
         dim_date_table: dimDateTable.trim(),
       });
       onProjectUpdated(updated);
-      const pf = await api.getPreflight(updated.project_id);
-      const mp = await api.getMappings(updated.project_id);
+      const [pf, mp, rdy] = await Promise.all([
+        api.getPreflight(updated.project_id),
+        api.getMappings(updated.project_id),
+        api.getProjectReadiness(updated.project_id).catch(() => null),
+      ]);
       setPreflight(pf);
       setMappings(mp.mappings);
+      setReadiness(rdy);
       setSelectedReportIds(pf.reports.filter((r) => !r.retired && r.readiness !== 'unsupported').map((r) => r.report_id));
       setNotice(`Discovered ${pf.summary.total_reports} live report(s) and ${pf.models.length} semantic model(s) from "${updated.source_workspace_name}".`);
       setStep(3);
@@ -367,23 +453,82 @@ export const WizardView: React.FC<WizardProps> = ({
     setError(null);
     setBusy(true);
     try {
-      const started = await api.startRun(manifest.manifest_id);
+      const started = await api.startRun(manifest.manifest_id, { async: true, batch_size: batchSize });
       setRun(started);
       onRunUpdated(started);
-      if (executionMode === 'direct_automated') {
-        const [val, snps] = await Promise.all([api.getValidation(started.run_id), api.listSnapshots(started.run_id)]);
-        setValidation(val.results);
-        setSnapshots(snps.snapshots);
-        setNotice(`Direct Automated Run ${started.run_id} completed — live dashboards deployed to Databricks with pre-deploy snapshots.`);
-        setStep(6);
-      } else {
-        setNotice(`Run ${started.run_id} staged — Wave 1 (.tmdl) files prepared for Genie /importBI.`);
-        setStep(5);
-      }
+      const prog = await api.getRunProgress(started.run_id).catch(() => null);
+      setRunProgress(prog);
+      setNotice(
+        executionMode === 'direct_automated'
+          ? `Started automated parallel deployment (${started.run_id}) — live progress updating below.`
+          : `Staging ${manifest.report_ids.length} report(s) in parallel (${started.run_id}) — batches unlock automatically as they upload.`
+      );
+      setStep(5);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to extract & stage Wave 1');
+      setError(e instanceof Error ? e.message : 'Failed to start migration run');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleReconcileAll() {
+    if (!run) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await api.reconcileAllBatches(run.run_id);
+      setRun(updated);
+      onRunUpdated(updated);
+      const [val, snps] = await Promise.all([api.getValidation(updated.run_id), api.listSnapshots(updated.run_id)]);
+      setValidation(val.results);
+      setSnapshots(snps.snapshots);
+      setNotice('Verified live Databricks Metric Views & AI/BI Dashboards.');
+      setStep(6);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Live verification failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunBatchCli(batchId: string) {
+    if (!run) return;
+    setError(null);
+    try {
+      await api.runBatchGenieCli(run.run_id, batchId);
+      const prog = await api.getRunProgress(run.run_id);
+      setRunProgress(prog);
+      setNotice(`Started local Genie Code CLI for batch ${batchId} — streaming live logs below.`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Genie Code CLI launch failed');
+    }
+  }
+
+  async function handleRunAllCli() {
+    if (!run) return;
+    setError(null);
+    try {
+      const res = await api.runAllGenieCli(run.run_id);
+      const prog = await api.getRunProgress(run.run_id);
+      setRunProgress(prog);
+      setNotice(`Launched ${res.jobs.length} parallel Genie Code CLI batch job(s).`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Parallel Genie CLI launch failed');
+    }
+  }
+
+  async function handleRunLiveParity() {
+    if (!run) return;
+    setRunningParity(true);
+    setError(null);
+    try {
+      const res = await api.runLiveParity(run.run_id);
+      setValidation(res.results);
+      setNotice('Live Databricks SQL vs. Power BI numeric parity checks completed.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Live numeric parity check failed');
+    } finally {
+      setRunningParity(false);
     }
   }
 
@@ -577,20 +722,25 @@ export const WizardView: React.FC<WizardProps> = ({
         </div>
       )}
 
-      {error && (
-        <div className="sb-alert error">
-          <span>{error}</span>
-          <button className="sb-btn-secondary" onClick={() => setError(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
-      {notice && (
-        <div className="sb-alert success">
-          <span>{notice}</span>
-          <button className="sb-btn-secondary" onClick={() => setNotice(null)}>
-            Dismiss
-          </button>
+      {/* Floating Production Toast Notifications */}
+      {(error || notice) && (
+        <div className="sb-toast-stack" role="status" aria-live="polite">
+          {error && (
+            <div className="sb-toast error">
+              <span>{error}</span>
+              <button className="sb-btn-secondary" style={{ height: 26, fontSize: 11 }} onClick={() => setError(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="sb-toast success">
+              <span>{notice}</span>
+              <button className="sb-btn-secondary" style={{ height: 26, fontSize: 11 }} onClick={() => setNotice(null)}>
+                ✕
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -847,6 +997,60 @@ export const WizardView: React.FC<WizardProps> = ({
               </div>
             )}
 
+            {/* Early Pre-Flight Environment Readiness Pills */}
+            <div style={{ marginTop: 16, padding: '12px 14px', borderRadius: 10, border: '1px solid var(--sb-border)', background: 'var(--sb-bg-canvas)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--sb-text-primary)' }}>
+                  Environment Readiness Check (Schema, UC Volume &amp; Auto-PDF)
+                </div>
+                <button
+                  type="button"
+                  className="sb-btn-secondary"
+                  style={{ height: 28, fontSize: 11.5 }}
+                  onClick={handleCheckReadiness}
+                  disabled={checkingReadiness || !activeProject}
+                >
+                  <ShieldCheck size={12} /> {checkingReadiness ? 'Checking…' : 'Check Readiness'}
+                </button>
+              </div>
+              {readiness ? (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  <span
+                    className={`sb-badge ${readiness.fabric.auto_pdf_supported ? 'pass' : 'info'}`}
+                    title={readiness.fabric.message}
+                  >
+                    {readiness.fabric.auto_pdf_supported
+                      ? 'Auto-PDF: Fabric Capacity ✓'
+                      : 'Auto-PDF: Pro Workspace (Manual Attach Ready)'}
+                  </span>
+                  <span
+                    className={`sb-badge ${readiness.databricks.schema_ok ? 'pass' : 'review'}`}
+                    title={readiness.databricks.schema_message}
+                  >
+                    {readiness.databricks.schema_ok
+                      ? `Schema: Verified (${readiness.databricks.table_count} tables) ✓`
+                      : 'Schema: Check Permissions'}
+                  </span>
+                  <span
+                    className={`sb-badge ${readiness.databricks.volume_ok ? 'pass' : 'review'}`}
+                    title={readiness.databricks.volume_message}
+                  >
+                    {readiness.databricks.volume_ok ? 'UC Volume Write: Ready ✓' : 'UC Volume: Needs PAT files Scope'}
+                  </span>
+                  <span
+                    className={`sb-badge ${readiness.genie_cli.installed ? 'pass' : 'info'}`}
+                    title={readiness.genie_cli.installed ? readiness.genie_cli.binary_path : readiness.genie_cli.install_command}
+                  >
+                    {readiness.genie_cli.installed ? 'Genie Code CLI: Detected ✓' : 'Genie Code: Browser Copy Mode'}
+                  </span>
+                </div>
+              ) : (
+                <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 6 }}>
+                  Click <strong>Check Readiness</strong> (or continue) to verify Databricks schema permissions, UC Volume write access, and Fabric PDF capacity upfront.
+                </div>
+              )}
+            </div>
+
             <div className="sb-footer-actions">
               <button className="sb-btn-secondary" onClick={() => setStep(1)}>
                 Back
@@ -912,128 +1116,218 @@ export const WizardView: React.FC<WizardProps> = ({
                       <div className="sb-kpi-value" style={{ color: 'var(--sb-warn-text)' }}>{preflight.summary.needs_review}</div>
                     </div>
                     <div className="sb-kpi">
-                      <div className="sb-kpi-label">Wave 1 Models</div>
+                      <div className="sb-kpi-label">Semantic Models</div>
                       <div className="sb-kpi-value">{preflight.summary.shared_models}</div>
                     </div>
                   </div>
 
-                  {activeStub && (
-                    <div className="sb-card" style={{ borderColor: 'var(--sb-primary-border)' }}>
-                      <div className="sb-card-header">
-                        <h3 className="sb-card-title">
-                          <FileCode2 size={15} style={{ marginRight: 6, verticalAlign: 'middle' }} />
-                          Databricks Gold View Stub ({activeStub.table_name})
-                        </h3>
-                        <div style={{ display: 'flex', gap: 8 }}>
-                          <button className="sb-btn-secondary" onClick={() => copyText(activeStub.sql_stub, 'stub')}>
-                            <Copy size={13} /> {copiedId === 'stub' ? 'Copied' : 'Copy SQL'}
-                          </button>
-                          <button
-                            className="sb-btn-primary"
-                            onClick={() => handleOverride(activeStub.report_id, { gold_view_resolved: true })}
-                          >
-                            <CheckCircle2 size={14} /> Mark Gold View Created
-                          </button>
-                        </div>
-                      </div>
-                      <div className="sb-code-box">{activeStub.sql_stub}</div>
-                    </div>
-                  )}
+                  {/* Bulk Search & Filter Bar */}
+                  {(() => {
+                    const filteredReports = preflight.reports.filter((r) => {
+                      if (reportFilter === 'ready' && (r.retired || r.readiness !== 'ready')) return false;
+                      if (reportFilter === 'gold' && (r.retired || r.readiness !== 'needs_gold_view')) return false;
+                      if (reportFilter === 'excluded' && !r.retired) return false;
+                      const q = reportSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return r.name.toLowerCase().includes(q) || (r.model_name || '').toLowerCase().includes(q);
+                    });
+                    const selectableVisible = filteredReports.filter((r) => !r.retired && r.readiness !== 'unsupported');
+                    const allVisibleChecked =
+                      selectableVisible.length > 0 && selectableVisible.every((r) => selectedReportIds.includes(r.report_id));
 
-                  <div className="sb-card">
-                    <div className="sb-card-header">
-                      <h3 className="sb-card-title">Discovered Reports ({selectedReportIds.length} selected)</h3>
-                    </div>
+                    return (
+                      <div className={activeStub ? 'sb-split-triage' : ''}>
+                        <div className="sb-card" style={{ marginBottom: 0 }}>
+                          <div className="sb-filter-bar">
+                            <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 340 }}>
+                              <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--sb-text-muted)' }} />
+                              <input
+                                className="sb-input"
+                                style={{ height: 34, paddingLeft: 32 }}
+                                placeholder="Search reports or semantic models…"
+                                value={reportSearch}
+                                onChange={(e) => setReportSearch(e.target.value)}
+                              />
+                            </div>
+                            <div className="sb-filter-pills">
+                              <button
+                                type="button"
+                                className={`sb-filter-pill ${reportFilter === 'all' ? 'active' : ''}`}
+                                onClick={() => setReportFilter('all')}
+                              >
+                                All ({preflight.summary.total_reports})
+                              </button>
+                              <button
+                                type="button"
+                                className={`sb-filter-pill ${reportFilter === 'ready' ? 'active' : ''}`}
+                                onClick={() => setReportFilter('ready')}
+                              >
+                                Ready ({preflight.summary.ready})
+                              </button>
+                              <button
+                                type="button"
+                                className={`sb-filter-pill ${reportFilter === 'gold' ? 'active' : ''}`}
+                                onClick={() => setReportFilter('gold')}
+                              >
+                                Needs Gold View ({preflight.summary.needs_gold_view})
+                              </button>
+                              <button
+                                type="button"
+                                className={`sb-filter-pill ${reportFilter === 'excluded' ? 'active' : ''}`}
+                                onClick={() => setReportFilter('excluded')}
+                              >
+                                Excluded ({preflight.summary.retired_or_unused})
+                              </button>
+                            </div>
+                          </div>
 
-                    {preflight.reports.length === 0 ? (
-                      <div className="sb-empty">
-                        No Power BI reports were found in workspace <strong>{activeProject?.source_workspace_name}</strong>.
-                      </div>
-                    ) : (
-                      <div className="sb-table-wrap">
-                        <table className="sb-table">
-                          <thead>
-                            <tr>
-                              <th style={{ width: 44 }}>Pick</th>
-                              <th>Report &amp; Semantic Model</th>
-                              <th>Layout</th>
-                              <th>Readiness &amp; Pre-Flight Notes</th>
-                              <th style={{ width: 140 }}>Actions</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {preflight.reports.map((r) => {
-                              const checked = selectedReportIds.includes(r.report_id);
-                              const stubFinding = r.findings.find((f) => f.gold_view_sql_stub);
-                              return (
-                                <tr key={r.report_id} style={{ opacity: r.retired ? 0.55 : 1 }}>
-                                  <td>
-                                    <input
-                                      type="checkbox"
-                                      disabled={r.retired}
-                                      checked={checked && !r.retired}
-                                      onChange={(e) => {
-                                        if (e.target.checked) setSelectedReportIds((prev) => [...prev, r.report_id]);
-                                        else setSelectedReportIds((prev) => prev.filter((id) => id !== r.report_id));
-                                      }}
-                                    />
-                                  </td>
-                                  <td>
-                                    <div style={{ fontWeight: 600 }}>{r.name}</div>
-                                    <div className="sb-mono" style={{ fontSize: 11, color: 'var(--sb-text-secondary)' }}>
-                                      Model: {r.model_name}
-                                    </div>
-                                  </td>
-                                  <td>
-                                    <span className={`sb-badge ${r.layout_format === 'PBIR_LEGACY' ? 'pass' : 'review'}`}>
-                                      {r.layout_format}
-                                    </span>
-                                  </td>
-                                  <td>
-                                    <span className={`sb-badge ${r.retired ? 'retired' : r.readiness}`}>
-                                      {r.retired ? 'excluded' : r.readiness}
-                                    </span>
-                                    {r.findings.slice(0, 2).map((f, i) => (
-                                      <div key={i} style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
-                                        {f.message}
-                                      </div>
-                                    ))}
-                                  </td>
-                                  <td>
-                                    <div style={{ display: 'flex', gap: 6 }}>
-                                      {stubFinding && (
-                                        <button
-                                          className="sb-btn-secondary"
-                                          onClick={() =>
-                                            setActiveStub({
-                                              report_id: r.report_id,
-                                              table_name: stubFinding.table_name || 'table',
-                                              sql_stub: stubFinding.gold_view_sql_stub || '',
-                                            })
+                          {filteredReports.length === 0 ? (
+                            <div className="sb-empty">
+                              No reports match the current search or filter.
+                            </div>
+                          ) : (
+                            <div className="sb-table-wrap">
+                              <table className="sb-table">
+                                <thead>
+                                  <tr>
+                                    <th style={{ width: 40 }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={allVisibleChecked}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setSelectedReportIds((prev) =>
+                                              Array.from(new Set([...prev, ...selectableVisible.map((r) => r.report_id)]))
+                                            );
+                                          } else {
+                                            const visSet = new Set(selectableVisible.map((r) => r.report_id));
+                                            setSelectedReportIds((prev) => prev.filter((id) => !visSet.has(id)));
                                           }
-                                        >
-                                          SQL
-                                        </button>
-                                      )}
-                                      <button
-                                        className="sb-btn-secondary"
-                                        onClick={() => handleOverride(r.report_id, { retired: !r.retired })}
-                                      >
-                                        <Trash2 size={12} /> {r.retired ? 'Restore' : 'Exclude'}
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                                        }}
+                                        title="Select or deselect all visible reports"
+                                      />
+                                    </th>
+                                    <th>Report &amp; Semantic Model</th>
+                                    <th>Layout</th>
+                                    <th>Readiness &amp; Notes</th>
+                                    <th style={{ width: 140 }}>Actions</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {filteredReports.map((r) => {
+                                    const checked = selectedReportIds.includes(r.report_id);
+                                    const stubFinding = r.findings.find((f) => f.gold_view_sql_stub);
+                                    return (
+                                      <tr key={r.report_id} style={{ opacity: r.retired ? 0.55 : 1 }}>
+                                        <td>
+                                          <input
+                                            type="checkbox"
+                                            disabled={r.retired}
+                                            checked={checked && !r.retired}
+                                            onChange={(e) => {
+                                              if (e.target.checked) setSelectedReportIds((prev) => [...prev, r.report_id]);
+                                              else setSelectedReportIds((prev) => prev.filter((id) => id !== r.report_id));
+                                            }}
+                                          />
+                                        </td>
+                                        <td>
+                                          <div style={{ fontWeight: 600, textDecoration: r.retired ? 'line-through' : 'none' }}>{r.name}</div>
+                                          <div className="sb-mono" style={{ fontSize: 11, color: 'var(--sb-text-secondary)' }}>
+                                            Model: {r.model_name}
+                                          </div>
+                                        </td>
+                                        <td>
+                                          <span className={`sb-badge ${r.layout_format === 'PBIR_LEGACY' ? 'pass' : 'review'}`}>
+                                            {r.layout_format}
+                                          </span>
+                                        </td>
+                                        <td>
+                                          <span className={`sb-badge ${r.retired ? 'retired' : r.readiness}`}>
+                                            {r.retired ? 'excluded' : r.readiness}
+                                          </span>
+                                          {r.findings.slice(0, 1).map((f, i) => (
+                                            <div key={i} style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                                              {f.message}
+                                            </div>
+                                          ))}
+                                        </td>
+                                        <td>
+                                          <div style={{ display: 'flex', gap: 6 }}>
+                                            {stubFinding && (
+                                              <button
+                                                className="sb-btn-secondary"
+                                                onClick={() =>
+                                                  setActiveStub({
+                                                    report_id: r.report_id,
+                                                    table_name: stubFinding.table_name || 'table',
+                                                    sql_stub: stubFinding.gold_view_sql_stub || '',
+                                                  })
+                                                }
+                                              >
+                                                SQL
+                                              </button>
+                                            )}
+                                            <button
+                                              className="sb-btn-secondary"
+                                              onClick={() => handleOverride(r.report_id, { retired: !r.retired })}
+                                            >
+                                              <Trash2 size={12} /> {r.retired ? 'Restore' : 'Exclude'}
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
 
-                    <div className="sb-footer-actions">
+                        {/* Side-Panel Gold View SQL Inspector */}
+                        {activeStub && (
+                          <div className="sb-card" style={{ borderColor: 'var(--sb-primary-border)', marginBottom: 0 }}>
+                            <div className="sb-card-header" style={{ marginBottom: 10 }}>
+                              <h3 className="sb-card-title" style={{ fontSize: 13.5 }}>
+                                <FileCode2 size={14} style={{ marginRight: 6, verticalAlign: 'middle' }} />
+                                Gold View SQL ({activeStub.table_name})
+                              </h3>
+                              <button className="sb-btn-secondary" style={{ height: 26, fontSize: 11 }} onClick={() => setActiveStub(null)}>
+                                Close
+                              </button>
+                            </div>
+                            <div className="sb-code-box" style={{ marginBottom: 12, maxHeight: 280, overflowY: 'auto' }}>
+                              {activeStub.sql_stub}
+                            </div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <button className="sb-btn-secondary" style={{ flex: 1 }} onClick={() => copyText(activeStub.sql_stub, 'stub')}>
+                                <Copy size={13} /> {copiedId === 'stub' ? 'Copied ✓' : 'Copy SQL'}
+                              </button>
+                              <button
+                                className="sb-btn-primary"
+                                style={{ flex: 1 }}
+                                onClick={() => handleOverride(activeStub.report_id, { gold_view_resolved: true })}
+                              >
+                                <CheckCircle2 size={14} /> Mark Ready
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Sticky Bottom Selection Action Bar */}
+                  <div className="sb-sticky-bar">
+                    <div style={{ fontSize: 12.5 }}>
+                      <strong>{selectedReportIds.length} Report{selectedReportIds.length === 1 ? '' : 's'} Selected</strong>
+                      <span style={{ color: 'var(--sb-text-secondary)', marginLeft: 8 }}>
+                        · {preflight.summary.shared_models} Semantic Model{preflight.summary.shared_models === 1 ? '' : 's'} · Single-Wait Parallel Staging
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
                       <button className="sb-btn-secondary" onClick={() => setStep(2)}>
-                        Back to Workspaces
+                        Back
                       </button>
                       <button className="sb-btn-primary" onClick={() => setStep(4)} disabled={selectedReportIds.length === 0}>
                         Continue to Review Plan &amp; Approval <ArrowRight size={15} />
@@ -1196,26 +1490,61 @@ export const WizardView: React.FC<WizardProps> = ({
             <>
               <div className="sb-grid-3" style={{ marginBottom: 16 }}>
                 <div className="sb-kpi">
-                  <div className="sb-kpi-label">Manifest</div>
+                  <div className="sb-kpi-label">Migration Plan</div>
                   <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span className="sb-mono" style={{ fontWeight: 700 }}>{manifest.manifest_id}</span>
                     <span className={`sb-badge ${manifest.state}`}>{manifest.state}</span>
                   </div>
                 </div>
                 <div className="sb-kpi">
-                  <div className="sb-kpi-label">Two-Wave Scope</div>
+                  <div className="sb-kpi-label">Auto-Selected Flow</div>
                   <div style={{ marginTop: 6, fontSize: 13.5, fontWeight: 600 }}>
-                    {manifest.model_ids.length} Wave 1 Models · {manifest.report_ids.length} Wave 2 Reports
+                    {executionMode === 'direct_automated'
+                      ? `Direct Automated (${manifest.report_ids.length} Report${manifest.report_ids.length === 1 ? '' : 's'})`
+                      : manifest.report_ids.length > manifest.model_ids.length && manifest.model_ids.length > 0
+                        ? `Shared-Model Genie Code (${manifest.model_ids.length} Model · ${manifest.report_ids.length} Reports)`
+                        : `Single-Pass Genie Code (${manifest.report_ids.length} Report${manifest.report_ids.length === 1 ? '' : 's'})`}
                   </div>
                 </div>
                 <div className="sb-kpi">
-                  <div className="sb-kpi-label">Canonical SHA-256</div>
-                  <div className="sb-mono" style={{ marginTop: 6, fontSize: 11.5 }}>{manifest.sha256.slice(0, 28)}…</div>
+                  <div className="sb-kpi-label">Target Schema &amp; SHA-256</div>
+                  <div className="sb-mono" style={{ marginTop: 6, fontSize: 11.5 }}>
+                    {manifest.target_catalog}.{manifest.target_schema} · {manifest.sha256.slice(0, 14)}…
+                  </div>
                 </div>
               </div>
 
-              <div className="sb-code-box" style={{ marginBottom: 16 }}>
-                {JSON.stringify(JSON.parse(manifest.canonical_json), null, 2)}
+              {manifest.report_ids.length > 5 && executionMode === 'genie_two_wave' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+                  <label className="sb-label" style={{ margin: 0 }}>Bulk Batch Size (Reports per Genie Batch):</label>
+                  <select
+                    className="sb-select"
+                    style={{ width: 140, height: 32 }}
+                    value={batchSize}
+                    onChange={(e) => setBatchSize(Number(e.target.value))}
+                  >
+                    <option value={5}>5 reports / batch</option>
+                    <option value={10}>10 reports / batch</option>
+                    <option value={15}>15 reports / batch</option>
+                    <option value={20}>20 reports / batch</option>
+                  </select>
+                </div>
+              )}
+
+              <div style={{ marginBottom: 16 }}>
+                <button
+                  type="button"
+                  className="sb-btn-secondary"
+                  style={{ height: 28, fontSize: 11.5 }}
+                  onClick={() => setShowTechnicalJson((v) => !v)}
+                >
+                  <FileCode2 size={12} /> {showTechnicalJson ? 'Hide Technical Snapshot (SHA-256)' : 'View Technical Snapshot (SHA-256)'}
+                </button>
+                {showTechnicalJson && (
+                  <div className="sb-code-box" style={{ marginTop: 8 }}>
+                    {JSON.stringify(JSON.parse(manifest.canonical_json), null, 2)}
+                  </div>
+                )}
               </div>
 
               {manifest.state === 'frozen' && (
@@ -1250,12 +1579,10 @@ export const WizardView: React.FC<WizardProps> = ({
                     <button className="sb-btn-primary" onClick={handleStartRun} disabled={busy}>
                       {executionMode === 'direct_automated' ? <Rocket size={15} /> : <Play size={15} />}
                       {busy
-                        ? executionMode === 'direct_automated'
-                          ? 'Deploying All Dashboards to Databricks...'
-                          : 'Extracting & Staging Wave 1...'
+                        ? 'Starting Parallel Staging…'
                         : executionMode === 'direct_automated'
                           ? 'Execute Automated Direct Deploy to Databricks'
-                          : 'Stage Wave 1 (.tmdl) for Genie /importBI'}
+                          : 'Stage Clean Package for Genie Code'}
                       <ArrowRight size={15} />
                     </button>
                   )}
@@ -1275,190 +1602,388 @@ export const WizardView: React.FC<WizardProps> = ({
         </div>
       )}
 
-      {/* STEP 5: Two-Wave Genie /importBI Hand-off */}
+      {/* STEP 5: Single-Wait Genie Code Staging & Parallel Batch Hand-off */}
       {step === 5 && (
         <>
           {!run ? (
             <div className="sb-card">
-              <div className="sb-empty">Approve a manifest in Step 4 and click Stage Wave 1 to generate `/importBI` batches.</div>
+              <div className="sb-empty">Approve your Migration Plan in Step 4 and click <strong>Stage Clean Package for Genie Code</strong> to begin.</div>
             </div>
           ) : (
-            run.batches.map((b) => (
-              <div className="sb-card" key={b.batch_id}>
-                <div className="sb-card-header">
-                  <div>
-                    <div className="sb-section-tag">Wave {b.wave} Batch</div>
-                    <h3 className="sb-card-title">
-                      {b.wave === 1 ? 'Semantic Models (.tmdl → UC Metric Views)' : 'Sanitized Reports (.pbit + PDF Visual Ref + Color Spec → AI/BI Dashboards)'}
-                    </h3>
-                    <div className="sb-mono" style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
-                      {b.volume_path}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <a
-                      href={api.batchZipDownloadUrl(run.run_id, b.batch_id)}
-                      className="sb-btn-secondary"
-                      style={{ textDecoration: 'none' }}
-                    >
-                      <Download size={13} /> Download All (.zip)
-                    </a>
-                    <span className={`sb-badge ${b.state}`}>{b.state}</span>
-                  </div>
-                </div>
-
-                {(() => {
-                  const firstErr = (b.artifact_files as { upload_error?: string }[]).find((a) => a.upload_error)?.upload_error;
-                  if (!firstErr) return null;
-                  return (
-                    <div className="sb-alert info" style={{ marginBottom: 14 }}>
-                      <span>
-                        <strong>UC Volume auto-upload skipped:</strong> {firstErr}. Use a standard Databricks PAT with <code>files</code> scope for auto-upload, or click <strong>Download All (.zip)</strong> and upload directly in Databricks Catalog Explorer / Genie Code.
-                      </span>
-                    </div>
-                  );
-                })()}
-
-                <div style={{ marginBottom: 16 }}>
+            <>
+              {/* Live Async Staging Progress Banner */}
+              {(runProgress?.status === 'staging' || run.state === 'preflight_sanitizing' || run.state === 'queued') && (
+                <div className="sb-card" style={{ borderColor: 'var(--sb-primary)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <label className="sb-label" style={{ margin: 0 }}>
-                      Genie Code /importBI Command
-                    </label>
-                    <button className="sb-btn-secondary" onClick={() => copyText(b.generated_prompt, b.batch_id)}>
-                      <Copy size={13} /> {copiedId === b.batch_id ? 'Copied' : 'Copy Command'}
-                    </button>
-                  </div>
-                  <div className="sb-code-box">{b.generated_prompt}</div>
-                </div>
-
-                <div className="sb-table-wrap">
-                  <table className="sb-table">
-                    <thead>
-                      <tr>
-                        <th>Staged Artifact</th>
-                        <th>Format</th>
-                        {b.wave === 2 && <th>PDF Visual Ref &amp; Theme Colors</th>}
-                        <th>Size</th>
-                        <th>UC Volume Upload</th>
-                        <th>Download</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {b.artifact_files.map((f) => (
-                        <tr key={f.item_id}>
-                          <td className="sb-mono" style={{ fontWeight: 600 }}>{f.filename}</td>
-                          <td><span className="sb-badge info">{f.format}</span></td>
-                          {b.wave === 2 && (
-                            <td>
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  {f.pdf_filename ? (
-                                    <>
-                                      <a
-                                        href={api.itemPdfDownloadUrl(run.run_id, f.item_id)}
-                                        className="sb-badge pass"
-                                        style={{ textDecoration: 'none' }}
-                                        title={f.pdf_status || 'Download PDF visual reference'}
-                                      >
-                                        PDF Ready ({((f.pdf_byte_size || 0) / 1024).toFixed(0)} KB)
-                                      </a>
-                                      <label
-                                        className="sb-btn-secondary"
-                                        style={{ height: 24, padding: '0 8px', fontSize: 11, cursor: 'pointer' }}
-                                      >
-                                        <Upload size={11} /> Replace
-                                        <input
-                                          type="file"
-                                          accept="application/pdf"
-                                          style={{ display: 'none' }}
-                                          onChange={(e) => {
-                                            const file = e.target.files?.[0];
-                                            if (file) handleAttachPdf(f.item_id, file);
-                                            e.target.value = '';
-                                          }}
-                                        />
-                                      </label>
-                                    </>
-                                  ) : (
-                                    <label
-                                      className="sb-btn-secondary"
-                                      style={{ height: 26, padding: '0 10px', fontSize: 11.5, cursor: 'pointer' }}
-                                      title={f.pdf_status || 'Attach a PDF exported from Power BI Service for exact chart & color matching'}
-                                    >
-                                      <Upload size={11} /> {uploadingPdfItemId === f.item_id ? 'Uploading…' : 'Attach PDF'}
-                                      <input
-                                        type="file"
-                                        accept="application/pdf"
-                                        style={{ display: 'none' }}
-                                        onChange={(e) => {
-                                          const file = e.target.files?.[0];
-                                          if (file) handleAttachPdf(f.item_id, file);
-                                          e.target.value = '';
-                                        }}
-                                      />
-                                    </label>
-                                  )}
-                                </div>
-                                {f.color_palette && f.color_palette.length > 0 && (
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} title={`Extracted Power BI palette: ${f.color_palette.join(', ')}`}>
-                                    {f.color_palette.slice(0, 7).map((hex) => (
-                                      <span
-                                        key={hex}
-                                        style={{
-                                          width: 12,
-                                          height: 12,
-                                          borderRadius: '50%',
-                                          backgroundColor: hex,
-                                          border: '1px solid rgba(15,23,42,0.18)',
-                                          display: 'inline-block',
-                                        }}
-                                        title={hex}
-                                      />
-                                    ))}
-                                    <span style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', marginLeft: 4 }}>
-                                      {Object.values(f.visual_type_counts || {}).reduce((a, c) => a + c, 0)} charts
-                                    </span>
-                                  </div>
-                                )}
-                                {!f.pdf_filename && f.pdf_status && (
-                                  <div style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', maxWidth: 260 }}>
-                                    {f.pdf_status}
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                          )}
-                          <td>{(f.byte_size / 1024).toFixed(1)} KB</td>
-                          <td>
-                            <span className={`sb-badge ${f.uploaded_to_uc ? 'pass' : 'review'}`}>
-                              {f.uploaded_to_uc ? 'Uploaded to UC ✓' : 'Local Staged'}
-                            </span>
-                          </td>
-                          <td>
-                            <a href={api.artifactDownloadUrl(run.run_id, f.item_id)} className="sb-btn-secondary" style={{ textDecoration: 'none' }}>
-                              <Download size={13} /> Download
-                            </a>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {b.state === 'awaiting_operator' && (
-                  <div className="sb-footer-actions">
-                    <span style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
-                      Run the command above in Databricks Genie Code, then reconcile live Databricks objects.
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>
+                      Staging Clean Packages in Parallel… ({runProgress?.percent ?? 10}%)
+                    </div>
+                    <span className="sb-badge info">
+                      {runProgress?.completed_reports ?? 0} / {runProgress?.total_reports ?? 0} Reports · {runProgress?.batches_ready ?? 0}/{runProgress?.total_batches ?? 1} Batches Ready
                     </span>
-                    <button className="sb-btn-primary" onClick={() => handleCompleteBatch(b.batch_id, b.wave)} disabled={busy}>
-                      <Layers size={14} />
-                      {b.wave === 1 ? 'Reconcile Wave 1 & Stage Clean .pbit Wave 2' : 'Reconcile Wave 2 & Verify'}
-                      <ArrowRight size={15} />
-                    </button>
                   </div>
-                )}
-              </div>
-            ))
+                  <div style={{ height: 8, borderRadius: 99, background: 'var(--sb-border)', overflow: 'hidden', marginBottom: 8 }}>
+                    <div
+                      style={{
+                        width: `${Math.max(6, runProgress?.percent ?? 10)}%`,
+                        height: '100%',
+                        background: 'var(--sb-primary)',
+                        transition: 'width 0.35s ease',
+                      }}
+                    />
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
+                    {runProgress?.stage || 'Extracting Power BI semantic models, report layouts, PDFs & uploading to Databricks UC Volume…'}
+                  </div>
+                </div>
+              )}
+
+              {/* Top Summary Bar: Single-Pass vs Shared-Model + Bulk Parallel CLI + Open in Databricks */}
+              {run.batches.length > 0 && (
+                <div className="sb-card" style={{ padding: '14px 18px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className="sb-badge pass">
+                          {run.batches.some((b) => b.wave === 1)
+                            ? 'Shared-Model Flow · Step A (Metrics) + Step B (Dashboards) Staged Together'
+                            : `Single-Pass Flow · ${run.batches.length} Batch${run.batches.length === 1 ? '' : 'es'} Staged Upfront`}
+                        </span>
+                        {runProgress?.genie_cli?.installed && (
+                          <span className="sb-badge pass">Local Genie Code CLI Ready ✓</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                        {run.batches.some((b) => b.wave === 1)
+                          ? 'Run Step A first to publish shared Metric Views, then run Step B batch(es) in parallel in Genie Code.'
+                          : 'Copy the /importBI command below into Databricks Genie Code (or run via local CLI), then click Verify Live Dashboards.'}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {runProgress?.genie_cli?.installed && run.batches.some((b) => b.state === 'awaiting_operator') && (
+                        <button className="sb-btn-secondary" onClick={handleRunAllCli} disabled={busy}>
+                          <Terminal size={13} /> Run {run.batches.filter((b) => b.state === 'awaiting_operator').length > 1 ? 'Batches in Parallel (Genie CLI)' : 'via Genie CLI'}
+                        </button>
+                      )}
+                      {(() => {
+                        const dbxHost = selectedTargetAccount?.config?.host?.replace(/^https?:\/\//, '').replace(/\/$/, '');
+                        const openUrl = runProgress?.databricks_urls?.volume_explorer_url || (dbxHost ? `https://${dbxHost}` : '');
+                        if (!openUrl) return null;
+                        return (
+                          <a href={openUrl} target="_blank" rel="noreferrer" className="sb-btn-secondary" style={{ textDecoration: 'none' }}>
+                            <ExternalLink size={13} /> Open in Databricks
+                          </a>
+                        );
+                      })()}
+                      {run.batches.some((b) => b.state === 'awaiting_operator') && (
+                        <button className="sb-btn-primary" onClick={handleReconcileAll} disabled={busy}>
+                          <CheckCircle2 size={14} /> Verify Live Dashboards in Databricks <ArrowRight size={15} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Compact Parallel Batch Overview Grid (when 2+ batches exist) */}
+              {run.batches.length > 1 && (
+                <div className="sb-batch-grid">
+                  {run.batches.map((b) => {
+                    const isA = b.wave === 1;
+                    const repBatches = run.batches.filter((x) => x.wave === 2).length;
+                    const isSelected = (activeBatchId || run.batches[0].batch_id) === b.batch_id;
+                    const pdfReadyCount = b.artifact_files.filter((f) => f.pdf_filename).length;
+                    const samplePalette = b.artifact_files.find((f) => f.color_palette && f.color_palette.length > 0)?.color_palette || [];
+                    return (
+                      <div
+                        key={`mini_${b.batch_id}`}
+                        className={`sb-batch-mini-card ${isSelected ? 'selected' : ''}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => setActiveBatchId(b.batch_id)}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', color: 'var(--sb-text-secondary)' }}>
+                              {isA ? 'Step A · Shared Metrics' : `Step B · Batch ${b.batch_no}/${repBatches}`}
+                            </span>
+                            <span className={`sb-badge ${b.state === 'validated' ? 'pass' : 'info'}`}>
+                              {b.state === 'awaiting_operator' ? 'Ready ✓' : b.state}
+                            </span>
+                          </div>
+                          <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                            {isA
+                              ? `${b.artifact_files.length} Shared Model${b.artifact_files.length === 1 ? '' : 's'}`
+                              : `${b.artifact_files.length} Report${b.artifact_files.length === 1 ? '' : 's'} ${pdfReadyCount > 0 ? `· ${pdfReadyCount} PDF${pdfReadyCount === 1 ? '' : 's'}` : ''}`}
+                          </div>
+                          {samplePalette.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 8 }}>
+                              {samplePalette.slice(0, 6).map((hex) => (
+                                <span
+                                  key={hex}
+                                  style={{ width: 11, height: 11, borderRadius: '50%', background: hex, border: '1px solid rgba(15,23,42,0.15)' }}
+                                />
+                              ))}
+                              <span style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', marginLeft: 4 }}>Palette Locked</span>
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            className="sb-btn-primary"
+                            style={{ flex: 1, height: 30, fontSize: 11.5 }}
+                            onClick={() => copyText(b.generated_prompt, b.batch_id)}
+                          >
+                            <Copy size={12} /> {copiedId === b.batch_id ? 'Copied ✓' : 'Copy'}
+                          </button>
+                          <button
+                            className="sb-btn-secondary"
+                            style={{ height: 30, fontSize: 11.5 }}
+                            onClick={() => setActiveBatchId(b.batch_id)}
+                          >
+                            Details
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(run.batches.length > 1
+                ? run.batches.filter((b) => b.batch_id === (activeBatchId || run.batches[0].batch_id))
+                : run.batches
+              ).map((b) => {
+                const isSharedStepA = b.wave === 1;
+                const hasSharedStepA = run.batches.some((x) => x.wave === 1);
+                const reportBatchTotal = run.batches.filter((x) => x.wave === 2).length;
+                const cliJob = runProgress?.cli_jobs?.[b.batch_id];
+                const dbxHost = selectedTargetAccount?.config?.host?.replace(/^https?:\/\//, '').replace(/\/$/, '');
+                const openDbxUrl = runProgress?.databricks_urls?.workspace_url || (dbxHost ? `https://${dbxHost}` : '');
+                return (
+                  <div className="sb-card" key={b.batch_id}>
+                    <div className="sb-card-header">
+                      <div>
+                        <div className="sb-section-tag">
+                          {isSharedStepA
+                            ? 'Step A · Shared Business Metrics'
+                            : hasSharedStepA
+                              ? `Step B · Dashboards${reportBatchTotal > 1 ? ` (Batch ${b.batch_no}/${reportBatchTotal})` : ''}`
+                              : `Genie Code Package${reportBatchTotal > 1 ? ` · Batch ${b.batch_no}/${reportBatchTotal}` : ''}`}
+                        </div>
+                        <h3 className="sb-card-title">
+                          {isSharedStepA
+                            ? 'Shared Semantic Models (.tmdl → Unity Catalog Metric Views)'
+                            : 'Clean Reports (.pbit + PDF Visual Ref + Power BI Color Spec → AI/BI Dashboards)'}
+                        </h3>
+                        <div className="sb-mono" style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                          {b.volume_path}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <a
+                          href={api.batchZipDownloadUrl(run.run_id, b.batch_id)}
+                          className="sb-btn-secondary"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} /> Download Bundle (.zip)
+                        </a>
+                        <span className={`sb-badge ${b.state}`}>{b.state === 'awaiting_operator' ? 'ready' : b.state}</span>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const firstErr = (b.artifact_files as { upload_error?: string }[]).find((a) => a.upload_error)?.upload_error;
+                      if (!firstErr) return null;
+                      return (
+                        <div className="sb-alert info" style={{ marginBottom: 14 }}>
+                          <span>
+                            <strong>UC Volume auto-upload skipped:</strong> {firstErr}. Use a standard Databricks PAT with <code>files</code> scope for auto-upload, or click <strong>Download Bundle (.zip)</strong> and upload directly in Databricks Catalog Explorer / Genie Code.
+                          </span>
+                        </div>
+                      );
+                    })()}
+
+                    <div style={{ marginBottom: 16 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                        <label className="sb-label" style={{ margin: 0 }}>
+                          Genie Code /importBI Command
+                        </label>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          {runProgress?.genie_cli?.installed && (
+                            <button
+                              className="sb-btn-secondary"
+                              onClick={() => handleRunBatchCli(b.batch_id)}
+                              disabled={cliJob?.status === 'running' || cliJob?.status === 'queued'}
+                            >
+                              <Terminal size={13} /> {cliJob?.status === 'running' ? 'Running in CLI…' : 'Run via Genie CLI'}
+                            </button>
+                          )}
+                          <button className="sb-btn-primary" style={{ height: 32, fontSize: 12 }} onClick={() => copyText(b.generated_prompt, b.batch_id)}>
+                            <Copy size={13} /> {copiedId === b.batch_id ? 'Copied ✓' : 'Copy Command'}
+                          </button>
+                          {openDbxUrl && (
+                            <a href={openDbxUrl} target="_blank" rel="noreferrer" className="sb-btn-secondary" style={{ textDecoration: 'none', height: 32, fontSize: 12 }}>
+                              <ExternalLink size={13} /> Open in Databricks
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <div className="sb-code-box">{b.generated_prompt}</div>
+                    </div>
+
+                    {cliJob && (
+                      <div style={{ marginBottom: 16 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                          <span className="sb-label" style={{ margin: 0 }}>Genie Code CLI Live Output</span>
+                          <span className={`sb-badge ${cliJob.status === 'succeeded' ? 'pass' : cliJob.status === 'failed' ? 'fail' : 'info'}`}>
+                            {cliJob.status}
+                          </span>
+                        </div>
+                        <div className="sb-code-box" style={{ maxHeight: 160, overflowY: 'auto' }}>
+                          {cliJob.logs.join('\n')}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="sb-table-wrap">
+                      <table className="sb-table">
+                        <thead>
+                          <tr>
+                            <th>Staged Artifact</th>
+                            <th>Format</th>
+                            {b.wave === 2 && <th>PDF Visual Ref &amp; Theme Colors</th>}
+                            <th>Size</th>
+                            <th>UC Volume Upload</th>
+                            <th>Download</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {b.artifact_files.map((f) => (
+                            <tr key={f.item_id}>
+                              <td className="sb-mono" style={{ fontWeight: 600 }}>{f.filename}</td>
+                              <td><span className="sb-badge info">{f.format}</span></td>
+                              {b.wave === 2 && (
+                                <td>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      {f.pdf_filename ? (
+                                        <>
+                                          <a
+                                            href={api.itemPdfDownloadUrl(run.run_id, f.item_id)}
+                                            className="sb-badge pass"
+                                            style={{ textDecoration: 'none' }}
+                                            title={f.pdf_status || 'Download PDF visual reference'}
+                                          >
+                                            PDF Ready ({((f.pdf_byte_size || 0) / 1024).toFixed(0)} KB)
+                                          </a>
+                                          <label
+                                            className="sb-btn-secondary"
+                                            style={{ height: 24, padding: '0 8px', fontSize: 11, cursor: 'pointer' }}
+                                          >
+                                            <Upload size={11} /> Replace
+                                            <input
+                                              type="file"
+                                              accept="application/pdf"
+                                              style={{ display: 'none' }}
+                                              onChange={(e) => {
+                                                const file = e.target.files?.[0];
+                                                if (file) handleAttachPdf(f.item_id, file);
+                                                e.target.value = '';
+                                              }}
+                                            />
+                                          </label>
+                                        </>
+                                      ) : (
+                                        <label
+                                          className="sb-btn-secondary"
+                                          style={{ height: 26, padding: '0 10px', fontSize: 11.5, cursor: 'pointer' }}
+                                          title={f.pdf_status || 'Attach a PDF exported from Power BI Service for exact chart & color matching'}
+                                        >
+                                          <Upload size={11} /> {uploadingPdfItemId === f.item_id ? 'Uploading…' : 'Attach PDF'}
+                                          <input
+                                            type="file"
+                                            accept="application/pdf"
+                                            style={{ display: 'none' }}
+                                            onChange={(e) => {
+                                              const file = e.target.files?.[0];
+                                              if (file) handleAttachPdf(f.item_id, file);
+                                              e.target.value = '';
+                                            }}
+                                          />
+                                        </label>
+                                      )}
+                                    </div>
+                                    {f.color_palette && f.color_palette.length > 0 && (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} title={`Extracted Power BI palette: ${f.color_palette.join(', ')}`}>
+                                        {f.color_palette.slice(0, 7).map((hex) => (
+                                          <span
+                                            key={hex}
+                                            style={{
+                                              width: 12,
+                                              height: 12,
+                                              borderRadius: '50%',
+                                              backgroundColor: hex,
+                                              border: '1px solid rgba(15,23,42,0.18)',
+                                              display: 'inline-block',
+                                            }}
+                                            title={hex}
+                                          />
+                                        ))}
+                                        <span style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', marginLeft: 4 }}>
+                                          {Object.values(f.visual_type_counts || {}).reduce((a, c) => a + c, 0)} charts
+                                        </span>
+                                      </div>
+                                    )}
+                                    {!f.pdf_filename && f.pdf_status && (
+                                      <div style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', maxWidth: 260 }}>
+                                        {f.pdf_status}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              )}
+                              <td>{(f.byte_size / 1024).toFixed(1)} KB</td>
+                              <td>
+                                <span className={`sb-badge ${f.uploaded_to_uc ? 'pass' : 'review'}`}>
+                                  {f.uploaded_to_uc ? 'Uploaded to UC ✓' : 'Local Staged'}
+                                </span>
+                              </td>
+                              <td>
+                                <a href={api.artifactDownloadUrl(run.run_id, f.item_id)} className="sb-btn-secondary" style={{ textDecoration: 'none' }}>
+                                  <Download size={13} /> Download
+                                </a>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {b.state === 'awaiting_operator' && run.batches.length > 1 && (
+                      <div className="sb-footer-actions">
+                        <span style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
+                          Verify just this batch independently, or use <strong>Verify Live Dashboards in Databricks</strong> above when all batches finish.
+                        </span>
+                        <button className="sb-btn-secondary" onClick={() => handleCompleteBatch(b.batch_id, b.wave)} disabled={busy}>
+                          <Layers size={14} /> Verify This Batch
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {run.batches.length > 0 && run.batches.some((b) => b.state === 'awaiting_operator') && (
+                <div className="sb-footer-actions" style={{ marginTop: 8 }}>
+                  <span style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
+                    Finished running in Databricks Genie Code? Verify live objects and proceed to Step 6.
+                  </span>
+                  <button className="sb-btn-primary" onClick={handleReconcileAll} disabled={busy}>
+                    <CheckCircle2 size={14} /> Verify Live Dashboards in Databricks <ArrowRight size={15} />
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </>
       )}
@@ -1474,31 +1999,14 @@ export const WizardView: React.FC<WizardProps> = ({
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 className="sb-btn-secondary"
-                disabled={busy}
-                onClick={() => handleRollbackRun('wave2')}
-                title="Rollback Wave 2 dashboards & reopen Wave 2 batch"
+                disabled={runningParity || busy}
+                onClick={handleRunLiveParity}
+                title="Execute live KPI totals on Databricks SQL Warehouse vs Power BI DAX"
               >
-                <RotateCcw size={13} /> Revert to Wave 2
-              </button>
-              <button
-                className="sb-btn-secondary"
-                disabled={busy}
-                onClick={() => handleRollbackRun('wave1')}
-                title="Rollback Wave 2 + Wave 1 & reopen Wave 1 batch"
-              >
-                <RotateCcw size={13} /> Revert to Wave 1
-              </button>
-              <button
-                className="sb-btn-secondary"
-                style={{ color: 'var(--sb-danger-text)', borderColor: 'var(--sb-danger-border)' }}
-                disabled={busy}
-                onClick={() => handleRollbackRun('full_rollback')}
-                title="Trash/restore all live Databricks objects deployed in this run"
-              >
-                <RotateCcw size={13} /> Full Rollback Run
+                <Database size={13} /> {runningParity ? 'Checking Parity…' : 'Run Live Numeric Parity'}
               </button>
               <button className="sb-btn-primary" onClick={handlePromote} disabled={busy}>
-                <GitBranch size={15} /> Export Release Bundle
+                <GitBranch size={15} /> Export DABs Release Bundle
               </button>
             </div>
           </div>
@@ -1670,6 +2178,67 @@ export const WizardView: React.FC<WizardProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+
+          {/* Isolated Safe Recovery & Rollback Zone */}
+          <div className="sb-danger-zone">
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--sb-danger-text)' }}>
+                Safe Recovery &amp; Rollback Zone
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)', marginTop: 2 }}>
+                {snapshots.length} pre-deploy snapshot{snapshots.length === 1 ? '' : 's'} saved. Revert individual dashboards above, reopen Step 5, or undo the entire run cleanly.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                className="sb-btn-secondary"
+                disabled={busy}
+                onClick={() => setPendingRollbackStage('wave2')}
+              >
+                <RotateCcw size={13} /> Revert Dashboards to Step 5
+              </button>
+              <button
+                className="sb-btn-secondary"
+                style={{ color: 'var(--sb-danger-text)', borderColor: 'var(--sb-danger-border)' }}
+                disabled={busy}
+                onClick={() => setPendingRollbackStage('full_rollback')}
+              >
+                <RotateCcw size={13} /> Undo Entire Run
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal for Run Rollback */}
+      {pendingRollbackStage && run && (
+        <div className="sb-modal-backdrop" onClick={() => setPendingRollbackStage(null)}>
+          <div className="sb-modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 16, fontWeight: 700 }}>
+              {pendingRollbackStage === 'full_rollback' ? 'Undo Entire Migration Run?' : 'Revert Dashboards Back to Step 5?'}
+            </h3>
+            <p style={{ margin: '0 0 18px', fontSize: 13, color: 'var(--sb-text-secondary)' }}>
+              {pendingRollbackStage === 'full_rollback'
+                ? 'This will restore updated Databricks dashboards to their pre-deploy snapshots and move newly created dashboards from this run to Databricks Trash.'
+                : 'This will roll back deployed dashboards from this run and reopen Step 5 so you can re-stage or re-run Genie Code.'}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button className="sb-btn-secondary" onClick={() => setPendingRollbackStage(null)}>
+                Cancel
+              </button>
+              <button
+                className="sb-btn-primary"
+                style={{ background: '#be123c' }}
+                onClick={async () => {
+                  const stage = pendingRollbackStage;
+                  setPendingRollbackStage(null);
+                  await handleRollbackRun(stage);
+                }}
+              >
+                <RotateCcw size={14} /> Confirm Rollback
+              </button>
+            </div>
           </div>
         </div>
       )}

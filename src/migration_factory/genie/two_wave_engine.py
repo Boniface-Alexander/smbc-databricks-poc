@@ -31,6 +31,50 @@ class TwoWaveGenieEngine:
         display_path = f"{self.uc_volume_display_root.rstrip('/')}/{rel}"
         return local_dir, display_path
 
+    def generate_single_pass_prompt(
+        self,
+        volume_path: str,
+        target_catalog: str,
+        target_schema: str,
+        dim_date_table: str,
+        mappings: list[TableMappingRule],
+        report_names: list[str],
+        visual_briefs: list[str] | None = None,
+        pdf_filenames: list[str] | None = None,
+    ) -> str:
+        """Single-pass Genie Code /importBI prompt for standalone report(s) (no shared model split needed)."""
+        mapping_lines = "\n".join(
+            f"  - {m.pbi_table} -> {m.uc_catalog}.{m.uc_schema}.{m.uc_table}"
+            + (
+                f" (renames: {', '.join(f'{k}->{v}' for k, v in m.column_renames.items())})"
+                if m.column_renames
+                else ""
+            )
+            for m in mappings
+        )
+        visual_section = ""
+        if visual_briefs:
+            visual_section = "\nVisual Fidelity, Chart Types & Power BI Color Palette:\n" + "\n".join(visual_briefs) + "\n"
+        pdf_rule = (
+            f"3. Match exact chart types, page layout, and hex colors from the paired PDF reference(s): {', '.join(pdf_filenames)} and `*_visual_spec.json`.\n"
+            if pdf_filenames
+            else "3. Match exact chart types, page layout, and Power BI hex colors specified in `*_visual_spec.json` and above.\n"
+        )
+        reports_csv = ", ".join(report_names)
+        return (
+            f"/importBI @{volume_path}/\n\n"
+            f"Single-Pass BI Migration — {len(report_names)} Report(s): {reports_csv}\n"
+            f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
+            f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
+            f"{visual_section}"
+            f"Rules:\n"
+            f"1. Create governed Unity Catalog Metric View(s) (`mv_<slug>`) and bind date logic to `{dim_date_table}`.\n"
+            f"2. Build each AI/BI Dashboard matching its `.pbit` report name and preserving all visible page tabs, slicers, and filters.\n"
+            f"{pdf_rule}"
+            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
+            f"5. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
+        )
+
     def generate_wave1_prompt(
         self,
         volume_path: str,
@@ -52,11 +96,11 @@ class TwoWaveGenieEngine:
         models_csv = ", ".join(model_names)
         return (
             f"/importBI @{volume_path}/\n\n"
-            f"Wave 1 — Semantic Layer Migration (Models: {models_csv})\n"
+            f"Step A — Shared Business Metrics ({len(model_names)} Shared Model(s): {models_csv})\n"
             f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
             f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
             f"Rules:\n"
-            f"1. Create governed Unity Catalog Metric Views ONLY (no dashboards in Wave 1).\n"
+            f"1. Create governed Unity Catalog Metric Views ONLY (dashboards are built in Step B).\n"
             f"2. Bind all date/time-intelligence relationships to `{dim_date_table}`.\n"
             f"3. Prefix each Metric View with `mv_` followed by the model slug.\n"
             f"4. Report any DAX measures that could not be translated cleanly."
@@ -71,6 +115,7 @@ class TwoWaveGenieEngine:
         report_names: list[str],
         visual_briefs: list[str] | None = None,
         pdf_filenames: list[str] | None = None,
+        batch_label: str = "",
     ) -> str:
         mv_lines = "\n".join(f"  - {mv}" for mv in validated_metric_views)
         visual_section = ""
@@ -81,19 +126,20 @@ class TwoWaveGenieEngine:
             if pdf_filenames
             else "3. Match exact chart types, page layout, and Power BI hex colors specified in `*_visual_spec.json` and above.\n"
         )
+        hdr = f"Step B — AI/BI Dashboards {batch_label}({len(report_names)} sanitized .pbit files)"
         return (
             f"/importBI @{volume_path}/\n\n"
-            f"Wave 2 — AI/BI Dashboard Migration ({len(report_names)} sanitized .pbit files)\n"
+            f"{hdr}\n"
             f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
-            f"STRICT RULE — Reuse these validated Wave 1 Metric Views (DO NOT create duplicate metric views):\n"
+            f"STRICT RULE — Reuse these shared Metric Views from Step A (DO NOT create duplicate metric views):\n"
             f"{mv_lines or '  - (Reuse existing Metric Views in target schema)'}\n"
             f"{visual_section}"
             f"Rules:\n"
             f"1. Name each AI/BI Dashboard cleanly matching its `.pbit` report slug.\n"
-            f"2. Preserve all page tabs, slicers, and cross-filter bindings from Report/Layout.\n"
+            f"2. Preserve all visible page tabs, slicers, and cross-filter bindings from Report/Layout.\n"
             f"{pdf_rule}"
             f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
-            f"5. Document any unsupported visual or filter gap in the batch summary."
+            f"5. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
         )
 
     def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:

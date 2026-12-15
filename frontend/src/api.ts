@@ -1,11 +1,15 @@
 import type {
   AuditEventRecord,
   DiscoveredOption,
+  GenieCliInfo,
+  GenieCliJob,
   ManifestRecord,
   MigrationProject,
   MigrationRunRecord,
   PlatformAccount,
   PreflightResponse,
+  ProjectReadiness,
+  RunProgress,
   TableMappingRule,
   ValidationResultRecord,
 } from './types';
@@ -28,7 +32,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string; version: string; env: string; allow_self_approval: boolean; quotas: Record<string, { used: number; limit: number }> }>('/health'),
+  health: () =>
+    request<{
+      status: string;
+      version: string;
+      env: string;
+      allow_self_approval: boolean;
+      genie_cli?: GenieCliInfo;
+      quotas: Record<string, { used: number; limit: number }>;
+    }>('/health'),
 
   // Encrypted Account Vault & Live Resource Discovery
   listAccounts: (pluginId?: string) =>
@@ -102,6 +114,8 @@ export const api = {
 
   getPreflight: (projectId: string) => request<PreflightResponse>(`/projects/${projectId}/preflight`),
 
+  getProjectReadiness: (projectId: string) => request<ProjectReadiness>(`/projects/${projectId}/readiness`),
+
   overrideReport: (projectId: string, reportId: string, body: { retired?: boolean; gold_view_resolved?: boolean }) =>
     request<PreflightResponse>(`/projects/${projectId}/reports/${reportId}/override`, {
       method: 'POST',
@@ -137,11 +151,34 @@ export const api = {
   listRuns: (projectId?: string) =>
     request<{ runs: MigrationRunRecord[] }>(projectId ? `/runs?project_id=${projectId}` : '/runs'),
 
-  startRun: (manifestId: string) =>
+  startRun: (manifestId: string, opts?: { async?: boolean; batch_size?: number }) =>
     request<MigrationRunRecord>('/runs', {
       method: 'POST',
       headers: { 'Idempotency-Key': `run_${manifestId}_${Date.now()}` },
-      body: JSON.stringify({ manifest_id: manifestId }),
+      body: JSON.stringify({ manifest_id: manifestId, async: opts?.async ?? true, batch_size: opts?.batch_size }),
+    }),
+
+  getRunProgress: (runId: string) => request<RunProgress>(`/runs/${runId}/progress`),
+
+  reconcileAllBatches: (runId: string, notes?: string) =>
+    request<MigrationRunRecord>(`/runs/${runId}/reconcile-all`, {
+      method: 'POST',
+      body: JSON.stringify({ notes: notes || 'Verified live Databricks objects' }),
+    }),
+
+  runBatchGenieCli: (runId: string, batchId: string) =>
+    request<GenieCliJob>(`/runs/${runId}/batches/${batchId}/run-genie-cli`, {
+      method: 'POST',
+    }),
+
+  runAllGenieCli: (runId: string) =>
+    request<{ jobs: GenieCliJob[] }>(`/runs/${runId}/run-all-genie-cli`, {
+      method: 'POST',
+    }),
+
+  runLiveParity: (runId: string) =>
+    request<{ results: ValidationResultRecord[] }>(`/runs/${runId}/parity-check`, {
+      method: 'POST',
     }),
 
   completeBatch: (runId: string, batchId: string, notes?: string) =>

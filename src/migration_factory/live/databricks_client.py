@@ -376,3 +376,85 @@ class LiveDatabricksClient:
             return True, "Restored previous Metric View DDL in Unity Catalog."
         except Exception as exc:
             return False, str(exc)
+
+    def volume_explorer_url(self, volume_path: str) -> str:
+        """Builds a direct Databricks Catalog Explorer URL for a Unity Catalog Volume path."""
+        parts = [p for p in volume_path.strip().split("/") if p]
+        if len(parts) >= 4 and parts[0].lower() == "volumes":
+            cat, sch, vol = parts[1], parts[2], parts[3]
+            return f"https://{self.host}/explore/data/volumes/{cat}/{sch}/{vol}"
+        return f"https://{self.host}/explore/data"
+
+    def check_readiness(
+        self,
+        catalog: str,
+        schema: str,
+        staging_volume_path: str,
+        warehouse_http_path: str = "",
+    ) -> dict[str, Any]:
+        """Early pre-flight check for schema SELECT permissions and UC Volume `files` write scope."""
+        schema_ok = False
+        schema_msg = "Target catalog/schema not configured yet."
+        table_count = 0
+        if catalog and schema:
+            try:
+                tbls = self.list_tables(catalog, schema)
+                table_count = len(tbls)
+                if tbls:
+                    hp = warehouse_http_path or self._resolve_warehouse_http_path()
+                    first_t = str(tbls[0].get("name") or "")
+                    if first_t:
+                        self.execute_sql(hp, f"DESCRIBE TABLE {_quote_id(catalog)}.{_quote_id(schema)}.{_quote_id(first_t)}")
+                schema_ok = True
+                schema_msg = f"Verified access to `{catalog}.{schema}` ({table_count} table(s))."
+            except Exception as exc:
+                err_s = str(exc)
+                if "PERMISSION_DENIED" in err_s:
+                    schema_msg = f"Missing SELECT/USE SCHEMA on `{catalog}.{schema}` — run GRANT USE SCHEMA, SELECT."
+                else:
+                    schema_msg = f"Schema check warning: {err_s[:160]}"
+
+        vol_ok = False
+        vol_msg = "Staging UC Volume path not set."
+        vol_path = staging_volume_path.strip()
+        if vol_path.startswith("/Volumes/"):
+            ensured_ok, ensured_msg = self.ensure_volume(vol_path)
+            probe_target = f"{vol_path.rstrip('/')}/_factory_probe.txt"
+            try:
+                put_r = httpx.put(
+                    f"https://{self.host}/api/2.0/fs/files{probe_target}",
+                    params={"overwrite": "true"},
+                    headers={**self._headers(), "Content-Type": "application/octet-stream"},
+                    content=b"ok",
+                    timeout=15.0,
+                )
+                if put_r.status_code in (200, 201, 204):
+                    vol_ok = True
+                    vol_msg = f"UC Volume `{vol_path}` write-ready ✓"
+                    try:
+                        httpx.delete(
+                            f"https://{self.host}/api/2.0/fs/files{probe_target}",
+                            headers=self._headers(),
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        em = str(put_r.json().get("message") or put_r.text[:160])
+                    except Exception:
+                        em = put_r.text[:160]
+                    vol_msg = f"UC Volume upload blocked (HTTP {put_r.status_code}): {em}"
+            except Exception as exc:
+                vol_msg = f"UC Volume probe failed: {exc}" if ensured_ok else ensured_msg
+
+        return {
+            "schema_ok": schema_ok,
+            "schema_message": schema_msg,
+            "table_count": table_count,
+            "volume_ok": vol_ok,
+            "volume_message": vol_msg,
+            "workspace_url": f"https://{self.host}",
+            "volume_explorer_url": self.volume_explorer_url(vol_path),
+            "dashboards_url": f"https://{self.host}/dashboardsv3",
+        }

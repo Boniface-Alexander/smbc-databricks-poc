@@ -9,6 +9,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PlusCircle,
+  Search,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -18,7 +19,7 @@ import {
 import { api } from './api';
 import { SettingsPage } from './components/SettingsPage';
 import { WizardView } from './components/WizardView';
-import type { AuditEventRecord, MigrationProject, MigrationRunRecord, PlatformAccount } from './types';
+import type { AuditEventRecord, GenieCliInfo, MigrationProject, MigrationRunRecord, PlatformAccount } from './types';
 
 type NavTab =
   | 'wizard'
@@ -34,7 +35,7 @@ type NavTab =
 export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>('wizard');
+  const [activeTab, setActiveTab] = useState<NavTab>('projects');
   const [wizardStep, setWizardStep] = useState(1);
 
   const [accounts, setAccounts] = useState<PlatformAccount[]>([]);
@@ -42,10 +43,13 @@ export default function App() {
   const [activeProject, setActiveProject] = useState<MigrationProject | null>(null);
   const [runs, setRuns] = useState<MigrationRunRecord[]>([]);
   const [audit, setAudit] = useState<AuditEventRecord[]>([]);
+  const [projectSearch, setProjectSearch] = useState('');
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<MigrationProject | null>(null);
   const [health, setHealth] = useState<{
     status: string;
     env: string;
     allow_self_approval: boolean;
+    genie_cli?: GenieCliInfo;
     quotas: Record<string, { used: number; limit: number }>;
   } | null>(null);
 
@@ -82,30 +86,51 @@ export default function App() {
 
   const hasFabric = accounts.some((a) => a.plugin_id === 'fabric' || a.plugin_id === 'fabric_git');
   const hasDatabricks = accounts.some((a) => a.plugin_id === 'databricks');
+  const hasGenieCli = Boolean(health?.genie_cli?.installed);
+
+  const totalReportsMigrated = runs.reduce(
+    (sum, r) => sum + r.items.filter((i) => i.asset_type === 'report' && ['validated', 'promoted', 'handed_off'].includes(i.state)).length,
+    0
+  );
+  const totalMetricViews = runs.reduce(
+    (sum, r) => sum + r.items.filter((i) => i.asset_type === 'semantic_model').length,
+    0
+  );
+  const completedRunsCount = runs.filter((r) => r.state === 'completed' || r.state === 'completed_with_exceptions').length;
+
+  const filteredProjects = projects.filter((p) => {
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.name.toLowerCase().includes(q) ||
+      (p.source_workspace_name || '').toLowerCase().includes(q) ||
+      `${p.target_catalog}.${p.target_schema}`.toLowerCase().includes(q)
+    );
+  });
 
   const topTitle: Record<NavTab, string> = {
-    projects: 'Projects',
-    wizard: 'New Sync Wizard',
-    workspaces: 'Workspaces Setup',
-    readiness: 'Clean-Data & Mapping',
-    approvals: 'Manifest & Approval',
-    handoff: 'Genie /importBI',
-    runs: 'Runs & Queue',
-    validation: 'BI-Truth Suite',
+    projects: 'Projects Overview',
+    wizard: 'Migration Wizard',
+    workspaces: 'Connect & Readiness',
+    readiness: 'Report Triage & SQL',
+    approvals: 'Review Plan & Approval',
+    handoff: 'Genie Command Center',
+    runs: 'Runs & Batches',
+    validation: 'BI-Truth Parity & Rollback',
     settings: 'Accounts & Settings',
   };
 
   return (
     <div className="sb-shell">
-      {/* Exact SemaBridge Deep-Navy Sidebar (#212C4C) */}
+      {/* Sleek Production Navy Sidebar */}
       <aside className={`sb-sidebar ${collapsed ? 'collapsed' : ''}`}>
         <div className="sb-brand">
           <div className="sb-brand-left">
-            <div className="sb-logo-badge">SB</div>
+            <div className="sb-logo-badge">BM</div>
             {!collapsed && (
               <div>
-                <div className="sb-brand-title">SemaBridge</div>
-                <div className="sb-brand-sub">BI Migration Factory</div>
+                <div className="sb-brand-title">BI Migration</div>
+                <div className="sb-brand-sub">Factory · Fabric → Databricks</div>
               </div>
             )}
           </div>
@@ -122,43 +147,57 @@ export default function App() {
           {!collapsed && <div className="sb-nav-section">Workspace</div>}
           <button className={`sb-nav-item ${activeTab === 'projects' ? 'active' : ''}`} onClick={() => setActiveTab('projects')}>
             <Boxes size={16} />
-            {!collapsed && <span>Projects</span>}
+            {!collapsed && (
+              <span style={{ flex: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>Projects</span>
+                {projects.length > 0 && (
+                  <span style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 99, background: 'rgba(255,255,255,0.12)' }}>
+                    {projects.length}
+                  </span>
+                )}
+              </span>
+            )}
           </button>
           <button className={`sb-nav-item ${activeTab === 'wizard' ? 'active' : ''}`} onClick={() => openWizardAt(1, 'wizard')}>
             <PlusCircle size={16} />
-            {!collapsed && <span>New Sync Wizard</span>}
+            {!collapsed && <span>Migration Wizard</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'workspaces' ? 'active' : ''}`} onClick={() => openWizardAt(2, 'workspaces')}>
             <Database size={16} />
-            {!collapsed && <span>Workspaces</span>}
+            {!collapsed && <span>Connect &amp; Readiness</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'runs' ? 'active' : ''}`} onClick={() => setActiveTab('runs')}>
             <Layers size={16} />
-            {!collapsed && <span>Runs &amp; Queue</span>}
+            {!collapsed && (
+              <span style={{ flex: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>Runs &amp; Batches</span>
+                {runs.length > 0 && <span className="sb-dot ok" style={{ marginRight: 0 }} />}
+              </span>
+            )}
           </button>
 
           <div className="sb-nav-divider" />
-          {!collapsed && <div className="sb-nav-section">Migration Factory</div>}
+          {!collapsed && <div className="sb-nav-section">Execution &amp; Governance</div>}
 
           <button className={`sb-nav-item ${activeTab === 'readiness' ? 'active' : ''}`} onClick={() => openWizardAt(3, 'readiness')}>
             <ClipboardList size={16} />
-            {!collapsed && <span>Clean-Data &amp; Mapping</span>}
+            {!collapsed && <span>Report Triage &amp; SQL</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'approvals' ? 'active' : ''}`} onClick={() => openWizardAt(4, 'approvals')}>
             <ShieldCheck size={16} />
-            {!collapsed && <span>Manifest &amp; Approval</span>}
+            {!collapsed && <span>Plan &amp; Approval</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'handoff' ? 'active' : ''}`} onClick={() => openWizardAt(5, 'handoff')}>
             <Sparkles size={16} />
-            {!collapsed && <span>Genie /importBI</span>}
+            {!collapsed && <span>Genie Command Center</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'validation' ? 'active' : ''}`} onClick={() => openWizardAt(6, 'validation')}>
             <CheckCircle2 size={16} />
-            {!collapsed && <span>BI-Truth Suite</span>}
+            {!collapsed && <span>BI-Truth &amp; Rollback</span>}
           </button>
         </nav>
 
-        {/* Pinned Bottom Account Settings + Connection Health (Exact SemaBridge AppShell Pattern) */}
+        {/* Pinned Platform Health Card */}
         <div className="sb-sidebar-footer">
           <button
             className={`sb-nav-item ${activeTab === 'settings' ? 'active' : ''}`}
@@ -168,23 +207,33 @@ export default function App() {
             }}
           >
             <Settings size={16} />
-            {!collapsed && <span>Settings &amp; Accounts</span>}
+            {!collapsed && <span>Accounts &amp; Vault</span>}
           </button>
           {!collapsed && (
             <div className="sb-conn-summary">
+              <div style={{ fontSize: 10.5, fontWeight: 700, color: 'rgba(255,255,255,0.88)', marginBottom: 2 }}>
+                Platform Health
+              </div>
               <div className="sb-conn-row">
                 <span>
                   <span className={`sb-dot ${hasFabric ? 'ok' : 'off'}`} />
-                  Fabric Source
+                  Microsoft Fabric
                 </span>
-                <span className="sb-mono">{hasFabric ? 'Ready' : 'Not set'}</span>
+                <span className="sb-mono">{hasFabric ? 'Connected' : 'Not set'}</span>
               </div>
               <div className="sb-conn-row">
                 <span>
                   <span className={`sb-dot ${hasDatabricks ? 'ok' : 'off'}`} />
-                  Databricks
+                  Databricks UC
                 </span>
                 <span className="sb-mono">{hasDatabricks ? 'Ready' : 'Not set'}</span>
+              </div>
+              <div className="sb-conn-row">
+                <span>
+                  <span className={`sb-dot ${hasGenieCli ? 'ok' : 'off'}`} />
+                  Genie Code CLI
+                </span>
+                <span className="sb-mono">{hasGenieCli ? 'Detected' : 'Browser'}</span>
               </div>
             </div>
           )}
@@ -207,7 +256,7 @@ export default function App() {
               }}
             >
               {projects.length === 0 ? (
-                <option value="">No projects yet — create one in Wizard</option>
+                <option value="">No projects yet — create one</option>
               ) : (
                 projects.map((p) => (
                   <option key={p.project_id} value={p.project_id}>
@@ -219,6 +268,11 @@ export default function App() {
           </div>
 
           <div className="sb-topbar-right">
+            {hasGenieCli && (
+              <span className="sb-badge pass" style={{ height: 28, display: 'inline-flex', alignItems: 'center' }}>
+                Genie CLI Ready ✓
+              </span>
+            )}
             <button className="sb-pill-btn" onClick={() => setDarkMode((d) => !d)} title="Toggle light / dark theme">
               {darkMode ? <Sun size={15} /> : <Moon size={15} />}
             </button>
@@ -271,89 +325,176 @@ export default function App() {
             />
           )}
 
+          {/* Screen 1: Executive Projects Home */}
           {activeTab === 'projects' && (
-            <div className="sb-card">
-              <div className="sb-card-header">
-                <h2 className="sb-card-title">Migration Projects</h2>
+            <>
+              <div className="sb-page-header">
+                <div>
+                  <h1 className="sb-page-title">Migration Projects</h1>
+                  <p className="sb-page-subtitle">
+                    Track Fabric → Databricks migrations, shared Metric Views, live numeric parity, and 1-click recovery points.
+                  </p>
+                </div>
                 <button className="sb-btn-primary" onClick={() => openWizardAt(1, 'wizard')}>
                   + New Migration Project
                 </button>
               </div>
-              {projects.length === 0 ? (
-                <div className="sb-empty">
-                  <div className="sb-empty-title">No migration projects yet</div>
-                  <p style={{ fontSize: 12.5 }}>Connect your Fabric and Databricks accounts, then launch the New Sync Wizard.</p>
-                  <button className="sb-btn-primary" onClick={() => openWizardAt(1, 'wizard')}>
-                    Launch Migration Wizard →
-                  </button>
+
+              <div className="sb-grid-kpi" style={{ gridTemplateColumns: 'repeat(4, 1fr)', marginBottom: 20 }}>
+                <div className="sb-kpi">
+                  <div className="sb-kpi-label">Active Projects</div>
+                  <div className="sb-kpi-value">{projects.length}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                    {accounts.length} connected account{accounts.length === 1 ? '' : 's'}
+                  </div>
                 </div>
-              ) : (
-                <div className="sb-table-wrap">
-                  <table className="sb-table">
-                    <thead>
-                      <tr>
-                        <th>Project Name</th>
-                        <th>Execution Mode</th>
-                        <th>Source Workspace</th>
-                        <th>Target Catalog.Schema</th>
-                        <th>Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {projects.map((p) => (
-                        <tr key={p.project_id}>
-                          <td style={{ fontWeight: 600 }}>{p.name}</td>
-                          <td>
-                            <span className={`sb-badge ${p.execution_mode === 'direct_automated' ? 'pass' : 'info'}`}>
-                              {p.execution_mode === 'direct_automated' ? 'Direct Automated' : 'Genie Two-Wave'}
-                            </span>
-                          </td>
-                          <td>{p.source_workspace_name || 'Not configured'}</td>
-                          <td className="sb-mono">{p.target_catalog && p.target_schema ? `${p.target_catalog}.${p.target_schema}` : '—'}</td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 8 }}>
-                              <button
-                                className="sb-btn-secondary"
-                                onClick={() => {
-                                  setActiveProject(p);
-                                  openWizardAt(2, 'wizard');
-                                }}
-                              >
-                                Open
-                              </button>
-                              <button
-                                className="sb-btn-secondary"
-                                style={{ color: 'var(--sb-danger-text)' }}
-                                onClick={async () => {
-                                  await api.deleteProject(p.project_id);
-                                  if (activeProject?.project_id === p.project_id) setActiveProject(null);
-                                  await refreshAll();
-                                }}
-                                title="Delete project and all local staged/exported files"
-                              >
-                                <Trash2 size={13} /> Delete
-                              </button>
-                            </div>
-                          </td>
+                <div className="sb-kpi">
+                  <div className="sb-kpi-label">Reports Staged / Migrated</div>
+                  <div className="sb-kpi-value">{totalReportsMigrated}</div>
+                  <div className="sb-progress-track" style={{ marginTop: 8 }}>
+                    <div className="sb-progress-fill" style={{ width: totalReportsMigrated > 0 ? '100%' : '8%' }} />
+                  </div>
+                </div>
+                <div className="sb-kpi">
+                  <div className="sb-kpi-label">Shared Metric Views</div>
+                  <div className="sb-kpi-value">{totalMetricViews}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--sb-success-text)', marginTop: 4 }}>Zero duplicate KPIs</div>
+                </div>
+                <div className="sb-kpi">
+                  <div className="sb-kpi-label">Migration Runs</div>
+                  <div className="sb-kpi-value">{runs.length}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 4 }}>
+                    {completedRunsCount} completed · rollback ready
+                  </div>
+                </div>
+              </div>
+
+              <div className="sb-card">
+                <div className="sb-card-header">
+                  <div>
+                    <h2 className="sb-card-title">Configured Workspaces</h2>
+                    <p className="sb-page-subtitle">Select any project to resume triage, run Genie Code batches, or check live parity.</p>
+                  </div>
+                  <div style={{ position: 'relative', minWidth: 240 }}>
+                    <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--sb-text-muted)' }} />
+                    <input
+                      className="sb-input"
+                      style={{ height: 34, paddingLeft: 32 }}
+                      placeholder="Search projects or schemas…"
+                      value={projectSearch}
+                      onChange={(e) => setProjectSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {projects.length === 0 ? (
+                  <div className="sb-empty">
+                    <div className="sb-empty-title">No migration projects yet</div>
+                    <p style={{ fontSize: 12.5 }}>Connect your Fabric and Databricks accounts, then launch the Migration Wizard.</p>
+                    <button className="sb-btn-primary" onClick={() => openWizardAt(1, 'wizard')}>
+                      Launch Migration Wizard →
+                    </button>
+                  </div>
+                ) : (
+                  <div className="sb-table-wrap">
+                    <table className="sb-table">
+                      <thead>
+                        <tr>
+                          <th>Project</th>
+                          <th>Source → Target Lineage</th>
+                          <th>Mode</th>
+                          <th>Latest Run</th>
+                          <th style={{ textAlign: 'right' }}>Actions</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
+                      </thead>
+                      <tbody>
+                        {filteredProjects.map((p) => {
+                          const projRuns = runs.filter((r) => r.project_id === p.project_id);
+                          const latest = projRuns[0];
+                          const repCount = latest ? latest.items.filter((i) => i.asset_type === 'report').length : 0;
+                          const doneCount = latest
+                            ? latest.items.filter((i) => i.asset_type === 'report' && ['validated', 'promoted'].includes(i.state)).length
+                            : 0;
+                          const pct = repCount > 0 ? Math.round((doneCount / repCount) * 100) : latest ? 50 : 0;
+                          return (
+                            <tr key={p.project_id}>
+                              <td>
+                                <div style={{ fontWeight: 700 }}>{p.name}</div>
+                                <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)' }}>
+                                  {projRuns.length} run{projRuns.length === 1 ? '' : 's'}
+                                </div>
+                              </td>
+                              <td className="sb-mono" style={{ fontSize: 12 }}>
+                                {p.source_workspace_name || 'Unset'} → {p.target_catalog && p.target_schema ? `${p.target_catalog}.${p.target_schema}` : '—'}
+                              </td>
+                              <td>
+                                <span className={`sb-badge ${p.execution_mode === 'direct_automated' ? 'pass' : 'info'}`}>
+                                  {p.execution_mode === 'direct_automated' ? 'Direct Automated' : 'Genie Code'}
+                                </span>
+                              </td>
+                              <td style={{ minWidth: 160 }}>
+                                {latest ? (
+                                  <div>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 4 }}>
+                                      <span className={`sb-badge ${latest.state.includes('completed') ? 'pass' : 'info'}`}>
+                                        {latest.state.replace(/_/g, ' ')}
+                                      </span>
+                                      <span className="sb-mono">{pct}%</span>
+                                    </div>
+                                    <div className="sb-progress-track">
+                                      <div className={`sb-progress-fill ${pct === 100 ? 'ok' : ''}`} style={{ width: `${Math.max(10, pct)}%` }} />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span style={{ fontSize: 12, color: 'var(--sb-text-muted)' }}>Not run yet</span>
+                                )}
+                              </td>
+                              <td style={{ textAlign: 'right' }}>
+                                <div style={{ display: 'inline-flex', gap: 8 }}>
+                                  <button
+                                    className="sb-btn-primary"
+                                    style={{ height: 30, fontSize: 12 }}
+                                    onClick={() => {
+                                      setActiveProject(p);
+                                      openWizardAt(latest ? 5 : 2, latest ? 'handoff' : 'workspaces');
+                                    }}
+                                  >
+                                    {latest ? 'Open Run →' : 'Configure →'}
+                                  </button>
+                                  <button
+                                    className="sb-btn-secondary"
+                                    style={{ height: 30, fontSize: 12, color: 'var(--sb-danger-text)' }}
+                                    onClick={() => setPendingDeleteProject(p)}
+                                    title="Delete project and local staged files"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
           )}
 
           {activeTab === 'runs' && (
             <div className="sb-card">
               <div className="sb-card-header">
-                <h2 className="sb-card-title">Runs &amp; Queue</h2>
+                <div>
+                  <h2 className="sb-card-title">Runs &amp; Parallel Batches</h2>
+                  <p className="sb-page-subtitle">Live history of staged Genie Code runs and direct deployments.</p>
+                </div>
                 <button className="sb-btn-secondary" onClick={refreshAll}>Refresh</button>
               </div>
               {runs.length === 0 ? (
                 <div className="sb-empty">
                   <div className="sb-empty-title">No migration runs yet</div>
-                  <p style={{ fontSize: 12.5 }}>Approve a manifest in Step 4 to stage Wave 1 artifacts into Unity Catalog.</p>
+                  <p style={{ fontSize: 12.5 }}>Lock &amp; approve your migration plan in Step 4 to stage packages into Unity Catalog.</p>
                 </div>
               ) : (
                 <div className="sb-table-wrap">
@@ -361,22 +502,39 @@ export default function App() {
                     <thead>
                       <tr>
                         <th>Run ID</th>
-                        <th>Wave</th>
-                        <th>State</th>
+                        <th>Flow</th>
+                        <th>Batches</th>
                         <th>Items</th>
-                        <th>Action</th>
+                        <th>State</th>
+                        <th style={{ textAlign: 'right' }}>Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       {runs.map((r) => (
                         <tr key={r.run_id}>
-                          <td className="sb-mono" style={{ fontWeight: 600 }}>{r.run_id}</td>
-                          <td>Wave {r.current_wave}</td>
-                          <td><span className={`sb-badge ${r.state.includes('completed') ? 'pass' : 'review'}`}>{r.state}</span></td>
+                          <td className="sb-mono" style={{ fontWeight: 700 }}>{r.run_id}</td>
+                          <td>
+                            <span className="sb-badge info">
+                              {r.batches.some((b) => b.wave === 1) ? 'Shared-Model' : 'Single-Pass'}
+                            </span>
+                          </td>
+                          <td>{r.batches.length} batch{r.batches.length === 1 ? '' : 'es'}</td>
                           <td>{r.items.length}</td>
                           <td>
-                            <button className="sb-btn-secondary" onClick={() => openWizardAt(5, 'handoff')}>
-                              Open Hand-off
+                            <span className={`sb-badge ${r.state.includes('completed') ? 'pass' : r.state === 'failed' ? 'fail' : 'review'}`}>
+                              {r.state.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <button
+                              className="sb-btn-secondary"
+                              onClick={() => {
+                                const foundProj = projects.find((p) => p.project_id === r.project_id);
+                                if (foundProj) setActiveProject(foundProj);
+                                openWizardAt(r.state.includes('completed') ? 6 : 5, r.state.includes('completed') ? 'validation' : 'handoff');
+                              }}
+                            >
+                              {r.state.includes('completed') ? 'Open Verification →' : 'Open Command Center →'}
                             </button>
                           </td>
                         </tr>
@@ -389,6 +547,36 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Confirmation Modal before Project Deletion */}
+      {pendingDeleteProject && (
+        <div className="sb-modal-backdrop" onClick={() => setPendingDeleteProject(null)}>
+          <div className="sb-modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 16, fontWeight: 700 }}>Delete Migration Project?</h3>
+            <p style={{ margin: '0 0 18px', fontSize: 13, color: 'var(--sb-text-secondary)' }}>
+              This will permanently remove <strong>{pendingDeleteProject.name}</strong> and its local staged files. Dashboards already published in Databricks will not be touched.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button className="sb-btn-secondary" onClick={() => setPendingDeleteProject(null)}>
+                Cancel
+              </button>
+              <button
+                className="sb-btn-primary"
+                style={{ background: '#be123c' }}
+                onClick={async () => {
+                  const targetId = pendingDeleteProject.project_id;
+                  setPendingDeleteProject(null);
+                  await api.deleteProject(targetId);
+                  if (activeProject?.project_id === targetId) setActiveProject(null);
+                  await refreshAll();
+                }}
+              >
+                <Trash2 size={14} /> Delete Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

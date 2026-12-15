@@ -155,11 +155,11 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         approved, _ = self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_6")
         self.assertEqual(approved.state.value, "approved")
 
-        # 6. Start Run -> Wave 1 (.tmdl.zip) -> Wave 2 (real UTF-16LE .pbit without LocalDateTable_12345!)
+        # 6. Start Run -> Single-Wait stages standalone report (.pbit without LocalDateTable_12345!) immediately in 1 pass
         run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_live_1", "req_7")
-        self.assertEqual(run.current_wave, 1)
-        run = self.svc.complete_batch_and_advance(run.run_id, run.batches[0].batch_id, "engineer@bank.com", "done", "req_8")
         self.assertEqual(run.current_wave, 2)
+        self.assertEqual(len(run.batches), 1)
+        self.assertIn("Single-Pass BI Migration", run.batches[0].generated_prompt)
         pbit_item = next(i for i in run.items if i.asset_type == "report")
         assert pbit_item.artifact_path is not None
         with zipfile.ZipFile(pbit_item.artifact_path, "r") as zf:
@@ -170,7 +170,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             layout = json.loads(zf.read("Report/Layout").decode("utf-16-le"))
             self.assertEqual(layout["sections"][0]["displayName"], "Executive Overview")
 
-        # 7. Test Pre-Deploy Snapshot + Stage Revert (Wave 2 -> Wave 1) + Full Rollback
+        # 7. Test Pre-Deploy Snapshot + Stage Revert + Full Rollback
         self.svc.repo.save_rollback_snapshot(
             run_id=run.run_id,
             item_id=pbit_item.item_id,
@@ -187,12 +187,99 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(rev_w2["run"]["state"], "wave2_awaiting_operator")
         self.assertTrue(self.svc.list_rollback_snapshots(run.run_id)[0]["rolled_back"])
 
-        rev_w1 = self.svc.rollback_run(run.run_id, "wave1", "engineer@bank.com", "req_10")
-        self.assertEqual(rev_w1["run"]["state"], "wave1_awaiting_operator")
-        self.assertEqual(len(rev_w1["run"]["batches"]), 1)
-
         full_rb = self.svc.rollback_run(run.run_id, "full_rollback", "engineer@bank.com", "req_11")
         self.assertEqual(full_rb["run"]["state"], "rolled_back")
+
+    def test_shared_model_bulk_batching_single_wait_and_tooltip_filtering(self) -> None:
+        # Create 5 reports sharing 1 semantic model (plus a hidden Tooltip page that must be filtered out)
+        bulk_root = Path(self.tmp.name) / "pbip_bulk"
+        ws = bulk_root / "Bulk_Workspace"
+        model_dir = ws / "Enterprise_Sales.SemanticModel"
+        model_dir.mkdir(parents=True)
+        (model_dir / "model.bim").write_text(
+            json.dumps(
+                {
+                    "model": {
+                        "tables": [
+                            {
+                                "name": "SalesFact",
+                                "columns": [{"name": "Region", "dataType": "string"}, {"name": "Amount", "dataType": "double"}],
+                                "measures": [{"name": "Total Sales", "expression": "SUM(SalesFact[Amount])"}],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        report_names = [f"Sales_Report_{i}" for i in range(1, 6)]
+        for rname in report_names:
+            rdir = ws / f"{rname}.Report"
+            rdir.mkdir(parents=True)
+            (rdir / "definition.pbir").write_text(
+                json.dumps({"datasetReference": {"byPath": {"path": "../Enterprise_Sales.SemanticModel"}}}),
+                encoding="utf-8",
+            )
+            (rdir / "report.json").write_text(
+                json.dumps(
+                    {
+                        "sections": [
+                            {"displayName": "Overview", "width": 1280, "height": 720, "visualContainers": []},
+                            {"displayName": "Tooltip", "width": 320, "height": 240, "visualContainers": []},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Bulk Git Mirror",
+            plugin_id="fabric_git",
+            auth_mode="local_mirror",
+            config={"local_repo_path": str(bulk_root)},
+            secrets={},
+            actor="engineer@bank.com",
+            correlation_id="req_bulk_1",
+        )
+        proj = self.svc.create_project(
+            name="Bulk 5-Report Shared Model",
+            execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Bulk_Workspace",
+            source_workspace_name="Bulk_Workspace",
+            target_catalog="prod_gold",
+            target_schema="sales_bulk",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_bulk_2",
+        )
+        mf = self.svc.freeze_manifest(proj.project_id, report_names, "engineer@bank.com", "req_bulk_3")
+        self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_bulk_4")
+
+        # Single-Wait stages Step A (1 shared model batch) + Step B (3 dashboard batches of 2+2+1) in ONE call!
+        run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_bulk_1", "req_bulk_5", batch_size=2)
+        wave1_batches = [b for b in run.batches if b.wave == 1]
+        wave2_batches = [b for b in run.batches if b.wave == 2]
+        self.assertEqual(len(wave1_batches), 1)
+        self.assertEqual(len(wave2_batches), 3)
+        self.assertEqual([len(b.artifact_files) for b in wave2_batches], [2, 2, 1])
+
+        # Verify Tooltip page is filtered out of generated /importBI prompt
+        self.assertNotIn("Page 'Tooltip'", wave2_batches[0].generated_prompt)
+        self.assertIn("Step B", wave2_batches[0].generated_prompt)
+
+        # Verify progress payload & 1-click reconcile_all_batches
+        prog = self.svc.get_run_progress(run.run_id)
+        self.assertEqual(prog["status"], "ready")
+        self.assertEqual(prog["percent"], 100)
+        self.assertTrue(prog["has_shared_model"])
+        self.assertEqual(prog["batches_ready"], 4)
+
+        reconciled = self.svc.reconcile_all_batches(run.run_id, "engineer@bank.com", "all verified", "req_bulk_6")
+        self.assertTrue(all(b.state == "validated" for b in reconciled.batches))
 
     def test_direct_automated_mode_skips_wave1_manual_step_and_completes_in_one_shot(self) -> None:
         git_acc = self.svc.save_account(
@@ -332,8 +419,6 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_clr_4")
 
         run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_clr_1", "req_clr_5")
-        run = self.svc.complete_batch_and_advance(run.run_id, run.batches[0].batch_id, "engineer@bank.com", None, "req_clr_6")
-
         wave2_batch = next(b for b in run.batches if b.wave == 2)
         wave2_item = next(i for i in run.items if i.batch_id == wave2_batch.batch_id)
         self.assertIsNotNone(wave2_item.artifact_path)
@@ -381,6 +466,7 @@ class TestRestApiLiveStartup(unittest.TestCase):
         r = client.get("/api/v1/migration-factory/health")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "ok")
+        self.assertIn("genie_cli", r.json())
         self.assertEqual(client.get("/api/v1/migration-factory/settings/accounts").status_code, 200)
 
 

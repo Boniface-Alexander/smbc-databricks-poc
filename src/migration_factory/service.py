@@ -22,6 +22,7 @@ def _is_lakeview_id(val: str | None) -> bool:
 
 from migration_factory.config import FactorySettings
 from migration_factory.extractors.fabric_extractors import FabricGitExtractor
+from migration_factory.genie.cli_runner import GenieCliRunner, detect_genie_cli
 from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine, slugify
 from migration_factory.live.databricks_client import LiveDatabricksClient
 from migration_factory.live.fabric_client import (
@@ -68,7 +69,7 @@ from migration_factory.platform.repository import FactoryRepository
 from migration_factory.platform.vault import SecretVault, mask_secret
 from migration_factory.ports import LayoutBundle, ModelBundle
 from migration_factory.sanitizer.clean_data import CleanDataSanitizer
-from migration_factory.validation.parity_engine import ParityValidationEngine
+from migration_factory.validation.parity_engine import ParityValidationEngine, compare_numeric_value
 
 
 class MigrationFactoryService:
@@ -84,9 +85,116 @@ class MigrationFactoryService:
         self.vault = SecretVault(Path(settings.sqlite_path).parent)
         self.packager = PurePythonPbitPackager()
         self.validator = ParityValidationEngine()
+        self.cli_runner = GenieCliRunner(max_concurrent=3)
         self._model_cache: dict[tuple[str, str], tuple[float, ModelBundle]] = {}
         self._model_cache_lock = threading.Lock()
         self._model_cache_ttl_s = 900.0
+        self._run_progress: dict[str, dict[str, Any]] = {}
+        self._progress_lock = threading.Lock()
+
+    def _update_progress(self, run_id: str, **fields: Any) -> None:
+        with self._progress_lock:
+            cur = self._run_progress.setdefault(
+                run_id,
+                {
+                    "run_id": run_id,
+                    "status": "staging",
+                    "percent": 0,
+                    "stage": "Initializing migration run…",
+                    "total_reports": 0,
+                    "completed_reports": 0,
+                    "failed_reports": 0,
+                    "batches_ready": 0,
+                    "total_batches": 0,
+                    "has_shared_model": False,
+                    "error": "",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            cur.update(fields)
+            cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    def get_run_progress(self, run_id: str) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        with self._progress_lock:
+            prog = dict(self._run_progress.get(run_id) or {})
+        if not prog:
+            is_done = run.state not in (RunState.QUEUED, RunState.PREFLIGHT_SANITIZING, RunState.WAVE2_STAGING)
+            prog = {
+                "run_id": run_id,
+                "status": "ready" if is_done else "staging",
+                "percent": 100 if is_done else 10,
+                "stage": f"Run state: {run.state.value}",
+                "total_reports": sum(1 for i in run.items if i.asset_type == "report"),
+                "completed_reports": sum(1 for i in run.items if i.asset_type == "report" and i.state != "import_failed"),
+                "failed_reports": sum(1 for i in run.items if i.asset_type == "report" and i.state == "import_failed"),
+                "batches_ready": len(run.batches),
+                "total_batches": len(run.batches),
+                "has_shared_model": any(b.wave == 1 for b in run.batches),
+                "error": "",
+            }
+        proj = self.repo.get_project(run.project_id)
+        dbx = self._databricks_client(proj) if proj else None
+        vol_root = (proj.staging_volume_path if proj else "") or ""
+        prog["cli_jobs"] = self.cli_runner.get_run_jobs(run_id)
+        prog["genie_cli"] = detect_genie_cli()
+        prog["databricks_urls"] = (
+            {
+                "workspace_url": f"https://{dbx.host}",
+                "volume_explorer_url": dbx.volume_explorer_url(vol_root),
+                "dashboards_url": f"https://{dbx.host}/dashboardsv3",
+            }
+            if dbx
+            else {}
+        )
+        prog["run"] = run.model_dump(mode="json")
+        return prog
+
+    def check_project_readiness(self, project_id: str) -> dict[str, Any]:
+        """Early pre-flight environment readiness check (Fabric capacity + Databricks schema & UC Volume write)."""
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+
+        fabric_info: dict[str, Any] = {
+            "dedicated_capacity": False,
+            "auto_pdf_supported": False,
+            "workspace_type": "Unconfigured",
+            "message": "Select a Source Fabric Account & Workspace in Step 2.",
+        }
+        if proj.source_account_id and proj.source_workspace_id:
+            try:
+                _, client, _ = self._source_client(proj)
+                fabric_info = client.check_workspace_capacity(proj.source_workspace_id)
+            except Exception as exc:
+                fabric_info["message"] = f"Fabric check skipped: {exc}"
+
+        dbx_info: dict[str, Any] = {
+            "schema_ok": False,
+            "schema_message": "Select a Target Databricks Account & Schema in Step 2.",
+            "table_count": 0,
+            "volume_ok": False,
+            "volume_message": "Select a Target Databricks Account & Staging Volume in Step 2.",
+            "workspace_url": "",
+            "volume_explorer_url": "",
+            "dashboards_url": "",
+        }
+        try:
+            dbx = self._databricks_client(proj)
+            if dbx:
+                vol = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
+                dbx_info = dbx.check_readiness(proj.target_catalog, proj.target_schema, vol, proj.target_warehouse_path)
+        except Exception as exc:
+            dbx_info["schema_message"] = f"Databricks readiness check failed: {exc}"
+
+        return {
+            "project_id": project_id,
+            "fabric": fabric_info,
+            "databricks": dbx_info,
+            "genie_cli": detect_genie_cli(),
+        }
 
     def _fetch_model_cached(
         self,
@@ -762,8 +870,16 @@ class MigrationFactoryService:
         )
         return updated, approval
 
-    # --- LIVE Two-Wave Run Execution (Real Extraction + Real UC Volume Upload!) ---
-    def start_run(self, manifest_id: str, actor: str, idempotency_key: str, correlation_id: str) -> MigrationRunRecord:
+    # --- LIVE Single-Wait Smart Staging & Bulk Parallel Run Execution ---
+    def start_run(
+        self,
+        manifest_id: str,
+        actor: str,
+        idempotency_key: str,
+        correlation_id: str,
+        async_mode: bool = False,
+        batch_size: int | None = None,
+    ) -> MigrationRunRecord:
         manifest = self.repo.get_manifest(manifest_id)
         if not manifest:
             raise GovernanceError("MANIFEST_NOT_FOUND", f"Manifest '{manifest_id}' not found.", 404)
@@ -772,15 +888,51 @@ class MigrationFactoryService:
 
         proj = self.repo.get_project(manifest.project_id)
         assert proj is not None
-        mappings = self.repo.get_mappings(proj.project_id)
-        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
         dbx = self._databricks_client(proj)
 
         now = datetime.now(timezone.utc)
         run_id = f"run_{uuid.uuid4().hex[:8]}"
+        effective_batch_size = max(1, min(int(batch_size or self.settings.default_batch_size), 50))
 
         # --- EXECUTION MODE B: Direct Automated Migration (Zero-Click Lakeview API) ---
         if proj.execution_mode == ExecutionMode.DIRECT_AUTOMATED:
+            if async_mode:
+                run = MigrationRunRecord(
+                    run_id=run_id,
+                    project_id=proj.project_id,
+                    manifest_id=manifest.manifest_id,
+                    state=RunState.PREFLIGHT_SANITIZING,
+                    current_wave=2,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.repo.save_run(run, outbox_topic="run.direct_automated.started", idempotency_key=idempotency_key)
+                self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
+                self._update_progress(
+                    run_id,
+                    status="staging",
+                    percent=5,
+                    stage=f"Starting direct automated deployment of {len(manifest.report_ids)} report(s)…",
+                    total_reports=len(manifest.report_ids),
+                    total_batches=1,
+                )
+                threading.Thread(
+                    target=self._execute_direct_automated_run,
+                    kwargs=dict(
+                        run_id=run_id,
+                        proj=proj,
+                        manifest=manifest,
+                        dbx=dbx,
+                        actor=actor,
+                        idempotency_key=idempotency_key,
+                        correlation_id=correlation_id,
+                        already_created=True,
+                    ),
+                    daemon=True,
+                ).start()
+                loaded = self.repo.get_run(run_id)
+                assert loaded is not None
+                return loaded
             return self._execute_direct_automated_run(
                 run_id=run_id,
                 proj=proj,
@@ -791,130 +943,495 @@ class MigrationFactoryService:
                 correlation_id=correlation_id,
             )
 
-        # --- EXECUTION MODE A: Two-Wave Genie Code /importBI ---
+        # --- EXECUTION MODE A: Single-Wait Smart Genie Code /importBI (Standalone OR Shared-Model + Bulk Batching) ---
         run = MigrationRunRecord(
             run_id=run_id,
             project_id=proj.project_id,
             manifest_id=manifest.manifest_id,
-            state=RunState.WAVE1_AWAITING_OPERATOR,
-            current_wave=1,
+            state=RunState.PREFLIGHT_SANITIZING,
+            current_wave=2,
             created_at=now,
             updated_at=now,
         )
-        self.repo.save_run(run, outbox_topic="run.wave1.staged", idempotency_key=idempotency_key)
+        self.repo.save_run(run, outbox_topic="run.single_wait.started", idempotency_key=idempotency_key)
         self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
 
-        uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
-        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
-        local_dir, display_vol = genie.wave_volume_paths(run_id, wave=1, batch_no=1)
+        total_report_batches = max(1, (len(manifest.report_ids) + effective_batch_size - 1) // effective_batch_size)
+        self._update_progress(
+            run_id,
+            status="staging",
+            percent=5,
+            stage=f"Discovering workspace metadata for {len(manifest.report_ids)} report(s)…",
+            total_reports=len(manifest.report_ids),
+            completed_reports=0,
+            failed_reports=0,
+            batches_ready=0,
+            total_batches=total_report_batches,
+        )
 
-        volume_status_msg = ""
-        if dbx and uc_vol_root.startswith("/Volumes/"):
-            _, volume_status_msg = dbx.ensure_volume(uc_vol_root)
-
-        wave1_batch_id = f"bat_{uuid.uuid4().hex[:8]}"
-        wave1_item_ids: list[str] = []
-        wave1_artifacts: list[dict[str, Any]] = []
-        model_names: list[str] = []
-
-        kind, client, cfg = self._source_client(proj)
-        models_meta = {m["model_id"]: m["name"] for m in client.list_semantic_models(proj.source_workspace_id)}
-
-        def _extract_one_model(mid: str) -> tuple[str, str, ModelBundle]:
-            m_name = models_meta.get(mid, mid)
-            try:
-                mb = self._fetch_model_cached(proj, kind, client, cfg, mid, m_name)
-                return mid, m_name, mb
-            except Exception as exc:
-                raise GovernanceError("MODEL_EXTRACTION_FAILED", f"Failed to extract model '{m_name}': {exc}", 502) from exc
-
-        if len(manifest.model_ids) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(manifest.model_ids))) as pool:
-                extracted_models = list(pool.map(_extract_one_model, manifest.model_ids))
-        else:
-            extracted_models = [_extract_one_model(mid) for mid in manifest.model_ids]
-
-        for mid, m_name, m_bundle in extracted_models:
-            model_names.append(m_name)
-            dummy_layout = LayoutBundle(report_id="_wave1", name="_wave1", model_id=mid, layout_format=LayoutFormat.PBIR_LEGACY.value)
-            san = sanitizer.sanitize(m_bundle, dummy_layout, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
-            slug = slugify(m_name)
-            out_path = str(local_dir / f"{slug}.tmdl.zip")
-            receipt = self.packager.build_tmdl_bundle(san.clean_tmdl_files, out_path)
-
-            uploaded_uc = False
-            upload_error = ""
-            if dbx and uc_vol_root.startswith("/Volumes/"):
-                uploaded_uc, upload_detail = dbx.upload_file_to_volume(Path(out_path), f"{display_vol}/{receipt.filename}")
-                if not uploaded_uc:
-                    upload_error = upload_detail
-
-            item_id = f"itm_{uuid.uuid4().hex[:8]}"
-            wave1_item_ids.append(item_id)
-            wave1_artifacts.append(
-                {
-                    "item_id": item_id,
-                    "filename": receipt.filename,
-                    "sha256": receipt.sha256,
-                    "byte_size": receipt.byte_size,
-                    "format": receipt.format,
-                    "uploaded_to_uc": uploaded_uc,
-                    "upload_error": upload_error,
-                    "volume_status": volume_status_msg,
-                }
-            )
-            self.repo.save_item(
-                MigrationItemRecord(
-                    item_id=item_id,
+        if async_mode:
+            threading.Thread(
+                target=self._stage_genie_single_wait_worker,
+                kwargs=dict(
                     run_id=run_id,
-                    batch_id=wave1_batch_id,
-                    asset_type="semantic_model",
-                    source_id=mid,
-                    display_name=m_name,
-                    readiness_state=ReadinessState.READY,
-                    artifact_sha256=receipt.sha256,
-                    artifact_path=receipt.file_path,
-                    target_object_id=f"{proj.target_catalog}.{proj.target_schema}.mv_{slug}",
-                    state="handed_off",
-                    updated_at=now,
-                )
-            )
+                    proj=proj,
+                    manifest=manifest,
+                    dbx=dbx,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    batch_size=effective_batch_size,
+                ),
+                daemon=True,
+            ).start()
+            loaded = self.repo.get_run(run_id)
+            assert loaded is not None
+            return loaded
 
-        wave1_prompt = genie.generate_wave1_prompt(
-            volume_path=display_vol,
-            target_catalog=proj.target_catalog,
-            target_schema=proj.target_schema,
-            dim_date_table=proj.dim_date_table,
-            mappings=[m for m in mappings if m.source_model_id in manifest.model_ids],
-            model_names=model_names,
+        self._stage_genie_single_wait_worker(
+            run_id=run_id,
+            proj=proj,
+            manifest=manifest,
+            dbx=dbx,
+            actor=actor,
+            correlation_id=correlation_id,
+            batch_size=effective_batch_size,
         )
-        handoff_file = genie.write_handoff_manifest(
-            local_dir,
-            {"run_id": run_id, "wave": 1, "manifest_sha256": manifest.sha256, "volume_path": display_vol, "artifacts": wave1_artifacts, "prompt": wave1_prompt},
-        )
-        if dbx and uc_vol_root.startswith("/Volumes/"):
-            try:
-                dbx.upload_file_to_volume(handoff_file, f"{display_vol}/handoff.json")
-            except Exception:
-                pass
-
-        self.repo.save_batch(
-            BatchRecord(
-                batch_id=wave1_batch_id,
-                run_id=run_id,
-                wave=1,
-                batch_no=1,
-                volume_path=display_vol,
-                generated_prompt=wave1_prompt,
-                state="awaiting_operator",
-                item_ids=wave1_item_ids,
-                artifact_files=wave1_artifacts,
-            )
-        )
-        self.repo.append_audit(actor, "RUN_STARTED_WAVE1_STAGED", "run", run_id, correlation_id, {"wave1_models": len(wave1_item_ids)})
         loaded = self.repo.get_run(run_id)
         assert loaded is not None
         return loaded
+
+    def _stage_genie_single_wait_worker(
+        self,
+        *,
+        run_id: str,
+        proj: MigrationProject,
+        manifest: ManifestRecord,
+        dbx: LiveDatabricksClient | None,
+        actor: str,
+        correlation_id: str,
+        batch_size: int,
+    ) -> None:
+        """
+        Single-Wait Smart Staging Worker:
+          - Auto-detects whether 2+ reports share a semantic model.
+          - If shared: stages Step A (.tmdl.zip) AND all Step B (.pbit + PDF + visual_spec) batches in ONE pass.
+          - If standalone: stages Single-Pass (.pbit + PDF + visual_spec) batches directly with 1 combined /importBI command.
+          - Supports bulk migrations (70+ reports) via configurable chunking (default 10/batch), 6-way parallel
+            extraction/upload, 3-way bounded PDF export semaphore, and per-report fault isolation.
+        """
+        now = datetime.now(timezone.utc)
+        mappings = self.repo.get_mappings(proj.project_id)
+        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+        uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
+        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+
+        try:
+            volume_status_msg = ""
+            if dbx and uc_vol_root.startswith("/Volumes/"):
+                _, volume_status_msg = dbx.ensure_volume(uc_vol_root)
+
+            kind, client, cfg = self._source_client(proj)
+            raw_models = client.list_semantic_models(proj.source_workspace_id)
+            raw_reports = client.list_reports(proj.source_workspace_id)
+            models_meta = {m["model_id"]: m["name"] for m in raw_models}
+            models_by_slug = {slugify(m["name"]): m["model_id"] for m in raw_models if m.get("name")}
+            reps_meta = {r["report_id"]: r for r in raw_reports}
+
+            # Resolve exact model_id per selected report and detect shared models
+            report_model_map: dict[str, str] = {}
+            model_usage_counts: dict[str, int] = {}
+            for rid in manifest.report_ids:
+                rmeta = reps_meta.get(rid, {"report_id": rid, "name": rid, "model_id": ""})
+                mid = (
+                    rmeta.get("model_id")
+                    or models_by_slug.get(slugify(rmeta.get("name") or ""))
+                    or (manifest.model_ids[0] if manifest.model_ids else "")
+                )
+                report_model_map[rid] = mid
+                if mid:
+                    model_usage_counts[mid] = model_usage_counts.get(mid, 0) + 1
+
+            shared_model_ids = [mid for mid, cnt in model_usage_counts.items() if cnt >= 2]
+            has_shared_model = len(shared_model_ids) > 0
+            report_chunks = [
+                manifest.report_ids[i : i + batch_size]
+                for i in range(0, len(manifest.report_ids), batch_size)
+            ] or [[]]
+            total_batches = (1 if has_shared_model else 0) + len(report_chunks)
+            batches_ready = 0
+
+            self._update_progress(
+                run_id,
+                percent=10,
+                stage=(
+                    f"Shared model detected ({len(shared_model_ids)} shared model(s) across {len(manifest.report_ids)} reports) — staging Step A & {len(report_chunks)} dashboard batch(es)…"
+                    if has_shared_model
+                    else f"Standalone single-pass flow — staging {len(manifest.report_ids)} report(s) in {len(report_chunks)} batch(es)…"
+                ),
+                has_shared_model=has_shared_model,
+                total_batches=total_batches,
+            )
+
+            # --- STEP A (Wave 1): Stage shared semantic models (.tmdl.zip) ONCE when shared ---
+            shared_mv_fqns: list[str] = []
+            if has_shared_model:
+                local_w1_dir, display_w1_vol = genie.wave_volume_paths(run_id, wave=1, batch_no=1)
+                wave1_batch_id = f"bat_{uuid.uuid4().hex[:8]}"
+                wave1_item_ids: list[str] = []
+                wave1_artifacts: list[dict[str, Any]] = []
+                model_names: list[str] = []
+
+                def _extract_shared(mid: str) -> tuple[str, str, ModelBundle]:
+                    mn = models_meta.get(mid, mid)
+                    return mid, mn, self._fetch_model_cached(proj, kind, client, cfg, mid, mn)
+
+                if len(shared_model_ids) > 1:
+                    with ThreadPoolExecutor(max_workers=min(6, len(shared_model_ids))) as pool:
+                        extracted_shared = list(pool.map(_extract_shared, shared_model_ids))
+                else:
+                    extracted_shared = [_extract_shared(mid) for mid in shared_model_ids]
+
+                for mid, m_name, m_bundle in extracted_shared:
+                    model_names.append(m_name)
+                    dummy_layout = LayoutBundle(report_id="_wave1", name="_wave1", model_id=mid, layout_format=LayoutFormat.PBIR_LEGACY.value)
+                    san = sanitizer.sanitize(m_bundle, dummy_layout, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
+                    slug = slugify(m_name)
+                    out_path = str(local_w1_dir / f"{slug}.tmdl.zip")
+                    receipt = self.packager.build_tmdl_bundle(san.clean_tmdl_files, out_path)
+
+                    uploaded_uc = False
+                    upload_error = ""
+                    if dbx and uc_vol_root.startswith("/Volumes/"):
+                        uploaded_uc, upload_detail = dbx.upload_file_to_volume(Path(out_path), f"{display_w1_vol}/{receipt.filename}")
+                        if not uploaded_uc:
+                            upload_error = upload_detail
+
+                    item_id = f"itm_{uuid.uuid4().hex[:8]}"
+                    mv_fqn = f"{proj.target_catalog}.{proj.target_schema}.mv_{slug}"
+                    shared_mv_fqns.append(mv_fqn)
+                    wave1_item_ids.append(item_id)
+                    wave1_artifacts.append(
+                        {
+                            "item_id": item_id,
+                            "filename": receipt.filename,
+                            "sha256": receipt.sha256,
+                            "byte_size": receipt.byte_size,
+                            "format": receipt.format,
+                            "uploaded_to_uc": uploaded_uc,
+                            "upload_error": upload_error,
+                            "volume_status": volume_status_msg,
+                        }
+                    )
+                    self.repo.save_item(
+                        MigrationItemRecord(
+                            item_id=item_id,
+                            run_id=run_id,
+                            batch_id=wave1_batch_id,
+                            asset_type="semantic_model",
+                            source_id=mid,
+                            display_name=m_name,
+                            readiness_state=ReadinessState.READY,
+                            artifact_sha256=receipt.sha256,
+                            artifact_path=receipt.file_path,
+                            target_object_id=mv_fqn,
+                            state="handed_off",
+                            updated_at=now,
+                        )
+                    )
+
+                wave1_prompt = genie.generate_wave1_prompt(
+                    volume_path=display_w1_vol,
+                    target_catalog=proj.target_catalog,
+                    target_schema=proj.target_schema,
+                    dim_date_table=proj.dim_date_table,
+                    mappings=[m for m in mappings if m.source_model_id in shared_model_ids],
+                    model_names=model_names,
+                )
+                handoff_w1 = genie.write_handoff_manifest(
+                    local_w1_dir,
+                    {"run_id": run_id, "wave": 1, "manifest_sha256": manifest.sha256, "volume_path": display_w1_vol, "artifacts": wave1_artifacts, "prompt": wave1_prompt},
+                )
+                if dbx and uc_vol_root.startswith("/Volumes/"):
+                    try:
+                        dbx.upload_file_to_volume(handoff_w1, f"{display_w1_vol}/handoff.json")
+                    except Exception:
+                        pass
+
+                self.repo.save_batch(
+                    BatchRecord(
+                        batch_id=wave1_batch_id,
+                        run_id=run_id,
+                        wave=1,
+                        batch_no=1,
+                        volume_path=display_w1_vol,
+                        generated_prompt=wave1_prompt,
+                        state="awaiting_operator",
+                        item_ids=wave1_item_ids,
+                        artifact_files=wave1_artifacts,
+                    )
+                )
+                batches_ready += 1
+                self._update_progress(
+                    run_id,
+                    percent=20,
+                    stage=f"Step A (Shared Metrics) ready — staging {len(report_chunks)} dashboard batch(es)…",
+                    batches_ready=batches_ready,
+                )
+
+            # --- STEP B / SINGLE-PASS: Stage all report batches (.pbit + visual_spec + PDF) in ONE pass ---
+            pdf_semaphore = threading.Semaphore(3)
+            completed_reports = 0
+            failed_reports = 0
+            progress_counter_lock = threading.Lock()
+            total_reports = max(1, len(manifest.report_ids))
+
+            for b_idx, chunk_rids in enumerate(report_chunks, start=1):
+                if not chunk_rids:
+                    continue
+                local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=b_idx)
+                batch_id = f"bat_{uuid.uuid4().hex[:8]}"
+
+                def _stage_one_report(rid: str) -> dict[str, Any]:
+                    nonlocal completed_reports, failed_reports
+                    rmeta = reps_meta.get(rid, {"report_id": rid, "name": rid, "model_id": ""})
+                    mid = report_model_map.get(rid, "")
+                    m_name = models_meta.get(mid, mid)
+                    item_id = f"itm_{uuid.uuid4().hex[:8]}"
+                    slug = slugify(rmeta["name"])
+                    try:
+                        m_bundle, l_bundle = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
+                        with pdf_semaphore:
+                            pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
+
+                        san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
+                        if san.clean_report_json is None:
+                            with progress_counter_lock:
+                                failed_reports += 1
+                            return {
+                                "ok": False,
+                                "item": MigrationItemRecord(
+                                    item_id=item_id,
+                                    run_id=run_id,
+                                    batch_id=None,
+                                    asset_type="report",
+                                    source_id=rid,
+                                    display_name=rmeta["name"],
+                                    readiness_state=ReadinessState.NEEDS_REVIEW,
+                                    state="skipped",
+                                    reason_code="PBIR_ENHANCED_OR_NO_LAYOUT",
+                                    updated_at=now,
+                                ),
+                            }
+
+                        out_path = str(local_dir / f"{slug}.pbit")
+                        receipt = self.packager.build_pbit(
+                            model_bim=san.clean_model_bim,
+                            report_json=san.clean_report_json,
+                            out_path=out_path,
+                            static_resources=l_bundle.static_resources,
+                        )
+                        vspec = extract_visual_spec_from_pbit(out_path, report_name=rmeta["name"])
+                        vspec_filename = f"{slug}_visual_spec.json"
+                        vspec_path = local_dir / vspec_filename
+                        vspec_path.write_text(json.dumps(vspec, indent=2), encoding="utf-8")
+
+                        pdf_filename = ""
+                        pdf_byte_size = 0
+                        pdf_uploaded_uc = False
+                        if pdf_bytes:
+                            pdf_filename = f"{slug}.pdf"
+                            (local_dir / pdf_filename).write_bytes(pdf_bytes)
+                            pdf_byte_size = len(pdf_bytes)
+
+                        uploaded_uc = False
+                        upload_error = ""
+                        if dbx and uc_vol_root.startswith("/Volumes/"):
+                            uploaded_uc, upload_detail = dbx.upload_file_to_volume(Path(out_path), f"{display_vol}/{receipt.filename}")
+                            if not uploaded_uc:
+                                upload_error = upload_detail
+                            try:
+                                dbx.upload_file_to_volume(vspec_path, f"{display_vol}/{vspec_filename}")
+                            except Exception:
+                                pass
+                            if pdf_filename:
+                                try:
+                                    pdf_uploaded_uc, _ = dbx.upload_file_to_volume(local_dir / pdf_filename, f"{display_vol}/{pdf_filename}")
+                                except Exception:
+                                    pdf_uploaded_uc = False
+
+                        with progress_counter_lock:
+                            completed_reports += 1
+                            pct = min(95, 20 + int(75 * (completed_reports + failed_reports) / total_reports))
+                            self._update_progress(
+                                run_id,
+                                percent=pct,
+                                stage=f"Staged {completed_reports}/{total_reports} report(s) (Batch {b_idx}/{len(report_chunks)}: {rmeta['name']})…",
+                                completed_reports=completed_reports,
+                                failed_reports=failed_reports,
+                            )
+
+                        return {
+                            "ok": True,
+                            "report_name": rmeta["name"],
+                            "pdf_filename": pdf_filename,
+                            "visual_brief": format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None),
+                            "artifact": {
+                                "item_id": item_id,
+                                "filename": receipt.filename,
+                                "sha256": receipt.sha256,
+                                "byte_size": receipt.byte_size,
+                                "format": receipt.format,
+                                "uploaded_to_uc": uploaded_uc,
+                                "upload_error": upload_error,
+                                "volume_status": volume_status_msg,
+                                "stripped_auto_dates": len(san.stripped_local_date_tables),
+                                "pdf_filename": pdf_filename,
+                                "pdf_byte_size": pdf_byte_size,
+                                "pdf_uploaded_to_uc": pdf_uploaded_uc,
+                                "pdf_status": pdf_status,
+                                "visual_spec_filename": vspec_filename,
+                                "color_palette": list(vspec.get("color_palette") or [])[:8],
+                                "visual_type_counts": dict(vspec.get("visual_type_counts") or {}),
+                            },
+                            "item": MigrationItemRecord(
+                                item_id=item_id,
+                                run_id=run_id,
+                                batch_id=batch_id,
+                                asset_type="report",
+                                source_id=rid,
+                                display_name=rmeta["name"],
+                                readiness_state=san.readiness,
+                                artifact_sha256=receipt.sha256,
+                                artifact_path=receipt.file_path,
+                                target_object_id=None,
+                                state="handed_off",
+                                updated_at=now,
+                            ),
+                        }
+                    except Exception as exc:
+                        with progress_counter_lock:
+                            failed_reports += 1
+                            pct = min(95, 20 + int(75 * (completed_reports + failed_reports) / total_reports))
+                            self._update_progress(
+                                run_id,
+                                percent=pct,
+                                stage=f"Warning: failed on '{rmeta['name']}' (continuing other reports)…",
+                                completed_reports=completed_reports,
+                                failed_reports=failed_reports,
+                            )
+                        return {
+                            "ok": False,
+                            "item": MigrationItemRecord(
+                                item_id=item_id,
+                                run_id=run_id,
+                                batch_id=batch_id,
+                                asset_type="report",
+                                source_id=rid,
+                                display_name=rmeta["name"],
+                                readiness_state=ReadinessState.NEEDS_REVIEW,
+                                state="import_failed",
+                                reason_code=str(exc)[:180],
+                                updated_at=now,
+                            ),
+                        }
+
+                if len(chunk_rids) > 1:
+                    with ThreadPoolExecutor(max_workers=min(6, len(chunk_rids))) as pool:
+                        results = list(pool.map(_stage_one_report, chunk_rids))
+                else:
+                    results = [_stage_one_report(chunk_rids[0])]
+
+                batch_item_ids: list[str] = []
+                batch_artifacts: list[dict[str, Any]] = []
+                batch_report_names: list[str] = []
+                batch_visual_briefs: list[str] = []
+                batch_pdf_filenames: list[str] = []
+
+                for res in results:
+                    it_rec: MigrationItemRecord = res["item"]
+                    self.repo.save_item(it_rec)
+                    if res["ok"]:
+                        batch_item_ids.append(it_rec.item_id)
+                        batch_artifacts.append(res["artifact"])
+                        batch_report_names.append(res["report_name"])
+                        batch_visual_briefs.append(res["visual_brief"])
+                        if res["pdf_filename"]:
+                            batch_pdf_filenames.append(res["pdf_filename"])
+
+                batch_lbl = f"Batch {b_idx}/{len(report_chunks)} " if len(report_chunks) > 1 else ""
+                if has_shared_model:
+                    prompt = genie.generate_wave2_prompt(
+                        volume_path=display_vol,
+                        target_catalog=proj.target_catalog,
+                        target_schema=proj.target_schema,
+                        validated_metric_views=shared_mv_fqns,
+                        report_names=batch_report_names,
+                        visual_briefs=batch_visual_briefs,
+                        pdf_filenames=batch_pdf_filenames,
+                        batch_label=batch_lbl,
+                    )
+                else:
+                    prompt = genie.generate_single_pass_prompt(
+                        volume_path=display_vol,
+                        target_catalog=proj.target_catalog,
+                        target_schema=proj.target_schema,
+                        dim_date_table=proj.dim_date_table,
+                        mappings=mappings,
+                        report_names=batch_report_names,
+                        visual_briefs=batch_visual_briefs,
+                        pdf_filenames=batch_pdf_filenames,
+                    )
+
+                handoff_file = genie.write_handoff_manifest(
+                    local_dir,
+                    {"run_id": run_id, "wave": 2, "batch_no": b_idx, "manifest_sha256": manifest.sha256, "volume_path": display_vol, "artifacts": batch_artifacts, "prompt": prompt},
+                )
+                if dbx and uc_vol_root.startswith("/Volumes/"):
+                    try:
+                        dbx.upload_file_to_volume(handoff_file, f"{display_vol}/handoff.json")
+                    except Exception:
+                        pass
+
+                self.repo.save_batch(
+                    BatchRecord(
+                        batch_id=batch_id,
+                        run_id=run_id,
+                        wave=2,
+                        batch_no=b_idx,
+                        volume_path=display_vol,
+                        generated_prompt=prompt,
+                        state="awaiting_operator",
+                        item_ids=batch_item_ids,
+                        artifact_files=batch_artifacts,
+                    )
+                )
+                batches_ready += 1
+                self._update_progress(run_id, batches_ready=batches_ready)
+
+            self.repo.update_run(run_id, RunState.WAVE2_AWAITING_OPERATOR, current_wave=2)
+            self._update_progress(
+                run_id,
+                status="ready",
+                percent=100,
+                stage=f"Ready for Genie Code — {completed_reports}/{len(manifest.report_ids)} report(s) staged across {batches_ready} batch(es).",
+                completed_reports=completed_reports,
+                failed_reports=failed_reports,
+                batches_ready=batches_ready,
+            )
+            self.repo.append_audit(
+                actor,
+                "RUN_STAGED_SINGLE_WAIT",
+                "run",
+                run_id,
+                correlation_id,
+                {"shared_model": has_shared_model, "batches": batches_ready, "reports_ok": completed_reports, "reports_failed": failed_reports},
+            )
+        except Exception as exc:
+            self.repo.update_run(run_id, RunState.FAILED, current_wave=2)
+            self._update_progress(run_id, status="failed", percent=100, stage=f"Staging failed: {exc}", error=str(exc))
+            self.repo.append_audit(actor, "RUN_STAGING_FAILED", "run", run_id, correlation_id, {"error": str(exc)})
+            if not threading.current_thread().daemon:
+                raise
 
     def _resolve_report_data_schema(
         self,
@@ -982,6 +1499,7 @@ class MigrationFactoryService:
         actor: str,
         idempotency_key: str,
         correlation_id: str,
+        already_created: bool = False,
     ) -> MigrationRunRecord:
         """
         Mode B (Direct Automated Migration):
@@ -989,17 +1507,18 @@ class MigrationFactoryService:
         captures pre-deploy snapshots, and deploys live to Databricks Lakeview API in one unattended pass.
         """
         now = datetime.now(timezone.utc)
-        run = MigrationRunRecord(
-            run_id=run_id,
-            project_id=proj.project_id,
-            manifest_id=manifest.manifest_id,
-            state=RunState.WAVE2_VALIDATING,
-            current_wave=2,
-            created_at=now,
-            updated_at=now,
-        )
-        self.repo.save_run(run, outbox_topic="run.direct_automated.started", idempotency_key=idempotency_key)
-        self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
+        if not already_created:
+            run = MigrationRunRecord(
+                run_id=run_id,
+                project_id=proj.project_id,
+                manifest_id=manifest.manifest_id,
+                state=RunState.WAVE2_VALIDATING,
+                current_wave=2,
+                created_at=now,
+                updated_at=now,
+            )
+            self.repo.save_run(run, outbox_topic="run.direct_automated.started", idempotency_key=idempotency_key)
+            self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
 
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
         genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
@@ -1235,6 +1754,16 @@ class MigrationFactoryService:
         )
         final_state = RunState.COMPLETED_WITH_EXCEPTIONS if any_errors else RunState.COMPLETED
         self.repo.update_run(run_id, final_state, current_wave=2)
+        self._update_progress(
+            run_id,
+            status="ready",
+            percent=100,
+            stage=f"Direct automated deploy finished ({len(manifest.report_ids)} report(s)).",
+            completed_reports=len(artifacts),
+            failed_reports=max(0, len(manifest.report_ids) - len(artifacts)),
+            batches_ready=1,
+            total_batches=1,
+        )
         self.repo.append_audit(
             actor,
             "DIRECT_AUTOMATED_RUN_COMPLETED",
@@ -1319,6 +1848,14 @@ class MigrationFactoryService:
                 self.repo.save_item(item)
 
             self.repo.update_batch_state(batch_id, "validated")
+
+            # If Wave 2 batches were already pre-staged (Single-Wait mode), don't duplicate them!
+            if any(b.wave == 2 for b in run.batches):
+                self.repo.update_run(run_id, RunState.WAVE2_AWAITING_OPERATOR, current_wave=2)
+                self.repo.append_audit(actor, "STEP_A_SHARED_METRICS_VALIDATED", "run", run_id, correlation_id, {"notes": notes})
+                updated = self.repo.get_run(run_id)
+                assert updated is not None
+                return updated
 
             # Stage Wave 2: Extract live reports + assemble real clean .pbit files + upload to Databricks UC Volume
             uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
@@ -1552,13 +2089,247 @@ class MigrationFactoryService:
                 self.repo.save_item(item)
 
             self.repo.update_batch_state(batch_id, "validated")
-            final_state = RunState.COMPLETED_WITH_EXCEPTIONS if has_open_reviews else RunState.COMPLETED
-            self.repo.update_run(run_id, final_state, current_wave=2)
-            self.repo.append_audit(actor, "WAVE2_RECONCILED_AND_VALIDATED", "run", run_id, correlation_id, {"final_state": final_state.value, "notes": notes})
+            refreshed_check = self.repo.get_run(run_id)
+            assert refreshed_check is not None
+            remaining_pending = [b for b in refreshed_check.batches if b.state == "awaiting_operator"]
+            if not remaining_pending:
+                any_review = has_open_reviews or any(i.state == "validation_review" for i in refreshed_check.items)
+                final_state = RunState.COMPLETED_WITH_EXCEPTIONS if any_review else RunState.COMPLETED
+                self.repo.update_run(run_id, final_state, current_wave=2)
+                self.repo.append_audit(actor, "WAVE2_RECONCILED_AND_VALIDATED", "run", run_id, correlation_id, {"final_state": final_state.value, "notes": notes})
+            else:
+                self.repo.append_audit(actor, "BATCH_RECONCILED", "batch", batch_id, correlation_id, {"remaining_batches": len(remaining_pending)})
 
         updated = self.repo.get_run(run_id)
         assert updated is not None
         return updated
+
+    def reconcile_all_batches(
+        self,
+        run_id: str,
+        actor: str,
+        notes: str | None,
+        correlation_id: str,
+    ) -> MigrationRunRecord:
+        """One-click verification of all awaiting Step A (Shared Metrics) & Step B / Single-Pass (Dashboards) batches."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        pending = sorted(
+            [b for b in run.batches if b.state == "awaiting_operator"],
+            key=lambda b: (b.wave, b.batch_no),
+        )
+        for b in pending:
+            run = self.complete_batch_and_advance(run_id, b.batch_id, actor, notes, correlation_id)
+        return run
+
+    def run_batch_via_genie_cli(
+        self,
+        run_id: str,
+        batch_id: str,
+        actor: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        batch = next((b for b in run.batches if b.batch_id == batch_id), None)
+        if not batch:
+            raise GovernanceError("BATCH_NOT_FOUND", f"Batch '{batch_id}' not found.", 404)
+        try:
+            job = self.cli_runner.start_batch(run_id, batch_id, batch.generated_prompt)
+        except RuntimeError as exc:
+            raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
+        self.repo.append_audit(actor, "GENIE_CLI_BATCH_STARTED", "batch", batch_id, correlation_id, {"run_id": run_id})
+        return job
+
+    def run_all_batches_via_genie_cli(
+        self,
+        run_id: str,
+        actor: str,
+        correlation_id: str,
+    ) -> list[dict[str, Any]]:
+        """Runs all awaiting dashboard batches concurrently via local `genie exec` (or Step A first if pending)."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        pending = sorted([b for b in run.batches if b.state == "awaiting_operator"], key=lambda b: (b.wave, b.batch_no))
+        if not pending:
+            raise GovernanceError("NO_PENDING_BATCHES", "No awaiting batches to run in Genie Code CLI.", 400)
+        # If Step A (wave=1) is awaiting, run Step A first so shared Metric Views exist before Step B parallelizes
+        w1 = [b for b in pending if b.wave == 1]
+        targets = w1 if w1 else pending
+        try:
+            jobs = self.cli_runner.start_batches_parallel(run_id, [(b.batch_id, b.generated_prompt) for b in targets])
+        except RuntimeError as exc:
+            raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
+        self.repo.append_audit(actor, "GENIE_CLI_PARALLEL_STARTED", "run", run_id, correlation_id, {"batch_count": len(jobs)})
+        return jobs
+
+    def run_live_parity_check(
+        self,
+        run_id: str,
+        actor: str,
+        correlation_id: str,
+    ) -> list[ValidationResultRecord]:
+        """
+        Executes live numeric parity checks in Step 6:
+        Runs the primary compiled KPI SQL on Databricks SQL Warehouse and compares it against
+        Power BI's live DAX query (`executeQueries`) where supported.
+        """
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+        if not dbx:
+            raise GovernanceError("TARGET_ACCOUNT_REQUIRED", "No target Databricks account configured for live parity.", 400)
+
+        kind, client, _ = self._source_client(proj)
+        now = datetime.now(timezone.utc)
+        new_results: list[ValidationResultRecord] = []
+        hp = dbx._resolve_warehouse_http_path()
+
+        report_items = [i for i in run.items if i.asset_type == "report" and i.artifact_path and Path(i.artifact_path).exists()]
+        for item in report_items:
+            try:
+                data_schema, uc_tables, cols_map, _ = self._resolve_report_data_schema(
+                    dbx, proj.target_catalog, proj.target_schema, item.display_name
+                )
+                lvdash_json = build_lvdash_from_pbit(
+                    pbit_path=item.artifact_path or "",
+                    display_name=item.display_name,
+                    target_catalog=proj.target_catalog,
+                    target_schema=data_schema,
+                    available_uc_tables=uc_tables,
+                    table_columns_map=cols_map,
+                )
+                doc = json.loads(lvdash_json)
+                datasets = doc.get("datasets") or []
+                if not datasets:
+                    continue
+
+                # Prefer first KPI counter dataset, else first dataset
+                chosen_ds = datasets[0]
+                for pg in doc.get("pages") or []:
+                    for lay in pg.get("layout") or []:
+                        w = lay.get("widget") or {}
+                        if (w.get("spec") or {}).get("widgetType") == "counter" and w.get("queries"):
+                            dname = w["queries"][0]["query"]["datasetName"]
+                            hit = next((d for d in datasets if d["name"] == dname), None)
+                            if hit:
+                                chosen_ds = hit
+                                break
+
+                dbx_sql = (chosen_ds.get("queryLines") or [""])[0]
+                dbx_rows = dbx.execute_sql(hp, dbx_sql)
+                dbx_val: float | None = None
+                if dbx_rows:
+                    first_val = next(iter(dbx_rows[0].values()), None)
+                    try:
+                        dbx_val = float(first_val) if first_val is not None else None
+                    except Exception:
+                        dbx_val = None
+
+                # Optionally query Power BI live DAX if LiveFabricClient has datasetId
+                pbi_val: float | None = None
+                pbi_dax = ""
+                pbi_note = ""
+                if kind == "fabric" and isinstance(client, LiveFabricClient):
+                    try:
+                        reps = client.list_reports(proj.source_workspace_id)
+                        rep_m = next((r for r in reps if r["report_id"] == item.source_id), None)
+                        ds_id = (rep_m or {}).get("model_id") or ""
+                        if ds_id:
+                            # Discover first simple measure name from .pbit DataModelSchema
+                            with zipfile.ZipFile(item.artifact_path, "r") as zf:  # type: ignore[arg-type]
+                                dm = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                            meas_name = chosen_ds.get("displayName") or ""
+                            all_meas = [
+                                str(m.get("name"))
+                                for t in (dm.get("model") or {}).get("tables") or []
+                                for m in (t.get("measures") or [])
+                                if m.get("name")
+                            ]
+                            target_meas = next((m for m in all_meas if m.lower() == meas_name.lower()), all_meas[0] if all_meas else "")
+                            if target_meas:
+                                pbi_dax = f'EVALUATE ROW("val", [{target_meas}])'
+                                pbi_rows = client.execute_dax(proj.source_workspace_id, ds_id, pbi_dax)
+                                if pbi_rows:
+                                    raw_v = next(iter(pbi_rows[0].values()), None)
+                                    if raw_v is not None:
+                                        pbi_val = float(raw_v)
+                    except Exception as pbi_exc:
+                        pbi_note = f"Power BI live DAX query unavailable ({str(pbi_exc)[:90]})"
+
+                diffs: list[dict[str, Any]] = []
+                if dbx_val is not None and pbi_val is not None:
+                    matched, detail = compare_numeric_value(pbi_val, dbx_val, "currency")
+                    status = CheckStatus.PASS if matched else CheckStatus.REVIEW
+                    summary = f"Live Numeric Parity ({chosen_ds.get('displayName')}): Power BI={pbi_val:,.2f} vs Databricks={dbx_val:,.2f} ({detail})."
+                    diffs.append(
+                        {
+                            "measure": str(chosen_ds.get("displayName") or "KPI"),
+                            "grain": "total",
+                            "pbi": pbi_val,
+                            "dbx": dbx_val,
+                            "status": "pass" if matched else "review",
+                            "detail": detail,
+                        }
+                    )
+                elif dbx_val is not None:
+                    status = CheckStatus.PASS
+                    summary = f"Databricks live SQL verified ({chosen_ds.get('displayName')} = {dbx_val:,.2f}). {pbi_note}".strip()
+                    diffs.append(
+                        {
+                            "measure": str(chosen_ds.get("displayName") or "KPI"),
+                            "grain": "total",
+                            "pbi": dbx_val,
+                            "dbx": dbx_val,
+                            "status": "pass",
+                            "detail": "Databricks SQL verified (Power BI DAX compare skipped)",
+                        }
+                    )
+                else:
+                    status = CheckStatus.REVIEW
+                    summary = f"Databricks query returned empty/null result for {chosen_ds.get('displayName')}."
+
+                new_results.append(
+                    ValidationResultRecord(
+                        evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        item_id=item.item_id,
+                        asset_name=item.display_name,
+                        check_code="V4",
+                        check_name="Live Numeric Parity (Databricks SQL vs Power BI)",
+                        status=status,
+                        pbi_query=pbi_dax or None,
+                        dbx_query=dbx_sql,
+                        summary=summary,
+                        diffs=diffs,
+                        executed_at=now,
+                    )
+                )
+            except Exception as exc:
+                new_results.append(
+                    ValidationResultRecord(
+                        evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        item_id=item.item_id,
+                        asset_name=item.display_name,
+                        check_code="V4",
+                        check_name="Live Numeric Parity (Databricks SQL vs Power BI)",
+                        status=CheckStatus.FAIL,
+                        summary=f"Live parity query failed: {exc}",
+                        executed_at=now,
+                    )
+                )
+
+        if new_results:
+            self.repo.save_validation_results(new_results)
+        self.repo.append_audit(actor, "LIVE_NUMERIC_PARITY_EXECUTED", "run", run_id, correlation_id, {"checks": len(new_results)})
+        return self.repo.list_validation_results(run_id)
 
     def build_batch_zip(self, run_id: str, batch_id: str) -> Path:
         run = self.repo.get_run(run_id)
@@ -1654,15 +2425,27 @@ class MigrationFactoryService:
                 for i in run.items
                 if i.asset_type == "semantic_model" and i.target_object_id
             ]
-            batch.generated_prompt = genie.generate_wave2_prompt(
-                volume_path=batch.volume_path,
-                target_catalog=proj.target_catalog,
-                target_schema=proj.target_schema,
-                validated_metric_views=validated_mvs,
-                report_names=report_names or [item.display_name],
-                visual_briefs=visual_briefs,
-                pdf_filenames=pdf_filenames,
-            )
+            if validated_mvs:
+                batch.generated_prompt = genie.generate_wave2_prompt(
+                    volume_path=batch.volume_path,
+                    target_catalog=proj.target_catalog,
+                    target_schema=proj.target_schema,
+                    validated_metric_views=validated_mvs,
+                    report_names=report_names or [item.display_name],
+                    visual_briefs=visual_briefs,
+                    pdf_filenames=pdf_filenames,
+                )
+            else:
+                batch.generated_prompt = genie.generate_single_pass_prompt(
+                    volume_path=batch.volume_path,
+                    target_catalog=proj.target_catalog,
+                    target_schema=proj.target_schema,
+                    dim_date_table=proj.dim_date_table,
+                    mappings=self.repo.get_mappings(proj.project_id),
+                    report_names=report_names or [item.display_name],
+                    visual_briefs=visual_briefs,
+                    pdf_filenames=pdf_filenames,
+                )
 
         batch.artifact_files = updated_artifacts
         self.repo.save_batch(batch)

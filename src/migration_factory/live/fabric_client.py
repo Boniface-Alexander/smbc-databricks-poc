@@ -532,14 +532,26 @@ class LiveFabricClient:
 
         headers = {"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"}
         base_url = f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}"
-        try:
-            resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": "PDF"}, timeout=30.0)
-            # Personal workspace ("My workspace") requires /myorg/reports/{id}/ExportTo without /groups/{ws_id}
-            if resp.status_code == 401 and "GroupNotAccessible" in resp.text:
-                base_url = f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}"
+        resp: httpx.Response | None = None
+        for attempt in range(4):
+            try:
                 resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": "PDF"}, timeout=30.0)
-        except Exception as exc:
-            return None, f"PDF export request failed: {exc}"
+                # Personal workspace ("My workspace") requires /myorg/reports/{id}/ExportTo without /groups/{ws_id}
+                if resp.status_code == 401 and "GroupNotAccessible" in resp.text:
+                    base_url = f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}"
+                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": "PDF"}, timeout=30.0)
+                if resp.status_code == 429 and attempt < 3:
+                    retry_after = float(resp.headers.get("Retry-After") or (2 ** (attempt + 1)))
+                    time.sleep(min(retry_after, 15.0))
+                    continue
+                break
+            except Exception as exc:
+                if attempt == 3:
+                    return None, f"PDF export request failed: {exc}"
+                time.sleep(1.5 * (attempt + 1))
+
+        if resp is None:
+            return None, "PDF export request returned no response."
 
         if resp.status_code not in (200, 202):
             txt = resp.text or ""
@@ -576,6 +588,47 @@ class LiveFabricClient:
                 return None, f"PDF export polling error: {exc}"
 
         return None, f"PDF export timed out after {int(timeout_s)}s."
+
+    def check_workspace_capacity(self, workspace_id: str) -> dict[str, Any]:
+        """Checks whether a Fabric/Power BI workspace is on dedicated capacity (supports automated PDF export)."""
+        try:
+            token = self._get_token(FABRIC_SCOPE)
+            r = httpx.get(
+                f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15.0,
+            )
+            if r.status_code == 200:
+                ws = r.json() or {}
+                cap_id = str(ws.get("capacityId") or "")
+                ws_type = str(ws.get("type") or "Workspace")
+                dedicated = bool(cap_id) and ws_type.lower() != "personal"
+                return {
+                    "dedicated_capacity": dedicated,
+                    "capacity_id": cap_id,
+                    "workspace_type": ws_type,
+                    "auto_pdf_supported": dedicated,
+                    "message": (
+                        "Fabric Dedicated Capacity detected — automated PDF visual export enabled."
+                        if dedicated
+                        else "Pro / Personal workspace detected — visual & color spec auto-extracted from .pbit (manual PDF attach available in Step 5)."
+                    ),
+                }
+        except Exception as exc:
+            return {
+                "dedicated_capacity": False,
+                "capacity_id": "",
+                "workspace_type": "Unknown",
+                "auto_pdf_supported": False,
+                "message": f"Could not verify workspace capacity ({exc}) — manual PDF attach available in Step 5.",
+            }
+        return {
+            "dedicated_capacity": False,
+            "capacity_id": "",
+            "workspace_type": "Workspace",
+            "auto_pdf_supported": False,
+            "message": "Pro / Shared workspace — manual PDF attach available in Step 5.",
+        }
 
 
 class LocalFabricGitClient:
@@ -637,4 +690,13 @@ class LocalFabricGitClient:
                 data = cand.read_bytes()
                 return data, f"Loaded sibling PDF from Git mirror ({len(data) / 1024:.1f} KB)"
         return None, "Local Git mirror has no sibling PDF (visual & color spec extracted from .pbit automatically)."
+
+    def check_workspace_capacity(self, workspace_id: str) -> dict[str, Any]:
+        return {
+            "dedicated_capacity": False,
+            "capacity_id": "",
+            "workspace_type": "Git Mirror",
+            "auto_pdf_supported": False,
+            "message": "Local Fabric Git Mirror — loads sibling .pdf files if present, or attach manually in Step 5.",
+        }
 
