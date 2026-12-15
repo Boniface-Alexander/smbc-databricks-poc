@@ -1,0 +1,73 @@
+bundle:
+  name: semabridge-bi-migration-factory
+
+variables:
+  factory_catalog:
+    description: Unity Catalog for factory analytical tables and staging volume
+    default: semabridge_dev
+  factory_schema:
+    description: Schema for factory evidence, usage, and audit Delta tables
+    default: migration_factory
+  target_catalog:
+    description: Target Unity Catalog where Genie Code writes Metric Views and Dashboards
+    default: semabridge_dev
+  target_schema:
+    description: Target schema for migrated Wave 1 and Wave 2 outputs
+    default: finance_migrated
+  warehouse_id:
+    description: Serverless SQL Warehouse ID
+    default: "<configure-warehouse-id>"
+
+resources:
+  jobs:
+    discovery_usage_sync:
+      name: "[${bundle.target}] BI Migration Factory — Discovery & Usage Sync"
+      tasks:
+        - task_key: sync_inventory_usage
+          python_wheel_task:
+            package_name: migration_factory
+            entry_point: job_discovery
+            parameters: ["--target", "${bundle.target}"]
+
+    preflight_sanitizer_packager:
+      name: "[${bundle.target}] BI Migration Factory — Sanitizer & .pbit Packager"
+      tasks:
+        - task_key: sanitize_and_package
+          python_wheel_task:
+            package_name: migration_factory
+            entry_point: job_packager
+            parameters: ["--staging-root", "/Volumes/${var.factory_catalog}/${var.factory_schema}/staging"]
+
+    reconcile_and_validate:
+      name: "[${bundle.target}] BI Migration Factory — Reconciliation & V1-V10 Validation"
+      tasks:
+        - task_key: validate_wave
+          python_wheel_task:
+            package_name: migration_factory
+            entry_point: job_validate
+            parameters: ["--warehouse-id", "${var.warehouse_id}"]
+
+    git_dabs_promoter:
+      name: "[${bundle.target}] BI Migration Factory — Git & DABs Promoter"
+      tasks:
+        - task_key: promote_validated
+          python_wheel_task:
+            package_name: migration_factory
+            entry_point: job_promote
+            parameters: ["--target", "${bundle.target}"]
+
+targets:
+  dev:
+    default: true
+    mode: development
+  test:
+    mode: production
+    variables:
+      factory_catalog: semabridge_test
+      target_catalog: semabridge_test
+  prod:
+    mode: production
+    variables:
+      factory_catalog: semabridge_prod
+      target_catalog: semabridge_prod
+

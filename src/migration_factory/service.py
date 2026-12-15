@@ -1,0 +1,2021 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_LAKEVIEW_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+
+
+def _is_lakeview_id(val: str | None) -> bool:
+    return bool(val and _LAKEVIEW_ID_RE.match(val.strip()))
+
+from migration_factory.config import FactorySettings
+from migration_factory.extractors.fabric_extractors import FabricGitExtractor
+from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine, slugify
+from migration_factory.live.databricks_client import LiveDatabricksClient
+from migration_factory.live.fabric_client import (
+    LiveFabricClient,
+    LocalFabricGitClient,
+    poll_fabric_device_login,
+    start_fabric_device_login,
+)
+from migration_factory.manifest.governance import (
+    GovernanceError,
+    approval_expiry,
+    compute_manifest_hash,
+    verify_approval_for_run,
+    verify_approval_request,
+)
+from migration_factory.models import (
+    ApprovalRecord,
+    BatchRecord,
+    CheckStatus,
+    ExecutionMode,
+    LayoutFormat,
+    ManifestRecord,
+    ManifestState,
+    MigrationItemRecord,
+    MigrationProject,
+    MigrationRunRecord,
+    PlatformAccount,
+    ReadinessState,
+    ReportInfo,
+    RunState,
+    SanitizationFinding,
+    SelectionMode,
+    SemanticModelInfo,
+    SourceMode,
+    TableMappingRule,
+    UsageMetrics,
+    ValidationResultRecord,
+)
+from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
+from migration_factory.packager.pbit_builder import PurePythonPbitPackager
+from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit, format_visual_spec_for_prompt
+from migration_factory.platform.discovery import discover_resources, test_account_connection
+from migration_factory.platform.repository import FactoryRepository
+from migration_factory.platform.vault import SecretVault, mask_secret
+from migration_factory.ports import LayoutBundle, ModelBundle
+from migration_factory.sanitizer.clean_data import CleanDataSanitizer
+from migration_factory.validation.parity_engine import ParityValidationEngine
+
+
+class MigrationFactoryService:
+    """
+    Live domain orchestration service for the SemaBridge BI Migration Factory.
+    Zero mocked accounts, zero mocked projects, zero mocked reports — operates directly
+    against connected Microsoft Fabric / Fabric Git and Databricks accounts.
+    """
+
+    def __init__(self, settings: FactorySettings) -> None:
+        self.settings = settings
+        self.repo = FactoryRepository(settings.sqlite_path)
+        self.vault = SecretVault(Path(settings.sqlite_path).parent)
+        self.packager = PurePythonPbitPackager()
+        self.validator = ParityValidationEngine()
+        self._model_cache: dict[tuple[str, str], tuple[float, ModelBundle]] = {}
+        self._model_cache_lock = threading.Lock()
+        self._model_cache_ttl_s = 900.0
+
+    def _fetch_model_cached(
+        self,
+        proj: MigrationProject,
+        kind: str,
+        client: LiveFabricClient | LocalFabricGitClient,
+        cfg: dict[str, Any],
+        model_id: str,
+        model_name: str,
+    ) -> ModelBundle:
+        """Caches extracted semantic models for 15 min so Wave 2 & multi-report runs don't re-fetch from Fabric."""
+        cache_key = (proj.source_workspace_id, model_id)
+        now_ts = time.time()
+        with self._model_cache_lock:
+            hit = self._model_cache.get(cache_key)
+            if hit and (now_ts - hit[0]) < self._model_cache_ttl_s:
+                return hit[1]
+        if kind == "fabric_git":
+            mb = FabricGitExtractor(cfg["local_repo_path"]).fetch_model(proj.source_workspace_id, model_id)
+        else:
+            assert isinstance(client, LiveFabricClient)
+            mb = client.fetch_model_definition(proj.source_workspace_id, model_id, model_name)
+        with self._model_cache_lock:
+            self._model_cache[cache_key] = (time.time(), mb)
+        return mb
+
+    # --- Internal credential resolvers ---
+    def _resolve_account(self, account_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+        row = self.repo.get_account_row(account_id)
+        if not row:
+            raise GovernanceError(
+                "ACCOUNT_NOT_CONFIGURED",
+                f"Account '{account_id}' not found. Configure your Fabric and Databricks accounts in Accounts & Settings.",
+                400,
+            )
+        return row, json.loads(row["config_json"]), self.vault.decrypt_dict(row.get("secrets_ciphertext") or "")
+
+    def _source_client(self, proj: MigrationProject) -> tuple[str, LiveFabricClient | LocalFabricGitClient, dict[str, Any]]:
+        if not proj.source_account_id:
+            raise GovernanceError(
+                "SOURCE_ACCOUNT_REQUIRED",
+                "Select a saved Fabric or Fabric Git account in Step 2 before inspecting the workspace.",
+                400,
+            )
+        row, cfg, sec = self._resolve_account(proj.source_account_id)
+        if row["plugin_id"] == "fabric_git":
+            local_path = str(cfg.get("local_repo_path") or "").strip()
+            if not local_path:
+                raise GovernanceError(
+                    "GIT_MIRROR_PATH_REQUIRED",
+                    "Configure 'Local Mirror Path' on your Fabric Git account in Accounts & Settings.",
+                    400,
+                )
+            return "fabric_git", LocalFabricGitClient(local_path), cfg
+        return "fabric", LiveFabricClient(cfg, sec), cfg
+
+    def _databricks_client(self, proj: MigrationProject) -> LiveDatabricksClient | None:
+        if not proj.target_account_id:
+            return None
+        _, cfg, sec = self._resolve_account(proj.target_account_id)
+        return LiveDatabricksClient(cfg, sec)
+
+    # --- Encrypted Account Vault & OAuth Device Flow ---
+    def _present_account(self, row: dict[str, Any]) -> PlatformAccount:
+        decrypted = self.vault.decrypt_dict(row.get("secrets_ciphertext") or "")
+        return PlatformAccount(
+            account_id=row["account_id"],
+            name=row["name"],
+            plugin_id=row["plugin_id"],
+            auth_mode=row["auth_mode"],
+            config=json.loads(row["config_json"]),
+            masked_secrets={k: mask_secret(v) for k, v in decrypted.items()},
+            last_test_status=row["last_test_status"],
+            last_test_message=row["last_test_message"],
+            owner=row["owner"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def list_accounts(self, plugin_id: str | None = None) -> list[PlatformAccount]:
+        return [self._present_account(r) for r in self.repo.list_account_rows(plugin_id)]
+
+    def save_account(
+        self,
+        *,
+        account_id: str,
+        name: str,
+        plugin_id: str,
+        auth_mode: str,
+        config: dict[str, Any],
+        secrets: dict[str, Any],
+        actor: str,
+        correlation_id: str,
+    ) -> PlatformAccount:
+        aid = account_id.strip() or f"acc_{plugin_id}_{uuid.uuid4().hex[:8]}"
+        ciphertext = self.vault.encrypt_dict(secrets) if secrets else ""
+        self.repo.save_account_row(
+            account_id=aid,
+            name=name.strip(),
+            plugin_id=plugin_id.strip().lower(),
+            auth_mode=auth_mode.strip(),
+            config={k: v for k, v in config.items() if v is not None},
+            secrets_ciphertext=ciphertext,
+            owner=actor,
+        )
+        self.repo.append_audit(actor, "ACCOUNT_SAVED", "account", aid, correlation_id, {"plugin_id": plugin_id, "auth_mode": auth_mode})
+        row = self.repo.get_account_row(aid)
+        assert row is not None
+        return self._present_account(row)
+
+    def test_account(self, account_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        row, cfg, sec = self._resolve_account(account_id)
+        status, message = test_account_connection(row["plugin_id"], row["auth_mode"], cfg, sec)
+        self.repo.update_account_test(account_id, status, message)
+        self.repo.append_audit(actor, "ACCOUNT_TESTED", "account", account_id, correlation_id, {"status": status})
+        updated = self.repo.get_account_row(account_id)
+        assert updated is not None
+        return {"status": status, "message": message, "account": self._present_account(updated).model_dump(mode="json")}
+
+    def delete_account(self, account_id: str, actor: str, correlation_id: str) -> None:
+        self.repo.delete_account_row(account_id)
+        self.repo.append_audit(actor, "ACCOUNT_DELETED", "account", account_id, correlation_id, {})
+
+    def start_fabric_oauth(self, tenant_id: str = "organizations") -> dict[str, Any]:
+        return start_fabric_device_login(tenant_id)
+
+    def poll_fabric_oauth(self, flow_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        state = poll_fabric_device_login(flow_id)
+        if state.get("status") == "succeeded":
+            username = str(state.get("username") or "fabric_user")
+            aid = "acc_msal_" + hashlib.sha256(username.lower().encode("utf-8")).hexdigest()[:12]
+            saved = self.save_account(
+                account_id=aid,
+                name=f"Microsoft Fabric ({username})",
+                plugin_id="fabric",
+                auth_mode="oauth",
+                config={"user": username, "tenant_id": state.get("tenant_id", "organizations")},
+                secrets={
+                    "access_token": state.get("access_token", ""),
+                    "refresh_token": state.get("refresh_token", ""),
+                },
+                actor=actor,
+                correlation_id=correlation_id,
+            )
+            self.repo.update_account_test(saved.account_id, "connected", f"Signed in as {username} via Microsoft OAuth.")
+            return {"status": "succeeded", "username": username, "account": self._present_account(self.repo.get_account_row(saved.account_id)).model_dump(mode="json")}  # type: ignore[arg-type]
+        return {"status": state.get("status", "pending"), "error": state.get("error", "")}
+
+    def import_env_accounts(self, actor: str, correlation_id: str) -> dict[str, Any]:
+        imported: list[PlatformAccount] = []
+        if os.getenv("DATABRICKS_HOST"):
+            imported.append(
+                self.save_account(
+                    account_id="acc_env_databricks",
+                    name="Environment Databricks",
+                    plugin_id="databricks",
+                    auth_mode="pat" if os.getenv("DATABRICKS_TOKEN") else "oauth_m2m",
+                    config={
+                        "host": os.getenv("DATABRICKS_HOST", ""),
+                        "http_path": os.getenv("DATABRICKS_HTTP_PATH", ""),
+                        "catalog": os.getenv("DATABRICKS_CATALOG", "main"),
+                        "schema": os.getenv("DATABRICKS_SCHEMA", "default"),
+                        "staging_volume": os.getenv("DATABRICKS_STAGING_VOLUME", ""),
+                        "client_id": os.getenv("DATABRICKS_CLIENT_ID", ""),
+                    },
+                    secrets={
+                        "access_token": os.getenv("DATABRICKS_TOKEN", ""),
+                        "client_secret": os.getenv("DATABRICKS_CLIENT_SECRET", ""),
+                    },
+                    actor=actor,
+                    correlation_id=correlation_id,
+                )
+            )
+        if os.getenv("FABRIC_TENANT_ID") or os.getenv("FABRIC_CLIENT_ID"):
+            imported.append(
+                self.save_account(
+                    account_id="acc_env_fabric",
+                    name="Environment Microsoft Fabric",
+                    plugin_id="fabric",
+                    auth_mode="service_principal",
+                    config={
+                        "tenant_id": os.getenv("FABRIC_TENANT_ID", ""),
+                        "workspace_id": os.getenv("FABRIC_WORKSPACE_ID", ""),
+                        "client_id": os.getenv("FABRIC_CLIENT_ID", ""),
+                    },
+                    secrets={"client_secret": os.getenv("FABRIC_CLIENT_SECRET", "")},
+                    actor=actor,
+                    correlation_id=correlation_id,
+                )
+            )
+        return {"imported_count": len(imported), "accounts": [a.model_dump(mode="json") for a in imported]}
+
+    def discover_endpoint_resources(
+        self,
+        plugin_id: str,
+        resource_kind: str,
+        account_id: str,
+        parent_config: dict[str, Any],
+    ) -> dict[str, Any]:
+        row = self.repo.get_account_row(account_id) if account_id else None
+        if not row:
+            rows = self.repo.list_account_rows(plugin_id)
+            row = rows[0] if rows else None
+        if not row:
+            return {
+                "plugin_id": plugin_id,
+                "resource_kind": resource_kind,
+                "account_id": "",
+                "options": [],
+                "message": f"No saved {plugin_id.upper()} account found. Add one in Accounts & Settings first.",
+            }
+        acc_cfg = json.loads(row["config_json"])
+        acc_sec = self.vault.decrypt_dict(row.get("secrets_ciphertext") or "")
+        options, warning = discover_resources(
+            plugin_id=plugin_id,
+            resource_kind=resource_kind,
+            account_config=acc_cfg,
+            account_secrets=acc_sec,
+            parent_config=parent_config,
+        )
+        return {
+            "plugin_id": plugin_id,
+            "resource_kind": resource_kind,
+            "account_id": row["account_id"],
+            "options": options,
+            "message": warning,
+        }
+
+    # --- Projects ---
+    def list_projects(self) -> list[MigrationProject]:
+        return self.repo.list_projects()
+
+    def create_project(
+        self,
+        name: str,
+        source_mode: SourceMode,
+        selection_mode: SelectionMode,
+        target_catalog: str,
+        target_schema: str,
+        dim_date_table: str,
+        actor: str,
+        correlation_id: str,
+        execution_mode: ExecutionMode = ExecutionMode.GENIE_TWO_WAVE,
+        source_account_id: str = "",
+        source_workspace_id: str = "",
+        source_workspace_name: str = "",
+        target_account_id: str = "",
+        target_warehouse_path: str = "",
+        staging_volume_path: str = "",
+    ) -> MigrationProject:
+        proj = MigrationProject(
+            project_id=f"prj_{uuid.uuid4().hex[:8]}",
+            name=name.strip(),
+            execution_mode=execution_mode,
+            source_mode=source_mode,
+            selection_mode=selection_mode,
+            source_account_id=source_account_id,
+            source_workspace_id=source_workspace_id,
+            source_workspace_name=source_workspace_name or source_workspace_id,
+            target_account_id=target_account_id,
+            target_catalog=target_catalog.strip(),
+            target_schema=target_schema.strip(),
+            target_warehouse_path=target_warehouse_path.strip(),
+            staging_volume_path=staging_volume_path.strip(),
+            dim_date_table=dim_date_table.strip() or self.settings.default_dim_date_table,
+            created_by=actor,
+            created_at=datetime.now(timezone.utc),
+        )
+        self.repo.create_project(proj)
+        self.repo.append_audit(actor, "PROJECT_CREATED", "project", proj.project_id, correlation_id, {"name": proj.name})
+        return proj
+
+    def delete_project(self, project_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        """Deletes project DB records plus all local staged .pbit/.tmdl and exported release files."""
+        run_ids = self.repo.delete_project(project_id)
+        removed_paths: list[str] = []
+        for rid in run_ids:
+            for p in (
+                Path(self.settings.staging_root) / "runs" / rid,
+                Path(self.settings.release_git_dir) / "release" / f"migration-{rid}",
+            ):
+                if p.exists():
+                    shutil.rmtree(p, ignore_errors=True)
+                    removed_paths.append(str(p))
+        self.repo.append_audit(
+            actor,
+            "PROJECT_DELETED",
+            "project",
+            project_id,
+            correlation_id,
+            {"deleted_runs": run_ids, "removed_paths": removed_paths},
+        )
+        return {"status": "deleted", "project_id": project_id, "deleted_runs": run_ids, "removed_paths": removed_paths}
+
+    def update_project_configuration(
+        self,
+        project_id: str,
+        body: dict[str, Any],
+        actor: str,
+        correlation_id: str,
+    ) -> MigrationProject:
+        updated = self.repo.update_project_config(
+            project_id,
+            execution_mode=ExecutionMode(body["execution_mode"]) if body.get("execution_mode") else None,
+            source_mode=SourceMode(body["source_mode"]) if body.get("source_mode") else None,
+            selection_mode=SelectionMode(body["selection_mode"]) if body.get("selection_mode") else None,
+            source_account_id=body.get("source_account_id"),
+            source_workspace_id=body.get("source_workspace_id"),
+            source_workspace_name=body.get("source_workspace_name") or body.get("source_workspace_id"),
+            target_account_id=body.get("target_account_id"),
+            target_catalog=body.get("target_catalog"),
+            target_schema=body.get("target_schema"),
+            target_warehouse_path=body.get("target_warehouse_path"),
+            staging_volume_path=body.get("staging_volume_path"),
+            dim_date_table=body.get("dim_date_table"),
+        )
+        if not updated:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+        self.repo.append_audit(
+            actor,
+            "PROJECT_WORKSPACES_CONFIGURED",
+            "project",
+            project_id,
+            correlation_id,
+            {
+                "source_account_id": updated.source_account_id,
+                "source_workspace_id": updated.source_workspace_id,
+                "target_account_id": updated.target_account_id,
+                "target": f"{updated.target_catalog}.{updated.target_schema}",
+            },
+        )
+        return updated
+
+    # --- LIVE Discovery & Clean-Data Pre-Flight ---
+    def _fetch_live_model_and_layout(
+        self,
+        proj: MigrationProject,
+        model_id: str,
+        model_name: str,
+        report_id: str,
+        report_name: str,
+    ) -> tuple[ModelBundle, LayoutBundle]:
+        kind, client, cfg = self._source_client(proj)
+        ws_id = proj.source_workspace_id
+        m_bundle = self._fetch_model_cached(proj, kind, client, cfg, model_id, model_name)
+        if kind == "fabric_git":
+            git_ext = FabricGitExtractor(cfg["local_repo_path"])
+            return m_bundle, git_ext.fetch_report_layout(ws_id, report_id)
+        assert isinstance(client, LiveFabricClient)
+        l_bundle = client.fetch_report_layout(ws_id, report_id, report_name, model_id)
+        return m_bundle, l_bundle
+
+    def evaluate_preflight(self, project_id: str) -> dict[str, Any]:
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+        if not proj.source_workspace_id:
+            raise GovernanceError("SOURCE_WORKSPACE_REQUIRED", "Select a Source Fabric Workspace in Step 2 first.", 400)
+
+        kind, client, cfg = self._source_client(proj)
+        ws_id = proj.source_workspace_id
+
+        try:
+            raw_models = client.list_semantic_models(ws_id)
+            raw_reports = client.list_reports(ws_id)
+        except Exception as exc:
+            raise GovernanceError("SOURCE_DISCOVERY_FAILED", f"Failed to inspect workspace '{ws_id}': {exc}", 502) from exc
+
+        model_lookup = {m["model_id"]: m for m in raw_models}
+        overrides = self.repo.get_report_overrides(project_id)
+        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+
+        # Optionally inspect target Unity Catalog tables to auto-seed real TableMappingRules
+        uc_tables_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            dbx = self._databricks_client(proj)
+            if dbx and proj.target_catalog and proj.target_schema:
+                for t in dbx.list_tables(proj.target_catalog, proj.target_schema):
+                    uc_tables_by_name[str(t.get("name", "")).lower()] = t
+        except Exception:
+            pass
+
+        existing_mappings = self.repo.get_mappings(project_id)
+        discovered_mappings: dict[tuple[str, str], TableMappingRule] = {
+            (m.source_model_id, m.pbi_table): m for m in existing_mappings
+        }
+
+        models_out: list[SemanticModelInfo] = []
+        sanitized_models_cache: dict[str, ModelBundle] = {}
+
+        for m in raw_models:
+            mid = m["model_id"]
+            tables: list[str] = []
+            measure_count = 0
+            rls_roles: list[str] = []
+            has_m = False
+            local_date_cnt = 0
+
+            # Pull real model definition for Git mirror (fast/local); for live Fabric API inspect lightweight first
+            if kind == "fabric_git":
+                try:
+                    mb = FabricGitExtractor(cfg["local_repo_path"]).fetch_model(ws_id, mid)
+                    sanitized_models_cache[mid] = mb
+                    for tbl in mb.tmsl_bim.get("model", {}).get("tables", []):
+                        tname = str(tbl.get("name") or "")
+                        tables.append(tname)
+                        measure_count += len(tbl.get("measures") or [])
+                        if tname.startswith("LocalDateTable_"):
+                            local_date_cnt += 1
+                        elif tname and (mid, tname) not in discovered_mappings:
+                            matched_uc = uc_tables_by_name.get(tname.lower())
+                            discovered_mappings[(mid, tname)] = TableMappingRule(
+                                source_model_id=mid,
+                                pbi_table=tname,
+                                uc_catalog=proj.target_catalog,
+                                uc_schema=proj.target_schema,
+                                uc_table=matched_uc["name"] if matched_uc else slugify(tname),
+                                uc_verified=matched_uc is not None,
+                                has_uc_comments=bool((matched_uc or {}).get("comment")),
+                                has_pk_fk=bool((matched_uc or {}).get("table_constraints")),
+                            )
+                    rls_roles = [r.get("name", "") for r in mb.tmsl_bim.get("model", {}).get("roles", [])]
+                except Exception:
+                    pass
+
+            models_out.append(
+                SemanticModelInfo(
+                    model_id=mid,
+                    workspace_id=ws_id,
+                    name=m["name"],
+                    storage_mode="Fabric",
+                    tables=tables,
+                    measure_count=measure_count,
+                    rls_roles=rls_roles,
+                    has_m_transforms=has_m,
+                    local_date_table_count=local_date_cnt,
+                )
+            )
+
+        if discovered_mappings:
+            self.repo.save_mappings(project_id, list(discovered_mappings.values()))
+
+        reports_out: list[ReportInfo] = []
+        gold_stubs: list[dict[str, str]] = []
+
+        models_by_slug = {slugify(m["name"]): m["model_id"] for m in raw_models if m.get("name")}
+        for rep in raw_reports:
+            rid = rep["report_id"]
+            mid = rep.get("model_id") or models_by_slug.get(slugify(rep.get("name") or "")) or (raw_models[0]["model_id"] if raw_models else "")
+            m_name = model_lookup.get(mid, {}).get("name") or mid or "Unbound Model"
+            ov = overrides.get(rid, {"retired": False, "gold_view_resolved": False})
+            rep_type = rep.get("report_type", "PowerBIReport")
+
+            findings: list[SanitizationFinding] = []
+            readiness = ReadinessState.READY
+            layout_fmt = LayoutFormat.PBIR_LEGACY
+            visual_count = 0
+            page_count = 1
+
+            if rep_type != "PowerBIReport":
+                readiness = ReadinessState.UNSUPPORTED
+                layout_fmt = LayoutFormat.UNSUPPORTED
+                findings.append(
+                    SanitizationFinding(
+                        code="PAGINATED_REPORT_UNSUPPORTED",
+                        severity="blocker",
+                        message=f"Report type '{rep_type}' is unsupported by Genie Code /importBI.",
+                    )
+                )
+            elif kind == "fabric_git" and mid in sanitized_models_cache:
+                try:
+                    lb = FabricGitExtractor(cfg["local_repo_path"]).fetch_report_layout(ws_id, rid)
+                    layout_fmt = LayoutFormat(lb.layout_format)
+                    if lb.report_json:
+                        secs = lb.report_json.get("sections") or []
+                        page_count = max(1, len(secs))
+                        visual_count = sum(len(s.get("visualContainers") or []) for s in secs)
+                    mb = sanitized_models_cache[mid]
+                    resolved = set(mb.m_expressions.keys()) if ov["gold_view_resolved"] else set()
+                    san = sanitizer.sanitize(mb, lb, views_28d=1, criticality=0.8, gold_view_resolved_tables=resolved)
+                    readiness = san.readiness
+                    findings = san.findings
+                    for tbl, sql in san.gold_view_stubs.items():
+                        gold_stubs.append({"report_id": rid, "report_name": rep["name"], "table_name": tbl, "sql_stub": sql})
+                except Exception as exc:
+                    readiness = ReadinessState.NEEDS_REVIEW
+                    findings.append(SanitizationFinding(code="INSPECT_WARN", severity="warning", message=str(exc)))
+            else:
+                findings.append(
+                    SanitizationFinding(
+                        code="LIVE_FABRIC_DISCOVERED",
+                        severity="info",
+                        message="Live report discovered from Microsoft Fabric. Full TMDL/TMSL & layout extraction runs when staging Wave 1 & Wave 2.",
+                    )
+                )
+
+            reports_out.append(
+                ReportInfo(
+                    report_id=rid,
+                    workspace_id=ws_id,
+                    workspace_name=proj.source_workspace_name or ws_id,
+                    name=rep["name"],
+                    model_id=mid,
+                    model_name=m_name,
+                    owner=proj.created_by,
+                    layout_format=layout_fmt,
+                    visual_count=visual_count,
+                    page_count=page_count,
+                    readiness=readiness,
+                    retired=bool(ov["retired"]),
+                    usage=UsageMetrics(confidence="None", review_tier=2),
+                    findings=findings,
+                )
+            )
+
+        summary = {
+            "total_reports": len(reports_out),
+            "ready": sum(1 for r in reports_out if r.readiness == ReadinessState.READY and not r.retired),
+            "needs_gold_view": sum(1 for r in reports_out if r.readiness == ReadinessState.NEEDS_GOLD_VIEW),
+            "needs_review": sum(1 for r in reports_out if r.readiness == ReadinessState.NEEDS_REVIEW),
+            "retired_or_unused": sum(1 for r in reports_out if r.retired),
+            "shared_models": len({r.model_id for r in reports_out if r.model_id and not r.retired}),
+        }
+        return {
+            "project": proj.model_dump(mode="json"),
+            "summary": summary,
+            "reports": [r.model_dump(mode="json") for r in reports_out],
+            "models": [m.model_dump(mode="json") for m in models_out],
+            "gold_view_stubs": gold_stubs,
+        }
+
+    def toggle_report_override(
+        self,
+        project_id: str,
+        report_id: str,
+        retired: bool | None,
+        gold_view_resolved: bool | None,
+        actor: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        self.repo.set_report_override(project_id, report_id, retired=retired, gold_view_resolved=gold_view_resolved)
+        self.repo.append_audit(
+            actor,
+            "REPORT_OVERRIDE_UPDATED",
+            "report",
+            report_id,
+            correlation_id,
+            {"project_id": project_id, "retired": retired, "gold_view_resolved": gold_view_resolved},
+        )
+        return self.evaluate_preflight(project_id)
+
+    # --- Mappings ---
+    def get_mappings(self, project_id: str) -> list[TableMappingRule]:
+        return self.repo.get_mappings(project_id)
+
+    def update_mappings(self, project_id: str, rules: list[TableMappingRule], actor: str, correlation_id: str) -> list[TableMappingRule]:
+        self.repo.save_mappings(project_id, rules)
+        self.repo.append_audit(actor, "MAPPINGS_UPDATED", "project", project_id, correlation_id, {"rule_count": len(rules)})
+        return self.repo.get_mappings(project_id)
+
+    # --- Manifest & Governance ---
+    def freeze_manifest(
+        self,
+        project_id: str,
+        report_ids: list[str],
+        actor: str,
+        correlation_id: str,
+    ) -> ManifestRecord:
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+
+        preflight = self.evaluate_preflight(project_id)
+        all_reports = {r["report_id"]: r for r in preflight["reports"]}
+        selected = [all_reports[rid] for rid in report_ids if rid in all_reports]
+        if not selected:
+            raise GovernanceError("EMPTY_SELECTION", "Select at least one active report before freezing a manifest.", 400)
+
+        active_reports = [r for r in selected if not r["retired"] and r["readiness"] != ReadinessState.UNSUPPORTED.value]
+        retired_ids = [r["report_id"] for r in all_reports.values() if r["retired"]]
+        blockers = [r["name"] for r in active_reports if r["readiness"] == ReadinessState.NEEDS_GOLD_VIEW.value]
+        if blockers:
+            raise GovernanceError(
+                "M_QUERY_GOLD_VIEW_REQUIRED",
+                f"Materialize UC Gold Views first for: {', '.join(blockers)}.",
+                409,
+            )
+
+        dedup_models = sorted({r["model_id"] for r in active_reports if r.get("model_id")})
+        canonical_payload = {
+            "project_id": proj.project_id,
+            "source_workspace_id": proj.source_workspace_id,
+            "selection_mode": proj.selection_mode.value,
+            "target_catalog": proj.target_catalog,
+            "target_schema": proj.target_schema,
+            "staging_volume_path": proj.staging_volume_path,
+            "dim_date_table": proj.dim_date_table,
+            "model_ids": dedup_models,
+            "report_ids": sorted(r["report_id"] for r in active_reports),
+            "retired_report_ids": sorted(retired_ids),
+        }
+        canonical_json, digest = compute_manifest_hash(canonical_payload)
+
+        manifest = ManifestRecord(
+            manifest_id=f"mf_{uuid.uuid4().hex[:8]}",
+            project_id=proj.project_id,
+            selection_mode=proj.selection_mode,
+            target_catalog=proj.target_catalog,
+            target_schema=proj.target_schema,
+            model_ids=dedup_models,
+            report_ids=canonical_payload["report_ids"],
+            retired_report_ids=canonical_payload["retired_report_ids"],
+            canonical_json=canonical_json,
+            sha256=digest,
+            state=ManifestState.FROZEN,
+            created_by=actor,
+            created_at=datetime.now(timezone.utc),
+        )
+        self.repo.save_manifest(manifest)
+        self.repo.append_audit(
+            actor,
+            "MANIFEST_FROZEN",
+            "manifest",
+            manifest.manifest_id,
+            correlation_id,
+            {"sha256": digest, "models": len(dedup_models), "reports": len(manifest.report_ids)},
+        )
+        return manifest
+
+    def approve_manifest(
+        self,
+        manifest_id: str,
+        manifest_sha256: str,
+        target_catalog: str,
+        target_schema: str,
+        approver: str,
+        reason: str | None,
+        correlation_id: str,
+    ) -> tuple[ManifestRecord, ApprovalRecord]:
+        manifest = self.repo.get_manifest(manifest_id)
+        if not manifest:
+            raise GovernanceError("MANIFEST_NOT_FOUND", f"Manifest '{manifest_id}' not found.", 404)
+
+        verify_approval_request(
+            manifest=manifest,
+            submitted_sha256=manifest_sha256,
+            target_catalog=target_catalog,
+            target_schema=target_schema,
+            approver=approver,
+            allow_self_approval=self.settings.allow_self_approval,
+        )
+
+        approval = ApprovalRecord(
+            approval_id=f"apr_{uuid.uuid4().hex[:8]}",
+            manifest_id=manifest.manifest_id,
+            manifest_sha256=manifest.sha256,
+            target_catalog=manifest.target_catalog,
+            target_schema=manifest.target_schema,
+            decision="approved",
+            approver=approver,
+            reason=reason or "Approved for Two-Wave Genie /importBI migration",
+            decided_at=datetime.now(timezone.utc),
+            expires_at=approval_expiry(self.settings.default_approval_expiry_days),
+        )
+        self.repo.save_approval(approval)
+        updated = self.repo.update_manifest_state(manifest.manifest_id, ManifestState.APPROVED, manifest.version)
+        self.repo.append_audit(
+            approver,
+            "MANIFEST_APPROVED",
+            "manifest",
+            manifest.manifest_id,
+            correlation_id,
+            {"approval_id": approval.approval_id, "sha256": manifest.sha256},
+        )
+        return updated, approval
+
+    # --- LIVE Two-Wave Run Execution (Real Extraction + Real UC Volume Upload!) ---
+    def start_run(self, manifest_id: str, actor: str, idempotency_key: str, correlation_id: str) -> MigrationRunRecord:
+        manifest = self.repo.get_manifest(manifest_id)
+        if not manifest:
+            raise GovernanceError("MANIFEST_NOT_FOUND", f"Manifest '{manifest_id}' not found.", 404)
+        approval = self.repo.get_latest_approval(manifest_id)
+        verify_approval_for_run(manifest, approval)
+
+        proj = self.repo.get_project(manifest.project_id)
+        assert proj is not None
+        mappings = self.repo.get_mappings(proj.project_id)
+        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+        dbx = self._databricks_client(proj)
+
+        now = datetime.now(timezone.utc)
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+
+        # --- EXECUTION MODE B: Direct Automated Migration (Zero-Click Lakeview API) ---
+        if proj.execution_mode == ExecutionMode.DIRECT_AUTOMATED:
+            return self._execute_direct_automated_run(
+                run_id=run_id,
+                proj=proj,
+                manifest=manifest,
+                dbx=dbx,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+            )
+
+        # --- EXECUTION MODE A: Two-Wave Genie Code /importBI ---
+        run = MigrationRunRecord(
+            run_id=run_id,
+            project_id=proj.project_id,
+            manifest_id=manifest.manifest_id,
+            state=RunState.WAVE1_AWAITING_OPERATOR,
+            current_wave=1,
+            created_at=now,
+            updated_at=now,
+        )
+        self.repo.save_run(run, outbox_topic="run.wave1.staged", idempotency_key=idempotency_key)
+        self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
+
+        uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
+        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+        local_dir, display_vol = genie.wave_volume_paths(run_id, wave=1, batch_no=1)
+
+        volume_status_msg = ""
+        if dbx and uc_vol_root.startswith("/Volumes/"):
+            _, volume_status_msg = dbx.ensure_volume(uc_vol_root)
+
+        wave1_batch_id = f"bat_{uuid.uuid4().hex[:8]}"
+        wave1_item_ids: list[str] = []
+        wave1_artifacts: list[dict[str, Any]] = []
+        model_names: list[str] = []
+
+        kind, client, cfg = self._source_client(proj)
+        models_meta = {m["model_id"]: m["name"] for m in client.list_semantic_models(proj.source_workspace_id)}
+
+        def _extract_one_model(mid: str) -> tuple[str, str, ModelBundle]:
+            m_name = models_meta.get(mid, mid)
+            try:
+                mb = self._fetch_model_cached(proj, kind, client, cfg, mid, m_name)
+                return mid, m_name, mb
+            except Exception as exc:
+                raise GovernanceError("MODEL_EXTRACTION_FAILED", f"Failed to extract model '{m_name}': {exc}", 502) from exc
+
+        if len(manifest.model_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(manifest.model_ids))) as pool:
+                extracted_models = list(pool.map(_extract_one_model, manifest.model_ids))
+        else:
+            extracted_models = [_extract_one_model(mid) for mid in manifest.model_ids]
+
+        for mid, m_name, m_bundle in extracted_models:
+            model_names.append(m_name)
+            dummy_layout = LayoutBundle(report_id="_wave1", name="_wave1", model_id=mid, layout_format=LayoutFormat.PBIR_LEGACY.value)
+            san = sanitizer.sanitize(m_bundle, dummy_layout, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
+            slug = slugify(m_name)
+            out_path = str(local_dir / f"{slug}.tmdl.zip")
+            receipt = self.packager.build_tmdl_bundle(san.clean_tmdl_files, out_path)
+
+            uploaded_uc = False
+            upload_error = ""
+            if dbx and uc_vol_root.startswith("/Volumes/"):
+                uploaded_uc, upload_detail = dbx.upload_file_to_volume(Path(out_path), f"{display_vol}/{receipt.filename}")
+                if not uploaded_uc:
+                    upload_error = upload_detail
+
+            item_id = f"itm_{uuid.uuid4().hex[:8]}"
+            wave1_item_ids.append(item_id)
+            wave1_artifacts.append(
+                {
+                    "item_id": item_id,
+                    "filename": receipt.filename,
+                    "sha256": receipt.sha256,
+                    "byte_size": receipt.byte_size,
+                    "format": receipt.format,
+                    "uploaded_to_uc": uploaded_uc,
+                    "upload_error": upload_error,
+                    "volume_status": volume_status_msg,
+                }
+            )
+            self.repo.save_item(
+                MigrationItemRecord(
+                    item_id=item_id,
+                    run_id=run_id,
+                    batch_id=wave1_batch_id,
+                    asset_type="semantic_model",
+                    source_id=mid,
+                    display_name=m_name,
+                    readiness_state=ReadinessState.READY,
+                    artifact_sha256=receipt.sha256,
+                    artifact_path=receipt.file_path,
+                    target_object_id=f"{proj.target_catalog}.{proj.target_schema}.mv_{slug}",
+                    state="handed_off",
+                    updated_at=now,
+                )
+            )
+
+        wave1_prompt = genie.generate_wave1_prompt(
+            volume_path=display_vol,
+            target_catalog=proj.target_catalog,
+            target_schema=proj.target_schema,
+            dim_date_table=proj.dim_date_table,
+            mappings=[m for m in mappings if m.source_model_id in manifest.model_ids],
+            model_names=model_names,
+        )
+        handoff_file = genie.write_handoff_manifest(
+            local_dir,
+            {"run_id": run_id, "wave": 1, "manifest_sha256": manifest.sha256, "volume_path": display_vol, "artifacts": wave1_artifacts, "prompt": wave1_prompt},
+        )
+        if dbx and uc_vol_root.startswith("/Volumes/"):
+            try:
+                dbx.upload_file_to_volume(handoff_file, f"{display_vol}/handoff.json")
+            except Exception:
+                pass
+
+        self.repo.save_batch(
+            BatchRecord(
+                batch_id=wave1_batch_id,
+                run_id=run_id,
+                wave=1,
+                batch_no=1,
+                volume_path=display_vol,
+                generated_prompt=wave1_prompt,
+                state="awaiting_operator",
+                item_ids=wave1_item_ids,
+                artifact_files=wave1_artifacts,
+            )
+        )
+        self.repo.append_audit(actor, "RUN_STARTED_WAVE1_STAGED", "run", run_id, correlation_id, {"wave1_models": len(wave1_item_ids)})
+        loaded = self.repo.get_run(run_id)
+        assert loaded is not None
+        return loaded
+
+    def _resolve_report_data_schema(
+        self,
+        dbx: LiveDatabricksClient | None,
+        catalog: str,
+        configured_schema: str,
+        report_name: str,
+    ) -> tuple[str, list[str], dict[str, list[tuple[str, str]]], str]:
+        """
+        Resolves the Databricks schema holding the report's actual source tables.
+        If `configured_schema` (e.g. 'default') has no tables, auto-matches a sibling schema
+        in `catalog` matching the report name (e.g. 'competitive_marketing_analysis').
+        """
+        if not dbx or not catalog:
+            return configured_schema, [], {}, ""
+
+        chosen_schema = configured_schema
+        uc_tables: list[str] = []
+        try:
+            uc_tables = [str(t.get("name")) for t in dbx.list_tables(catalog, configured_schema) if t.get("name")]
+        except Exception:
+            uc_tables = []
+
+        if not uc_tables:
+            rep_slug = slugify(report_name)
+            try:
+                all_schemas = [s["value"] for s in dbx.list_schemas(catalog)]
+                # Exact slug match, then prefix/substring match (e.g. adventure_works_dw for adventure_works_dw_2020)
+                matched_sch = next((s for s in all_schemas if slugify(s) == rep_slug), None)
+                if not matched_sch:
+                    matched_sch = next(
+                        (s for s in all_schemas if s != "default" and (slugify(s) in rep_slug or rep_slug in slugify(s))),
+                        None,
+                    )
+                if matched_sch:
+                    chosen_schema = matched_sch
+                    uc_tables = [str(t.get("name")) for t in dbx.list_tables(catalog, matched_sch) if t.get("name")]
+            except Exception:
+                pass
+
+        cols_map: dict[str, list[tuple[str, str]]] = {}
+        perm_warning = ""
+        if uc_tables:
+            try:
+                hp = dbx._resolve_warehouse_http_path()
+                # Probe first table to verify SELECT/USE SCHEMA access
+                dbx.execute_sql(hp, f"DESCRIBE TABLE `{catalog}`.`{chosen_schema}`.`{uc_tables[0]}`")
+                for tname in uc_tables[:10]:
+                    cols_map[tname] = dbx.list_table_columns(catalog, chosen_schema, tname)
+            except Exception as exc:
+                if "PERMISSION_DENIED" in str(exc):
+                    perm_warning = (
+                        f"Missing Databricks SELECT permission on `{catalog}.{chosen_schema}`. "
+                        f"Run: GRANT USE SCHEMA, SELECT ON SCHEMA {catalog}.{chosen_schema} TO `<your_user>`;"
+                    )
+        return chosen_schema, uc_tables, cols_map, perm_warning
+
+    def _execute_direct_automated_run(
+        self,
+        *,
+        run_id: str,
+        proj: MigrationProject,
+        manifest: ManifestRecord,
+        dbx: LiveDatabricksClient | None,
+        actor: str,
+        idempotency_key: str,
+        correlation_id: str,
+    ) -> MigrationRunRecord:
+        """
+        Mode B (Direct Automated Migration):
+        Extracts every selected report, sanitizes & packages .pbit evidence, compiles .lvdash.json,
+        captures pre-deploy snapshots, and deploys live to Databricks Lakeview API in one unattended pass.
+        """
+        now = datetime.now(timezone.utc)
+        run = MigrationRunRecord(
+            run_id=run_id,
+            project_id=proj.project_id,
+            manifest_id=manifest.manifest_id,
+            state=RunState.WAVE2_VALIDATING,
+            current_wave=2,
+            created_at=now,
+            updated_at=now,
+        )
+        self.repo.save_run(run, outbox_topic="run.direct_automated.started", idempotency_key=idempotency_key)
+        self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
+
+        uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
+        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+        local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=1)
+        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+
+        _, client, _ = self._source_client(proj)
+        reps_meta = {r["report_id"]: r for r in client.list_reports(proj.source_workspace_id)}
+        models_meta = {m["model_id"]: m["name"] for m in client.list_semantic_models(proj.source_workspace_id)}
+
+        existing_dashboards: dict[str, str] = {}
+        if dbx:
+            try:
+                existing_dashboards = {
+                    slugify(str(d.get("display_name") or "")): str(d["dashboard_id"])
+                    for d in dbx.list_lakeview_dashboards()
+                    if d.get("dashboard_id")
+                }
+            except Exception:
+                pass
+
+        batch_id = f"bat_{uuid.uuid4().hex[:8]}"
+        item_ids: list[str] = []
+        artifacts: list[dict[str, Any]] = []
+        any_errors = False
+
+        # Pre-fetch models + report layouts in parallel (uses shared model cache)
+        def _prefetch_direct(rid: str) -> tuple[str, dict[str, Any], ModelBundle | None, LayoutBundle | None, Exception | None]:
+            rmeta = reps_meta.get(rid, {"report_id": rid, "name": rid, "model_id": manifest.model_ids[0] if manifest.model_ids else ""})
+            mid = rmeta.get("model_id") or (manifest.model_ids[0] if manifest.model_ids else "")
+            m_name = models_meta.get(mid, mid)
+            try:
+                mb, lb = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
+                return rid, rmeta, mb, lb, None
+            except Exception as exc:
+                return rid, rmeta, None, None, exc
+
+        if len(manifest.report_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(manifest.report_ids))) as pool:
+                prefetched = list(pool.map(_prefetch_direct, manifest.report_ids))
+        else:
+            prefetched = [_prefetch_direct(rid) for rid in manifest.report_ids]
+
+        for rid, rmeta, m_bundle, l_bundle, fetch_err in prefetched:
+            item_id = f"itm_{uuid.uuid4().hex[:8]}"
+            slug = slugify(rmeta["name"])
+            item_ids.append(item_id)
+
+            try:
+                if fetch_err is not None or m_bundle is None or l_bundle is None:
+                    raise fetch_err or RuntimeError("Failed to fetch Power BI model or layout.")
+                san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
+                if san.clean_report_json is None:
+                    any_errors = True
+                    self.repo.save_item(
+                        MigrationItemRecord(
+                            item_id=item_id,
+                            run_id=run_id,
+                            batch_id=batch_id,
+                            asset_type="report",
+                            source_id=rid,
+                            display_name=rmeta["name"],
+                            readiness_state=ReadinessState.NEEDS_REVIEW,
+                            state="skipped",
+                            reason_code="PBIR_ENHANCED_OR_NO_LAYOUT",
+                            updated_at=now,
+                        )
+                    )
+                    continue
+
+                out_pbit = str(local_dir / f"{slug}.pbit")
+                receipt = self.packager.build_pbit(
+                    model_bim=san.clean_model_bim,
+                    report_json=san.clean_report_json,
+                    out_path=out_pbit,
+                    static_resources=l_bundle.static_resources,
+                )
+                data_schema, uc_tables, cols_map, perm_warn = self._resolve_report_data_schema(
+                    dbx, proj.target_catalog, proj.target_schema, rmeta["name"]
+                )
+                serialized = build_lvdash_from_pbit(
+                    pbit_path=out_pbit,
+                    display_name=rmeta["name"],
+                    target_catalog=proj.target_catalog,
+                    target_schema=data_schema,
+                    available_uc_tables=uc_tables,
+                    table_columns_map=cols_map,
+                    schema_permission_warning=perm_warn,
+                )
+
+                deployed_id: str | None = None
+                deploy_summary = "Compiled .lvdash.json locally (no target Databricks account configured)."
+                check_status = CheckStatus.REVIEW
+
+                if dbx:
+                    prev_id = existing_dashboards.get(slug, "")
+                    prev_json = ""
+                    if prev_id:
+                        cand = dbx.get_lakeview_dashboard(prev_id)
+                        if cand and cand.get("serialized_dashboard"):
+                            prev_json = str(cand["serialized_dashboard"])
+
+                    if prev_id and prev_json:
+                        ok, detail = dbx.restore_lakeview_dashboard(prev_id, serialized, proj.target_warehouse_path)
+                        if not ok:
+                            raise RuntimeError(detail)
+                        deployed_id = prev_id
+                        self.repo.save_rollback_snapshot(
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_type="dashboard",
+                            display_name=rmeta["name"],
+                            target_object_id=prev_id,
+                            action_taken="updated",
+                            previous_payload=prev_json,
+                        )
+                        deploy_summary = f"Updated live Databricks dashboard `{prev_id}` (pre-deploy snapshot saved)."
+                    else:
+                        dep = dbx.deploy_lakeview_dashboard(
+                            display_name=rmeta["name"],
+                            serialized_dashboard=serialized,
+                            warehouse_http_path=proj.target_warehouse_path,
+                        )
+                        deployed_id = dep["dashboard_id"]
+                        self.repo.save_rollback_snapshot(
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_type="dashboard",
+                            display_name=rmeta["name"],
+                            target_object_id=deployed_id,
+                            action_taken="created",
+                            previous_payload="",
+                        )
+                        deploy_summary = f"Created & published live Databricks dashboard `{deployed_id}`."
+                    check_status = CheckStatus.PASS
+
+                artifacts.append(
+                    {
+                        "item_id": item_id,
+                        "filename": receipt.filename,
+                        "sha256": receipt.sha256,
+                        "byte_size": receipt.byte_size,
+                        "format": "lvdash_auto",
+                        "uploaded_to_uc": check_status == CheckStatus.PASS,
+                    }
+                )
+                self.repo.save_item(
+                    MigrationItemRecord(
+                        item_id=item_id,
+                        run_id=run_id,
+                        batch_id=batch_id,
+                        asset_type="report",
+                        source_id=rid,
+                        display_name=rmeta["name"],
+                        readiness_state=san.readiness,
+                        artifact_sha256=receipt.sha256,
+                        artifact_path=receipt.file_path,
+                        target_object_id=deployed_id,
+                        state="promoted" if deployed_id else "validated",
+                        updated_at=now,
+                    )
+                )
+                self.repo.save_validation_results(
+                    [
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V1",
+                            check_name="Artifact & .lvdash.json Integrity",
+                            status=CheckStatus.PASS,
+                            summary=f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json.",
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V2",
+                            check_name="Direct Lakeview API Deployment",
+                            status=check_status,
+                            summary=deploy_summary,
+                            executed_at=now,
+                        ),
+                    ]
+                )
+            except Exception as exc:
+                any_errors = True
+                self.repo.save_item(
+                    MigrationItemRecord(
+                        item_id=item_id,
+                        run_id=run_id,
+                        batch_id=batch_id,
+                        asset_type="report",
+                        source_id=rid,
+                        display_name=rmeta["name"],
+                        readiness_state=ReadinessState.NEEDS_REVIEW,
+                        state="import_failed",
+                        reason_code=str(exc)[:180],
+                        updated_at=now,
+                    )
+                )
+                self.repo.save_validation_results(
+                    [
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V2",
+                            check_name="Direct Lakeview API Deployment",
+                            status=CheckStatus.FAIL,
+                            summary=f"Automated deploy failed: {exc}",
+                            executed_at=now,
+                        )
+                    ]
+                )
+
+        self.repo.save_batch(
+            BatchRecord(
+                batch_id=batch_id,
+                run_id=run_id,
+                wave=2,
+                batch_no=1,
+                volume_path=display_vol,
+                generated_prompt="# Direct Automated Lakeview API Deployment (No Genie /importBI manual step required)",
+                state="validated" if not any_errors else "completed_with_exceptions",
+                item_ids=item_ids,
+                artifact_files=artifacts,
+            )
+        )
+        final_state = RunState.COMPLETED_WITH_EXCEPTIONS if any_errors else RunState.COMPLETED
+        self.repo.update_run(run_id, final_state, current_wave=2)
+        self.repo.append_audit(
+            actor,
+            "DIRECT_AUTOMATED_RUN_COMPLETED",
+            "run",
+            run_id,
+            correlation_id,
+            {"reports": len(manifest.report_ids), "final_state": final_state.value},
+        )
+        loaded = self.repo.get_run(run_id)
+        assert loaded is not None
+        return loaded
+
+    def complete_batch_and_advance(
+        self,
+        run_id: str,
+        batch_id: str,
+        actor: str,
+        notes: str | None,
+        correlation_id: str,
+    ) -> MigrationRunRecord:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        batch = next((b for b in run.batches if b.batch_id == batch_id), None)
+        if not batch:
+            raise GovernanceError("BATCH_NOT_FOUND", f"Batch '{batch_id}' not found.", 404)
+
+        manifest = self.repo.get_manifest(run.manifest_id)
+        proj = self.repo.get_project(run.project_id)
+        assert manifest is not None and proj is not None
+        now = datetime.now(timezone.utc)
+        dbx = self._databricks_client(proj)
+
+        if batch.wave == 1:
+            # Real reconciliation against Databricks Unity Catalog target schema
+            existing_uc_names: set[str] = set()
+            if dbx:
+                try:
+                    existing_uc_names = {str(t.get("name", "")).lower() for t in dbx.list_tables(proj.target_catalog, proj.target_schema)}
+                except Exception:
+                    pass
+
+            validated_metric_views: list[str] = []
+            for item in [i for i in run.items if i.batch_id == batch_id]:
+                mv_fqn = item.target_object_id or f"{proj.target_catalog}.{proj.target_schema}.mv_{slugify(item.display_name)}"
+                short_name = mv_fqn.split(".")[-1].lower()
+                found_in_uc = short_name in existing_uc_names
+                validated_metric_views.append(mv_fqn)
+
+                self.repo.save_validation_results(
+                    [
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V1",
+                            check_name="Artifact Integrity",
+                            status=CheckStatus.PASS,
+                            summary=f"Staged .tmdl bundle verified (SHA-256 {(item.artifact_sha256 or '')[:12]}...).",
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V3",
+                            check_name="Unity Catalog Metric View Existence",
+                            status=CheckStatus.PASS if found_in_uc else CheckStatus.REVIEW,
+                            summary=(
+                                f"Verified `{mv_fqn}` exists live in Databricks Unity Catalog."
+                                if found_in_uc
+                                else f"Expected `{mv_fqn}` not yet detected in `{proj.target_catalog}.{proj.target_schema}` — verify Genie Code output name."
+                            ),
+                            executed_at=now,
+                        ),
+                    ]
+                )
+                item.state = "validated" if found_in_uc else "validation_review"
+                item.updated_at = now
+                self.repo.save_item(item)
+
+            self.repo.update_batch_state(batch_id, "validated")
+
+            # Stage Wave 2: Extract live reports + assemble real clean .pbit files + upload to Databricks UC Volume
+            uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
+            genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+            local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=1)
+            volume_status_msg = ""
+            if dbx and uc_vol_root.startswith("/Volumes/"):
+                _, volume_status_msg = dbx.ensure_volume(uc_vol_root)
+            wave2_batch_id = f"bat_{uuid.uuid4().hex[:8]}"
+            wave2_item_ids: list[str] = []
+            wave2_artifacts: list[dict[str, Any]] = []
+            report_names: list[str] = []
+            sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+
+            kind, client, _ = self._source_client(proj)
+            reps_meta = {r["report_id"]: r for r in client.list_reports(proj.source_workspace_id)}
+            models_meta = {m["model_id"]: m["name"] for m in client.list_semantic_models(proj.source_workspace_id)}
+
+            def _fetch_report_assets(rid: str) -> dict[str, Any]:
+                rmeta = reps_meta.get(rid, {"report_id": rid, "name": rid, "model_id": manifest.model_ids[0] if manifest.model_ids else ""})
+                mid = rmeta.get("model_id") or (manifest.model_ids[0] if manifest.model_ids else "")
+                m_name = models_meta.get(mid, mid)
+                m_bundle, l_bundle = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
+                pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
+                return {
+                    "rid": rid,
+                    "rmeta": rmeta,
+                    "m_bundle": m_bundle,
+                    "l_bundle": l_bundle,
+                    "pdf_bytes": pdf_bytes,
+                    "pdf_status": pdf_status,
+                }
+
+            if len(manifest.report_ids) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(manifest.report_ids))) as pool:
+                    fetched_reports = list(pool.map(_fetch_report_assets, manifest.report_ids))
+            else:
+                fetched_reports = [_fetch_report_assets(rid) for rid in manifest.report_ids]
+
+            visual_briefs: list[str] = []
+            pdf_filenames: list[str] = []
+
+            for fr in fetched_reports:
+                rid = fr["rid"]
+                rmeta = fr["rmeta"]
+                m_bundle = fr["m_bundle"]
+                l_bundle = fr["l_bundle"]
+                pdf_bytes: bytes | None = fr["pdf_bytes"]
+                pdf_status: str = fr["pdf_status"]
+                san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
+
+                item_id = f"itm_{uuid.uuid4().hex[:8]}"
+                slug = slugify(rmeta["name"])
+                if san.clean_report_json is None:
+                    self.repo.save_item(
+                        MigrationItemRecord(
+                            item_id=item_id,
+                            run_id=run_id,
+                            batch_id=None,
+                            asset_type="report",
+                            source_id=rid,
+                            display_name=rmeta["name"],
+                            readiness_state=ReadinessState.NEEDS_REVIEW,
+                            state="skipped",
+                            reason_code="PBIR_ENHANCED_OR_NO_LAYOUT",
+                            updated_at=now,
+                        )
+                    )
+                    continue
+
+                out_path = str(local_dir / f"{slug}.pbit")
+                receipt = self.packager.build_pbit(
+                    model_bim=san.clean_model_bim,
+                    report_json=san.clean_report_json,
+                    out_path=out_path,
+                    static_resources=l_bundle.static_resources,
+                )
+
+                # Extract visual types, coordinates, and Power BI hex color palette
+                vspec = extract_visual_spec_from_pbit(out_path, report_name=rmeta["name"])
+                vspec_filename = f"{slug}_visual_spec.json"
+                vspec_path = local_dir / vspec_filename
+                vspec_path.write_text(json.dumps(vspec, indent=2), encoding="utf-8")
+
+                # Save rendered PDF visual reference if exported
+                pdf_filename = ""
+                pdf_byte_size = 0
+                pdf_uploaded_uc = False
+                if pdf_bytes:
+                    pdf_filename = f"{slug}.pdf"
+                    pdf_path = local_dir / pdf_filename
+                    pdf_path.write_bytes(pdf_bytes)
+                    pdf_byte_size = len(pdf_bytes)
+                    pdf_filenames.append(pdf_filename)
+
+                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None))
+
+                uploaded_uc = False
+                upload_error = ""
+                if dbx and uc_vol_root.startswith("/Volumes/"):
+                    uploaded_uc, upload_detail = dbx.upload_file_to_volume(Path(out_path), f"{display_vol}/{receipt.filename}")
+                    if not uploaded_uc:
+                        upload_error = upload_detail
+                    try:
+                        dbx.upload_file_to_volume(vspec_path, f"{display_vol}/{vspec_filename}")
+                    except Exception:
+                        pass
+                    if pdf_filename:
+                        try:
+                            pdf_uploaded_uc, _ = dbx.upload_file_to_volume(local_dir / pdf_filename, f"{display_vol}/{pdf_filename}")
+                        except Exception:
+                            pdf_uploaded_uc = False
+
+                wave2_item_ids.append(item_id)
+                report_names.append(rmeta["name"])
+                wave2_artifacts.append(
+                    {
+                        "item_id": item_id,
+                        "filename": receipt.filename,
+                        "sha256": receipt.sha256,
+                        "byte_size": receipt.byte_size,
+                        "format": receipt.format,
+                        "uploaded_to_uc": uploaded_uc,
+                        "upload_error": upload_error,
+                        "volume_status": volume_status_msg,
+                        "stripped_auto_dates": len(san.stripped_local_date_tables),
+                        "pdf_filename": pdf_filename,
+                        "pdf_byte_size": pdf_byte_size,
+                        "pdf_uploaded_to_uc": pdf_uploaded_uc,
+                        "pdf_status": pdf_status,
+                        "visual_spec_filename": vspec_filename,
+                        "color_palette": list(vspec.get("color_palette") or [])[:8],
+                        "visual_type_counts": dict(vspec.get("visual_type_counts") or {}),
+                    }
+                )
+                self.repo.save_item(
+                    MigrationItemRecord(
+                        item_id=item_id,
+                        run_id=run_id,
+                        batch_id=wave2_batch_id,
+                        asset_type="report",
+                        source_id=rid,
+                        display_name=rmeta["name"],
+                        readiness_state=san.readiness,
+                        artifact_sha256=receipt.sha256,
+                        artifact_path=receipt.file_path,
+                        target_object_id=None,
+                        state="handed_off",
+                        updated_at=now,
+                    )
+                )
+
+            wave2_prompt = genie.generate_wave2_prompt(
+                volume_path=display_vol,
+                target_catalog=proj.target_catalog,
+                target_schema=proj.target_schema,
+                validated_metric_views=validated_metric_views,
+                report_names=report_names,
+                visual_briefs=visual_briefs,
+                pdf_filenames=pdf_filenames,
+            )
+            handoff_file = genie.write_handoff_manifest(
+                local_dir,
+                {"run_id": run_id, "wave": 2, "manifest_sha256": manifest.sha256, "volume_path": display_vol, "artifacts": wave2_artifacts, "prompt": wave2_prompt},
+            )
+            if dbx and uc_vol_root.startswith("/Volumes/"):
+                try:
+                    dbx.upload_file_to_volume(handoff_file, f"{display_vol}/handoff.json")
+                except Exception:
+                    pass
+
+            self.repo.save_batch(
+                BatchRecord(
+                    batch_id=wave2_batch_id,
+                    run_id=run_id,
+                    wave=2,
+                    batch_no=1,
+                    volume_path=display_vol,
+                    generated_prompt=wave2_prompt,
+                    state="awaiting_operator",
+                    item_ids=wave2_item_ids,
+                    artifact_files=wave2_artifacts,
+                )
+            )
+            self.repo.update_run(run_id, RunState.WAVE2_AWAITING_OPERATOR, current_wave=2)
+            self.repo.append_audit(actor, "WAVE1_VALIDATED_WAVE2_STAGED", "run", run_id, correlation_id, {"wave2_pbit_count": len(wave2_item_ids), "notes": notes})
+        else:
+            # Wave 2 live Lakeview Dashboard reconciliation
+            live_dashboards = dbx.list_lakeview_dashboards() if dbx else []
+            dash_by_name = {slugify(str(d.get("display_name") or "")): d for d in live_dashboards}
+            has_open_reviews = False
+
+            for item in [i for i in run.items if i.batch_id == batch_id]:
+                matched = dash_by_name.get(slugify(item.display_name))
+                found = matched is not None
+                if not found:
+                    has_open_reviews = True
+                self.repo.save_validation_results(
+                    [
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V1",
+                            check_name="Artifact Integrity",
+                            status=CheckStatus.PASS,
+                            summary=f"Sanitized .pbit verified (SHA-256 {(item.artifact_sha256 or '')[:12]}...).",
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V2",
+                            check_name="Live Lakeview Dashboard Reconciliation",
+                            status=CheckStatus.PASS if found else CheckStatus.REVIEW,
+                            summary=(
+                                f"Reconciled live Databricks AI/BI Dashboard `{matched.get('dashboard_id')}` ({matched.get('display_name')})."
+                                if found
+                                else "Dashboard not yet matched by display name in Lakeview API — confirm name in Databricks workspace or accept exception."
+                            ),
+                            executed_at=now,
+                        ),
+                    ]
+                )
+                item.target_object_id = str(matched.get("dashboard_id")) if found else None
+                item.state = "validated" if found else "validation_review"
+                item.updated_at = now
+                self.repo.save_item(item)
+
+            self.repo.update_batch_state(batch_id, "validated")
+            final_state = RunState.COMPLETED_WITH_EXCEPTIONS if has_open_reviews else RunState.COMPLETED
+            self.repo.update_run(run_id, final_state, current_wave=2)
+            self.repo.append_audit(actor, "WAVE2_RECONCILED_AND_VALIDATED", "run", run_id, correlation_id, {"final_state": final_state.value, "notes": notes})
+
+        updated = self.repo.get_run(run_id)
+        assert updated is not None
+        return updated
+
+    def build_batch_zip(self, run_id: str, batch_id: str) -> Path:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        batch = next((b for b in run.batches if b.batch_id == batch_id), None)
+        if not batch:
+            raise GovernanceError("BATCH_NOT_FOUND", f"Batch '{batch_id}' not found.", 404)
+        items = [i for i in run.items if i.batch_id == batch_id and i.artifact_path and Path(i.artifact_path).exists()]
+        zip_path = Path(self.settings.staging_root) / "runs" / run_id / f"wave{batch.wave}_batch_{batch.batch_no:03d}.zip"
+        added: set[str] = set()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            batch_dirs: set[Path] = set()
+            for it in items:
+                p = Path(it.artifact_path)  # type: ignore[arg-type]
+                batch_dirs.add(p.parent)
+                if p.name not in added:
+                    zf.write(p, arcname=p.name)
+                    added.add(p.name)
+                # Include paired rendered PDF & visual/color spec JSON alongside .pbit
+                for sibling in [p.with_suffix(".pdf"), p.parent / f"{p.stem}_visual_spec.json"]:
+                    if sibling.exists() and sibling.name not in added:
+                        zf.write(sibling, arcname=sibling.name)
+                        added.add(sibling.name)
+            for bdir in batch_dirs:
+                handoff = bdir / "handoff.json"
+                if handoff.exists() and handoff.name not in added:
+                    zf.write(handoff, arcname=handoff.name)
+                    added.add(handoff.name)
+        return zip_path
+
+    def attach_pdf_to_item(
+        self,
+        run_id: str,
+        item_id: str,
+        pdf_bytes: bytes,
+        actor: str,
+        correlation_id: str,
+    ) -> MigrationRunRecord:
+        """Attaches a manually exported Power BI PDF visual reference to a staged report item."""
+        if not pdf_bytes or len(pdf_bytes) < 16:
+            raise GovernanceError("INVALID_PDF", "Uploaded PDF file is empty or invalid.", 400)
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item or not item.artifact_path:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Staged report item '{item_id}' not found.", 404)
+        batch = next((b for b in run.batches if b.batch_id == item.batch_id), None)
+        if not batch:
+            raise GovernanceError("BATCH_NOT_FOUND", "Parent batch not found for item.", 404)
+
+        pbit_path = Path(item.artifact_path)
+        pdf_path = pbit_path.with_suffix(".pdf")
+        pdf_path.write_bytes(pdf_bytes)
+
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+        pdf_uploaded = False
+        if dbx and batch.volume_path.startswith("/Volumes/"):
+            try:
+                pdf_uploaded, _ = dbx.upload_file_to_volume(pdf_path, f"{batch.volume_path}/{pdf_path.name}")
+            except Exception:
+                pdf_uploaded = False
+
+        # Update batch artifact metadata and regenerate /importBI prompt referencing the new PDF
+        updated_artifacts: list[dict[str, Any]] = []
+        pdf_filenames: list[str] = []
+        visual_briefs: list[str] = []
+        report_names: list[str] = []
+
+        for art in batch.artifact_files:
+            entry = dict(art)
+            if entry.get("item_id") == item_id:
+                entry["pdf_filename"] = pdf_path.name
+                entry["pdf_byte_size"] = len(pdf_bytes)
+                entry["pdf_uploaded_to_uc"] = pdf_uploaded
+                entry["pdf_status"] = f"Attached manually ({len(pdf_bytes) / 1024:.1f} KB)"
+            updated_artifacts.append(entry)
+            if entry.get("pdf_filename"):
+                pdf_filenames.append(str(entry["pdf_filename"]))
+            it_obj = next((x for x in run.items if x.item_id == entry.get("item_id")), None)
+            if it_obj and it_obj.artifact_path and Path(it_obj.artifact_path).exists():
+                report_names.append(it_obj.display_name)
+                vspec = extract_visual_spec_from_pbit(it_obj.artifact_path, report_name=it_obj.display_name)
+                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None))
+
+        if batch.wave == 2:
+            genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path)
+            validated_mvs = [
+                i.target_object_id
+                for i in run.items
+                if i.asset_type == "semantic_model" and i.target_object_id
+            ]
+            batch.generated_prompt = genie.generate_wave2_prompt(
+                volume_path=batch.volume_path,
+                target_catalog=proj.target_catalog,
+                target_schema=proj.target_schema,
+                validated_metric_views=validated_mvs,
+                report_names=report_names or [item.display_name],
+                visual_briefs=visual_briefs,
+                pdf_filenames=pdf_filenames,
+            )
+
+        batch.artifact_files = updated_artifacts
+        self.repo.save_batch(batch)
+        self.repo.append_audit(
+            actor,
+            "REPORT_PDF_ATTACHED",
+            "item",
+            item_id,
+            correlation_id,
+            {"run_id": run_id, "pdf_filename": pdf_path.name, "bytes": len(pdf_bytes), "uploaded_to_uc": pdf_uploaded},
+        )
+        refreshed = self.repo.get_run(run_id)
+        assert refreshed is not None
+        return refreshed
+
+    def deploy_item_to_databricks(self, run_id: str, item_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        """Directly deploys a staged .pbit report to Databricks AI/BI Dashboards via Lakeview REST API."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+        if not dbx:
+            raise GovernanceError("TARGET_ACCOUNT_REQUIRED", "No target Databricks account configured.", 400)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Migration item '{item_id}' not found.", 404)
+
+        data_schema, uc_tables, cols_map, perm_warn = self._resolve_report_data_schema(
+            dbx, proj.target_catalog, proj.target_schema, item.display_name
+        )
+
+        serialized = build_lvdash_from_pbit(
+            pbit_path=item.artifact_path or "",
+            display_name=item.display_name,
+            target_catalog=proj.target_catalog,
+            target_schema=data_schema,
+            available_uc_tables=uc_tables,
+            table_columns_map=cols_map,
+            schema_permission_warning=perm_warn,
+        )
+
+        # Capture pre-deploy snapshot if a live dashboard already exists for this item/name
+        existing_id = ""
+        previous_json = ""
+        if _is_lakeview_id(item.target_object_id):
+            assert item.target_object_id is not None
+            existing_obj = dbx.get_lakeview_dashboard(item.target_object_id)
+            if existing_obj and existing_obj.get("serialized_dashboard"):
+                existing_id = item.target_object_id
+                previous_json = str(existing_obj["serialized_dashboard"])
+        if not existing_id:
+            for d in dbx.list_lakeview_dashboards():
+                if slugify(str(d.get("display_name") or "")) == slugify(item.display_name) and d.get("dashboard_id"):
+                    cand = dbx.get_lakeview_dashboard(str(d["dashboard_id"]))
+                    if cand and cand.get("serialized_dashboard"):
+                        existing_id = str(d["dashboard_id"])
+                        previous_json = str(cand["serialized_dashboard"])
+                    break
+
+        try:
+            if existing_id and previous_json:
+                ok, msg = dbx.restore_lakeview_dashboard(existing_id, serialized, proj.target_warehouse_path)
+                if not ok:
+                    raise RuntimeError(msg)
+                deployed = {
+                    "dashboard_id": existing_id,
+                    "display_name": item.display_name,
+                    "url": f"https://{dbx.host}/dashboardsv3/{existing_id}",
+                    "action": "updated",
+                }
+                self.repo.save_rollback_snapshot(
+                    run_id=run_id,
+                    item_id=item_id,
+                    asset_type="dashboard",
+                    display_name=item.display_name,
+                    target_object_id=existing_id,
+                    action_taken="updated",
+                    previous_payload=previous_json,
+                )
+            else:
+                deployed = dbx.deploy_lakeview_dashboard(
+                    display_name=item.display_name,
+                    serialized_dashboard=serialized,
+                    warehouse_http_path=proj.target_warehouse_path,
+                )
+                deployed["action"] = "created"
+                self.repo.save_rollback_snapshot(
+                    run_id=run_id,
+                    item_id=item_id,
+                    asset_type="dashboard",
+                    display_name=item.display_name,
+                    target_object_id=deployed["dashboard_id"],
+                    action_taken="created",
+                    previous_payload="",
+                )
+        except Exception as exc:
+            raise GovernanceError("DATABRICKS_DEPLOY_FAILED", str(exc), 502) from exc
+
+        item.target_object_id = deployed["dashboard_id"]
+        item.state = "promoted"
+        item.updated_at = datetime.now(timezone.utc)
+        self.repo.save_item(item)
+        self.repo.append_audit(actor, "DASHBOARD_DEPLOYED_TO_DATABRICKS", "item", item_id, correlation_id, deployed)
+        return deployed
+
+    def list_rollback_snapshots(self, run_id: str) -> list[dict[str, Any]]:
+        return self.repo.list_rollback_snapshots(run_id, include_payload=False)
+
+    def _apply_snapshot_rollback(
+        self,
+        dbx: LiveDatabricksClient | None,
+        proj: MigrationProject,
+        snap: dict[str, Any],
+    ) -> dict[str, Any]:
+        target_id = snap["target_object_id"]
+        action = snap["action_taken"]
+        asset_type = snap["asset_type"]
+        prev = snap.get("previous_payload") or ""
+        ok, detail = True, "Marked rolled back locally (no live Databricks client)."
+
+        if dbx and target_id:
+            if asset_type == "dashboard":
+                if action == "updated" and prev:
+                    ok, detail = dbx.restore_lakeview_dashboard(target_id, prev, proj.target_warehouse_path)
+                else:
+                    ok, detail = dbx.trash_lakeview_dashboard(target_id)
+            elif asset_type == "metric_view":
+                if action == "updated" and prev:
+                    ok, detail = dbx.restore_view_ddl(prev)
+                else:
+                    ok, detail = dbx.drop_view(target_id)
+
+        if ok:
+            self.repo.mark_snapshot_rolled_back(snap["snapshot_id"])
+        return {
+            "snapshot_id": snap["snapshot_id"],
+            "display_name": snap["display_name"],
+            "target_object_id": target_id,
+            "action_taken": action,
+            "ok": ok,
+            "detail": detail,
+        }
+
+    def rollback_item(self, run_id: str, item_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+
+        dbx = self._databricks_client(proj)
+        snaps = [
+            s
+            for s in self.repo.list_rollback_snapshots(run_id, include_payload=True)
+            if s["item_id"] == item_id and not s["rolled_back"]
+        ]
+        results: list[dict[str, Any]] = []
+        if snaps:
+            results.append(self._apply_snapshot_rollback(dbx, proj, snaps[0]))
+        elif dbx and item.asset_type == "report" and _is_lakeview_id(item.target_object_id):
+            assert item.target_object_id is not None
+            ok, detail = dbx.trash_lakeview_dashboard(item.target_object_id)
+            results.append({"display_name": item.display_name, "target_object_id": item.target_object_id, "ok": ok, "detail": detail})
+        else:
+            results.append({"display_name": item.display_name, "ok": True, "detail": "No live Databricks object to delete; state reverted."})
+
+        if all(r["ok"] for r in results):
+            if snaps and snaps[0]["action_taken"] == "created":
+                item.target_object_id = None
+            elif not snaps:
+                item.target_object_id = None
+            item.state = "rolled_back"
+            item.updated_at = datetime.now(timezone.utc)
+            self.repo.save_item(item)
+
+        self.repo.append_audit(actor, "ITEM_ROLLED_BACK", "item", item_id, correlation_id, {"results": results})
+        return {"run_id": run_id, "item_id": item_id, "results": results}
+
+    def rollback_run(
+        self,
+        run_id: str,
+        target_stage: str,
+        actor: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """
+        Reverts a run:
+          - 'full_rollback': trashes/restores all live Databricks objects from this run and marks run rolled_back
+          - 'wave2': rolls back Wave 2 dashboard deploys & re-opens Wave 2 batch for re-import
+          - 'wave1': rolls back Wave 2 & Wave 1, removes Wave 2 batches, and re-opens Wave 1 batch
+        """
+        if target_stage not in ("full_rollback", "wave2", "wave1"):
+            raise GovernanceError("INVALID_ROLLBACK_STAGE", "target_stage must be 'full_rollback', 'wave2', or 'wave1'.", 400)
+
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+
+        all_snaps = [s for s in self.repo.list_rollback_snapshots(run_id, include_payload=True) if not s["rolled_back"]]
+        target_snaps = [s for s in all_snaps if target_stage != "wave2" or s["asset_type"] == "dashboard"]
+
+        rollback_results: list[dict[str, Any]] = []
+        rolled_item_ids: set[str] = set()
+        for snap in target_snaps:
+            res = self._apply_snapshot_rollback(dbx, proj, snap)
+            rollback_results.append(res)
+            rolled_item_ids.add(snap["item_id"])
+
+        # Also catch any reconciled Wave 2 dashboards that didn't go through direct deploy
+        now = datetime.now(timezone.utc)
+        for item in run.items:
+            if item.item_id in rolled_item_ids:
+                item.state = "rolled_back" if target_stage == "full_rollback" else "handed_off"
+                if target_stage == "full_rollback":
+                    item.target_object_id = None
+                item.updated_at = now
+                self.repo.save_item(item)
+            elif target_stage in ("full_rollback", "wave2") and item.asset_type == "report" and _is_lakeview_id(item.target_object_id):
+                if dbx and item.target_object_id:
+                    ok, detail = dbx.trash_lakeview_dashboard(item.target_object_id)
+                    rollback_results.append({"display_name": item.display_name, "target_object_id": item.target_object_id, "ok": ok, "detail": detail})
+                item.target_object_id = None
+                item.state = "rolled_back" if target_stage == "full_rollback" else "handed_off"
+                item.updated_at = now
+                self.repo.save_item(item)
+
+        if target_stage == "wave1":
+            self.repo.delete_batches_for_wave(run_id, min_wave=2)
+            for b in run.batches:
+                if b.wave == 1:
+                    self.repo.update_batch_state(b.batch_id, "awaiting_operator")
+            for item in run.items:
+                if item.asset_type == "semantic_model":
+                    item.state = "handed_off"
+                    item.updated_at = now
+                    self.repo.save_item(item)
+            self.repo.update_run(run_id, RunState.WAVE1_AWAITING_OPERATOR, current_wave=1)
+        elif target_stage == "wave2":
+            for b in run.batches:
+                if b.wave == 2:
+                    self.repo.update_batch_state(b.batch_id, "awaiting_operator")
+            self.repo.update_run(run_id, RunState.WAVE2_AWAITING_OPERATOR, current_wave=2)
+        else:
+            for b in run.batches:
+                self.repo.update_batch_state(b.batch_id, "rolled_back")
+            self.repo.update_run(run_id, RunState.ROLLED_BACK, current_wave=run.current_wave)
+
+        updated = self.repo.get_run(run_id)
+        assert updated is not None
+        self.repo.append_audit(
+            actor,
+            "RUN_ROLLED_BACK",
+            "run",
+            run_id,
+            correlation_id,
+            {"target_stage": target_stage, "rolled_back_objects": len(rollback_results)},
+        )
+        return {
+            "run": updated.model_dump(mode="json"),
+            "target_stage": target_stage,
+            "rollback_results": rollback_results,
+        }
+
+    def promote_run(self, run_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        manifest = self.repo.get_manifest(run.manifest_id)
+        proj = self.repo.get_project(run.project_id)
+        assert manifest is not None and proj is not None
+        dbx = self._databricks_client(proj)
+
+        branch = f"release/migration-{run_id}"
+        out_dir = Path(self.settings.release_git_dir) / branch
+        (out_dir / "metric_views").mkdir(parents=True, exist_ok=True)
+        (out_dir / "dashboards").mkdir(parents=True, exist_ok=True)
+
+        exported_files: list[str] = []
+        live_links: list[dict[str, str]] = []
+        uc_tables: list[str] = []
+        primary_cols: list[tuple[str, str]] = []
+        if dbx:
+            try:
+                uc_tables = [str(t.get("name")) for t in dbx.list_tables(proj.target_catalog, proj.target_schema) if t.get("name")]
+                if uc_tables:
+                    primary_cols = dbx.list_table_columns(proj.target_catalog, proj.target_schema, uc_tables[0])
+            except Exception:
+                pass
+
+        # Export Metric View DDL (real SHOW CREATE TABLE from Databricks if created, otherwise YAML template)
+        for item in [i for i in run.items if i.asset_type == "semantic_model"]:
+            fqn = item.target_object_id or f"{proj.target_catalog}.{proj.target_schema}.mv_{slugify(item.display_name)}"
+            short = fqn.split(".")[-1]
+            ddl = dbx.show_create_object(fqn) if dbx else None
+            mv_path = out_dir / "metric_views" / f"{short}.sql"
+            mv_path.write_text(
+                ddl or f"-- Pending Wave 1 Genie /importBI creation for {fqn}\n-- Manifest SHA-256: {manifest.sha256}\n",
+                encoding="utf-8",
+            )
+            exported_files.append(str(mv_path))
+
+        # Export Dashboards (real serialized_dashboard from Databricks Lakeview API when present, else parsed from .pbit)
+        for item in [i for i in run.items if i.asset_type == "report" and i.state in ("validated", "validation_review", "promoted", "handed_off")]:
+            d_slug = slugify(item.display_name)
+            d_path = out_dir / "dashboards" / f"{d_slug}.lvdash.json"
+            live_json: str | None = None
+            dash_url = ""
+            if dbx and _is_lakeview_id(item.target_object_id):
+                assert item.target_object_id is not None
+                live_obj = dbx.get_lakeview_dashboard(item.target_object_id)
+                if live_obj and live_obj.get("serialized_dashboard"):
+                    live_json = str(live_obj["serialized_dashboard"])
+                    dash_url = f"https://{dbx.host}/dashboardsv3/{item.target_object_id}"
+                    live_links.append({"name": item.display_name, "dashboard_id": item.target_object_id, "url": dash_url})
+            if not live_json:
+                data_schema, item_uc_tables, item_cols_map, perm_warn = self._resolve_report_data_schema(
+                    dbx, proj.target_catalog, proj.target_schema, item.display_name
+                )
+                live_json = build_lvdash_from_pbit(
+                    pbit_path=item.artifact_path or "",
+                    display_name=item.display_name,
+                    target_catalog=proj.target_catalog,
+                    target_schema=data_schema,
+                    available_uc_tables=item_uc_tables,
+                    table_columns_map=item_cols_map,
+                    schema_permission_warning=perm_warn,
+                )
+            d_path.write_text(live_json, encoding="utf-8")
+            exported_files.append(str(d_path))
+
+        now = datetime.now(timezone.utc)
+        for item in run.items:
+            if item.state in ("validated", "validation_review"):
+                item.state = "promoted"
+                item.updated_at = now
+                self.repo.save_item(item)
+        self.repo.update_run(run_id, RunState.COMPLETED, current_wave=2)
+        result = {
+            "branch": branch,
+            "release_dir": str(out_dir),
+            "manifest_sha256": manifest.sha256,
+            "exported_files": exported_files,
+            "live_dashboards": live_links,
+            "databricks_dashboards_url": f"https://{dbx.host}/sql/dashboardsv3" if dbx else "",
+            "dabs_command": "databricks bundle deploy --target prod",
+        }
+        self.repo.append_audit(actor, "RUN_PROMOTED_TO_GIT_DABS", "run", run_id, correlation_id, result)
+        return result

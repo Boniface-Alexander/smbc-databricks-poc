@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from migration_factory.models import TableMappingRule
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
+
+
+class TwoWaveGenieEngine:
+    """
+    Orchestrates the Two-Wave Genie Code /importBI workflow:
+      - Wave 1: Deduplicated semantic models (.tmdl.zip) -> UC Metric Views
+      - Wave 2: Sanitized reports (.pbit) -> AI/BI Dashboards reusing Wave 1 Metric Views
+    """
+
+    def __init__(self, staging_root: str, uc_volume_display_root: str | None = None) -> None:
+        self.staging_root = Path(staging_root)
+        self.uc_volume_display_root = uc_volume_display_root or "/Volumes/semabridge_dev/migration_factory/staging"
+
+    def wave_volume_paths(self, run_id: str, wave: int, batch_no: int) -> tuple[Path, str]:
+        subdir = "wave1_models" if wave == 1 else "wave2_reports"
+        rel = f"runs/{run_id}/{subdir}/batch_{batch_no:03d}"
+        local_dir = self.staging_root / rel
+        local_dir.mkdir(parents=True, exist_ok=True)
+        display_path = f"{self.uc_volume_display_root.rstrip('/')}/{rel}"
+        return local_dir, display_path
+
+    def generate_wave1_prompt(
+        self,
+        volume_path: str,
+        target_catalog: str,
+        target_schema: str,
+        dim_date_table: str,
+        mappings: list[TableMappingRule],
+        model_names: list[str],
+    ) -> str:
+        mapping_lines = "\n".join(
+            f"  - {m.pbi_table} -> {m.uc_catalog}.{m.uc_schema}.{m.uc_table}"
+            + (
+                f" (renames: {', '.join(f'{k}->{v}' for k, v in m.column_renames.items())})"
+                if m.column_renames
+                else ""
+            )
+            for m in mappings
+        )
+        models_csv = ", ".join(model_names)
+        return (
+            f"/importBI @{volume_path}/\n\n"
+            f"Wave 1 — Semantic Layer Migration (Models: {models_csv})\n"
+            f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
+            f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
+            f"Rules:\n"
+            f"1. Create governed Unity Catalog Metric Views ONLY (no dashboards in Wave 1).\n"
+            f"2. Bind all date/time-intelligence relationships to `{dim_date_table}`.\n"
+            f"3. Prefix each Metric View with `mv_` followed by the model slug.\n"
+            f"4. Report any DAX measures that could not be translated cleanly."
+        )
+
+    def generate_wave2_prompt(
+        self,
+        volume_path: str,
+        target_catalog: str,
+        target_schema: str,
+        validated_metric_views: list[str],
+        report_names: list[str],
+        visual_briefs: list[str] | None = None,
+        pdf_filenames: list[str] | None = None,
+    ) -> str:
+        mv_lines = "\n".join(f"  - {mv}" for mv in validated_metric_views)
+        visual_section = ""
+        if visual_briefs:
+            visual_section = "\nVisual Fidelity, Chart Types & Power BI Color Palette:\n" + "\n".join(visual_briefs) + "\n"
+        pdf_rule = (
+            f"3. Match exact chart types, page layout, and hex colors from the paired PDF reference(s): {', '.join(pdf_filenames)} and `*_visual_spec.json`.\n"
+            if pdf_filenames
+            else "3. Match exact chart types, page layout, and Power BI hex colors specified in `*_visual_spec.json` and above.\n"
+        )
+        return (
+            f"/importBI @{volume_path}/\n\n"
+            f"Wave 2 — AI/BI Dashboard Migration ({len(report_names)} sanitized .pbit files)\n"
+            f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
+            f"STRICT RULE — Reuse these validated Wave 1 Metric Views (DO NOT create duplicate metric views):\n"
+            f"{mv_lines or '  - (Reuse existing Metric Views in target schema)'}\n"
+            f"{visual_section}"
+            f"Rules:\n"
+            f"1. Name each AI/BI Dashboard cleanly matching its `.pbit` report slug.\n"
+            f"2. Preserve all page tabs, slicers, and cross-filter bindings from Report/Layout.\n"
+            f"{pdf_rule}"
+            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
+            f"5. Document any unsupported visual or filter gap in the batch summary."
+        )
+
+    def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:
+        handoff_path = local_dir / "handoff.json"
+        handoff_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return handoff_path
+

@@ -1,0 +1,997 @@
+"""
+Power BI (.pbit) -> Databricks AI/BI Dashboard (.lvdash.json) Visual & Chart Compiler.
+
+Parses:
+  1. DataModelSchema (TMSL): tables, columns, multi-hop star/snowflake relationships, and DAX measures
+  2. Report/Layout (PBIR-Legacy): visible pages, visual types, projections (Category/Series/Y),
+     visual-level filters, grid coordinates (x, y, width, height), titles, and Power BI theme colors
+
+Compiles native Databricks Lakeview widgets preserving Power BI layout, chart types & colors:
+  - card / kpi / gauge                        -> Lakeview counter (v2)
+  - barChart / clusteredBarChart / stackedBar -> Lakeview horizontal bar (v3)
+  - clusteredColumn / stackedColumn / combo   -> Lakeview vertical bar (v3, grouped/colored by Series)
+  - lineChart / areaChart                     -> Lakeview line / area (v3)
+  - pieChart / donutChart / treemap           -> Lakeview pie (v3)
+  - tableEx / pivotTable                      -> Lakeview table (v1, with allowHTMLByDefault & encodings)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+import zipfile
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
+
+
+def _safe_id(s: str, fallback: str = "id") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_]+", "_", s.strip()).strip("_").lower()
+    return clean or fallback
+
+
+def _camel_to_snake(name: str) -> str:
+    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    return re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+
+
+def _norm_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _match_uc_table(pbi_table: str, uc_tables: list[str]) -> str:
+    """Maps Power BI table names (e.g. 'SalesFact') to Databricks UC table names (e.g. 'sales_fact')."""
+    if not uc_tables:
+        return _camel_to_snake(pbi_table)
+    by_exact = {t.lower(): t for t in uc_tables}
+    if pbi_table.lower() in by_exact:
+        return by_exact[pbi_table.lower()]
+    snake = _camel_to_snake(pbi_table)
+    if snake in by_exact:
+        return by_exact[snake]
+    by_norm = {_norm_key(t): t for t in uc_tables}
+    if _norm_key(pbi_table) in by_norm:
+        return by_norm[_norm_key(pbi_table)]
+    return snake
+
+
+def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]] | None) -> tuple[str, str]:
+    if not uc_cols:
+        return pbi_col, "string"
+    by_exact = {c.lower(): (c, t) for c, t in uc_cols}
+    if pbi_col.lower() in by_exact:
+        return by_exact[pbi_col.lower()]
+    snake = _camel_to_snake(pbi_col)
+    if snake in by_exact:
+        return by_exact[snake]
+    by_norm = {_norm_key(c): (c, t) for c, t in uc_cols}
+    if _norm_key(pbi_col) in by_norm:
+        return by_norm[_norm_key(pbi_col)]
+    return pbi_col, "string"
+
+
+def _resolve_dax_expression(
+    dax_expr: str,
+    measures_by_name: dict[str, tuple[str, str]],
+    connected_tables: set[str] | None = None,
+    depth: int = 0,
+) -> tuple[str, str | None]:
+    """
+    Recursively expands DAX measure references (e.g. `CALCULATE([Total Units])` -> `SUM([Units])`
+    or `KPI[KPI01]` referencing `[Total Category Volume]`) and returns `(expanded_expr, inferred_fact_entity)`.
+    """
+    expr = dax_expr.strip()
+    if depth >= 4 or not expr:
+        return expr, None
+
+    # First check if a referenced measure belongs to a connected fact table (handles helper-table IF(SUM(KPI[KPI])=3, [Total Category Volume]))
+    for m_ref in re.findall(r"\[([^\]]+)\]", expr):
+        hit = measures_by_name.get(m_ref.strip().lower())
+        if hit:
+            sub_ent, sub_expr = hit
+            if not connected_tables or sub_ent in connected_tables:
+                resolved, deep_ent = _resolve_dax_expression(sub_expr, measures_by_name, connected_tables, depth + 1)
+                if re.search(r"\b(SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(", resolved, re.IGNORECASE):
+                    return resolved, (deep_ent or sub_ent)
+
+    # Direct column aggregation present
+    if re.search(r"\b(SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(", expr, re.IGNORECASE):
+        m_tbl = re.search(r"(?:SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(\s*'?([A-Za-z0-9_ ]+)'?\[", expr, re.IGNORECASE)
+        return expr, (m_tbl.group(1).strip() if m_tbl else None)
+
+    return expr, None
+
+
+def _dax_to_sql_agg(
+    dax_expr: str,
+    alias: str,
+    table_cols: list[tuple[str, str]] | None,
+    measures_by_name: dict[str, tuple[str, str]] | None = None,
+    connected_tables: set[str] | None = None,
+) -> tuple[str, str]:
+    """Translates DAX aggregation measures (including nested measure refs) into Databricks SQL."""
+    expanded, _ = _resolve_dax_expression(dax_expr, measures_by_name or {}, connected_tables)
+    expr = expanded.strip()
+    patterns: list[tuple[str, str]] = [
+        (r"SUM\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "SUM"),
+        (r"AVERAGE\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "AVG"),
+        (r"DISTINCTCOUNT\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "COUNT_DISTINCT"),
+        (r"COUNTA?\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "COUNT"),
+        (r"MIN\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "MIN"),
+        (r"MAX\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "MAX"),
+    ]
+    for pat, fn in patterns:
+        m = re.search(pat, expr, re.IGNORECASE)
+        if m:
+            raw_col = m.group(2).strip()
+            col_name, _ = _match_uc_col(raw_col, table_cols)
+            if fn == "COUNT_DISTINCT":
+                return f"COUNT(DISTINCT {alias}.`{col_name}`)", col_name
+            return f"{fn}({alias}.`{col_name}`)", col_name
+    # Fallback: sum first non-ID numeric measure column
+    if table_cols:
+        num = next(
+            (c for c, t in table_cols if t in ("double", "integer") and not c.lower().endswith(("id", "key", "zip", "year"))),
+            None,
+        ) or next((c for c, t in table_cols if t in ("double", "integer")), None)
+        if num:
+            return f"SUM({alias}.`{num}`)", num
+    return "COUNT(*)", "row_count"
+
+
+def _table_column_spec(col_name: str, order: int, col_type: str = "string") -> dict[str, Any]:
+    is_num = col_type in ("integer", "float", "double", "quantitative")
+    return {
+        "fieldName": col_name,
+        "booleanValues": ["false", "true"],
+        "imageUrlTemplate": "{{ @ }}",
+        "imageTitleTemplate": "{{ @ }}",
+        "imageWidth": "",
+        "imageHeight": "",
+        "linkUrlTemplate": "{{ @ }}",
+        "linkTextTemplate": "{{ @ }}",
+        "linkTitleTemplate": "{{ @ }}",
+        "linkOpenInNewTab": True,
+        "type": "float" if is_num else "string",
+        "displayAs": "number" if is_num else "string",
+        "visible": True,
+        "order": 100000 + order,
+        "title": col_name,
+        "allowSearch": False,
+        "alignContent": "right" if is_num else "left",
+        "allowHTML": False,
+        "highlightLinks": False,
+        "useMonospaceFont": False,
+        "preserveWhitespace": False,
+        "displayName": col_name,
+    }
+
+
+def _extract_visual_title(sv: dict[str, Any], fallback: str) -> str:
+    try:
+        title_objs = ((sv.get("vcObjects") or {}).get("title")) or []
+        for obj in title_objs:
+            lit = (((obj.get("properties") or {}).get("text") or {}).get("expr") or {}).get("Literal") or {}
+            val = str(lit.get("Value") or "").strip().strip("'\"")
+            if val:
+                return val
+    except Exception:
+        pass
+    return fallback
+
+
+def _extract_select_fields(
+    sv: dict[str, Any],
+) -> tuple[dict[str, str], list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """
+    Returns:
+      - source_map: {alias -> pbi_entity}
+      - columns: [(query_name, entity, column_name), ...]
+      - measures: [(query_name, entity, measure_name), ...]
+    """
+    pq = sv.get("prototypeQuery") or {}
+    source_map = {str(f.get("Name")): str(f.get("Entity")) for f in (pq.get("From") or []) if f.get("Name") and f.get("Entity")}
+    columns: list[tuple[str, str, str]] = []
+    measures: list[tuple[str, str, str]] = []
+
+    for sel in pq.get("Select") or []:
+        qname = str(sel.get("Name") or "")
+        if "Column" in sel:
+            col = sel["Column"]
+            src = (((col.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+            ent = source_map.get(src, src)
+            prop = str(col.get("Property") or "")
+            if ent and prop:
+                columns.append((qname, ent, prop))
+        elif "HierarchyLevel" in sel:
+            hl = sel["HierarchyLevel"]
+            lvl = str(hl.get("Level") or "Date")
+            raw_str = json.dumps(hl)
+            src_m = re.search(r'"Source"\s*:\s*"([^"]+)"', raw_str)
+            prop_m = re.search(r'"Property"\s*:\s*"([^"]+)"', raw_str)
+            ent = source_map.get(src_m.group(1), "") if src_m else ""
+            prop = prop_m.group(1) if prop_m else lvl
+            if ent:
+                columns.append((qname, ent, prop))
+        elif "Measure" in sel:
+            ms = sel["Measure"]
+            src = (((ms.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+            ent = source_map.get(src, src)
+            prop = str(ms.get("Property") or "")
+            if ent and prop:
+                measures.append((qname, ent, prop))
+        elif "Aggregation" in sel:
+            agg = sel["Aggregation"]
+            col = (agg.get("Expression") or {}).get("Column") or {}
+            src = (((col.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+            ent = source_map.get(src, src)
+            prop = str(col.get("Property") or "")
+            if ent and prop:
+                measures.append((qname, ent, prop))
+
+    return source_map, columns, measures
+
+
+def _parse_literal(raw_val: str) -> str | None:
+    """Converts a Power BI filter Literal (e.g. \"1L\", \"'Moderation'\", \"true\") into a SQL literal."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return None
+    if s.startswith("'") and s.endswith("'"):
+        inner = s[1:-1].replace("'", "''")
+        return f"'{inner}'"
+    if re.match(r"^-?\d+[LDMldm]?$", s):
+        return re.sub(r"[LDMldm]$", "", s)
+    if re.match(r"^-?\d+\.\d+[DMdm]?$", s):
+        return re.sub(r"[DMdm]$", "", s)
+    if s.lower() in ("true", "false"):
+        return s.lower()
+    return None
+
+
+def _extract_visual_filters(vc: dict[str, Any]) -> list[tuple[str, str, str, list[str]]]:
+    """
+    Parses simple visual-level Power BI filters (`In` / `Comparison =`) into
+    `[(entity, column, op, [sql_literals...]), ...]`.
+    """
+    out: list[tuple[str, str, str, list[str]]] = []
+    raw_filters = vc.get("filters")
+    if not raw_filters:
+        return out
+    try:
+        flist = json.loads(raw_filters) if isinstance(raw_filters, str) else raw_filters
+    except Exception:
+        return out
+    if not isinstance(flist, list):
+        return out
+
+    for f in flist:
+        if not isinstance(f, dict):
+            continue
+        fnode = f.get("filter") or {}
+        f_from = {str(x.get("Name")): str(x.get("Entity")) for x in (fnode.get("From") or []) if x.get("Name") and x.get("Entity")}
+        for w in fnode.get("Where") or []:
+            cond = (w or {}).get("Condition") or {}
+            if "In" in cond:
+                in_node = cond["In"]
+                exprs = in_node.get("Expressions") or []
+                vals = in_node.get("Values") or []
+                if not exprs or not vals:
+                    continue
+                col_node = (exprs[0] or {}).get("Column") or {}
+                src = (((col_node.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+                ent = f_from.get(src, "")
+                prop = str(col_node.get("Property") or "")
+                sql_vals: list[str] = []
+                for vrow in vals:
+                    if isinstance(vrow, list) and vrow:
+                        lit = (vrow[0] or {}).get("Literal", {}).get("Value")
+                        parsed = _parse_literal(str(lit or ""))
+                        if parsed is not None:
+                            sql_vals.append(parsed)
+                if ent and prop and sql_vals:
+                    out.append((ent, prop, "IN", sql_vals))
+            elif "Comparison" in cond:
+                cmp = cond["Comparison"]
+                if int(cmp.get("ComparisonKind", -1)) != 0:  # 0 == Equals
+                    continue
+                col_node = (cmp.get("Left") or {}).get("Column") or {}
+                src = (((col_node.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+                ent = f_from.get(src, "")
+                prop = str(col_node.get("Property") or "")
+                lit = (cmp.get("Right") or {}).get("Literal", {}).get("Value")
+                parsed = _parse_literal(str(lit or ""))
+                if ent and prop and parsed is not None:
+                    out.append((ent, prop, "=", [parsed]))
+    return out
+
+
+def _build_join_sql(
+    base_entity: str,
+    needed_entities: list[str],
+    relationships: list[dict[str, Any]],
+    catalog: str,
+    schema: str,
+    uc_tables: list[str],
+    table_columns_map: dict[str, list[tuple[str, str]]],
+) -> tuple[str, dict[str, str]]:
+    """
+    Builds a FROM + multi-hop LEFT JOIN SQL clause using BFS shortest-path traversal over
+    DataModelSchema relationships (handles snowflake schemas like SalesFact -> Product -> Category).
+    """
+    aliases: dict[str, str] = {base_entity: "t0"}
+    base_uc = _match_uc_table(base_entity, uc_tables)
+    sql_parts = [f"FROM `{catalog}`.`{schema}`.`{base_uc}` AS t0"]
+
+    # Build undirected adjacency list over active relationships
+    adj: dict[str, list[tuple[str, str, str]]] = {}
+    for r in relationships:
+        ft = str(r.get("fromTable") or "")
+        fc = str(r.get("fromColumn") or "")
+        tt = str(r.get("toTable") or "")
+        tc = str(r.get("toColumn") or "")
+        if not (ft and fc and tt and tc):
+            continue
+        adj.setdefault(ft, []).append((tt, fc, tc))
+        adj.setdefault(tt, []).append((ft, tc, fc))
+
+    def _find_path(target: str) -> list[tuple[str, str, str, str]] | None:
+        """Returns hops [(already_joined_parent, parent_col, next_ent, next_col), ...] from any aliased node to target."""
+        q: deque[tuple[str, list[tuple[str, str, str, str]]]] = deque((ent, []) for ent in aliases)
+        visited: set[str] = set(aliases.keys())
+        while q:
+            cur, path = q.popleft()
+            if cur == target:
+                return path
+            for nxt, cur_col, nxt_col in adj.get(cur, []):
+                if nxt in visited:
+                    continue
+                visited.add(nxt)
+                nxt_path = path + [(cur, cur_col, nxt, nxt_col)]
+                if nxt == target:
+                    return nxt_path
+                q.append((nxt, nxt_path))
+        return None
+
+    for ent in dict.fromkeys(needed_entities):
+        if not ent or ent in aliases:
+            continue
+        path = _find_path(ent)
+        if not path:
+            continue
+        for parent_ent, parent_col, nxt_ent, nxt_col in path:
+            if nxt_ent in aliases:
+                continue
+            al = f"t{len(aliases)}"
+            aliases[nxt_ent] = al
+            nxt_uc = _match_uc_table(nxt_ent, uc_tables)
+            parent_uc = _match_uc_table(parent_ent, uc_tables)
+            left_c, _ = _match_uc_col(nxt_col, table_columns_map.get(nxt_uc))
+            right_c, _ = _match_uc_col(parent_col, table_columns_map.get(parent_uc))
+            sql_parts.append(
+                f"LEFT JOIN `{catalog}`.`{schema}`.`{nxt_uc}` AS {al} "
+                f"ON {al}.`{left_c}` = {aliases[parent_ent]}.`{right_c}`"
+            )
+
+    return "\n".join(sql_parts), aliases
+
+
+def _resolve_projection_col(
+    sv: dict[str, Any],
+    role_names: tuple[str, ...],
+    columns: list[tuple[str, str, str]],
+) -> list[tuple[str, str, str]]:
+    """Matches Power BI projection queryRefs (e.g. Category / Series / Legend) back to Select columns."""
+    projs = sv.get("projections") or {}
+    col_by_qname = {q.lower(): (q, e, c) for q, e, c in columns}
+    col_by_ec = {f"{e}.{c}".lower(): (q, e, c) for q, e, c in columns}
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for role in role_names:
+        for item in projs.get(role) or []:
+            qref = str((item or {}).get("queryRef") or "").strip().lower()
+            hit = col_by_qname.get(qref) or col_by_ec.get(qref)
+            if hit and (hit[1], hit[2]) not in seen:
+                seen.add((hit[1], hit[2]))
+                found.append(hit)
+    return found
+
+
+def build_lvdash_from_pbit(
+    pbit_path: str | Path,
+    display_name: str,
+    target_catalog: str,
+    target_schema: str,
+    available_uc_tables: list[str] | None = None,
+    primary_table_columns: list[tuple[str, str]] | None = None,
+    table_columns_map: dict[str, list[tuple[str, str]]] | None = None,
+    schema_permission_warning: str = "",
+) -> str:
+    """
+    Compiles a full Databricks Lakeview AI/BI Dashboard (.lvdash.json) from a Power BI .pbit file,
+    skipping hidden bookmark layers, preserving Power BI page layout, multi-hop snowflake joins,
+    visual filters, chart types, and Power BI theme colors.
+    """
+    uc_tables = available_uc_tables or []
+    cols_map: dict[str, list[tuple[str, str]]] = dict(table_columns_map or {})
+    if uc_tables and primary_table_columns and uc_tables[0] not in cols_map:
+        cols_map[uc_tables[0]] = primary_table_columns
+
+    relationships: list[dict[str, Any]] = []
+    measures_dax: dict[tuple[str, str], str] = {}
+    measures_by_name: dict[str, tuple[str, str]] = {}
+    pbi_tables_cols: dict[str, list[tuple[str, str]]] = {}
+    pbi_sections: list[dict[str, Any]] = []
+    fact_entity_fallback = ""
+
+    p = Path(pbit_path)
+    if p.exists():
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "DataModelSchema" in zf.namelist():
+                    schema_doc = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                    model_node = schema_doc.get("model") or {}
+                    relationships = [
+                        r
+                        for r in (model_node.get("relationships") or [])
+                        if not str(r.get("toTable", "")).startswith("LocalDateTable_")
+                        and str(r.get("toTable", "")) != "dim_date"
+                    ]
+                    max_measures = -1
+                    for tbl in model_node.get("tables") or []:
+                        tname = str(tbl.get("name") or "")
+                        if not tname or tname.startswith("LocalDateTable_"):
+                            continue
+                        tcols: list[tuple[str, str]] = []
+                        for c in tbl.get("columns") or []:
+                            cname = str(c.get("name") or "")
+                            if not cname or cname.startswith("RowNumber"):
+                                continue
+                            dt = str(c.get("dataType") or "string").lower()
+                            simple = "double" if dt in ("double", "decimal") else "integer" if dt == "int64" else "string"
+                            tcols.append((cname, simple))
+                        pbi_tables_cols[tname] = tcols
+                        uc_t = _match_uc_table(tname, uc_tables)
+                        if uc_t not in cols_map and tcols:
+                            cols_map[uc_t] = tcols
+                        t_measures = tbl.get("measures") or []
+                        if len(t_measures) > max_measures:
+                            max_measures = len(t_measures)
+                            fact_entity_fallback = tname
+                        for m in t_measures:
+                            mname = str(m.get("name") or "")
+                            mexpr = "".join(m.get("expression", [])) if isinstance(m.get("expression"), list) else str(m.get("expression", ""))
+                            if mname:
+                                measures_dax[(tname, mname)] = mexpr
+                                measures_by_name[mname.strip().lower()] = (tname, mexpr)
+                if "Report/Layout" in zf.namelist():
+                    layout_doc = json.loads(zf.read("Report/Layout").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                    pbi_sections = layout_doc.get("sections") or []
+        except Exception:
+            pass
+
+    datasets: list[dict[str, Any]] = []
+    pages_spec: list[dict[str, Any]] = []
+
+    if not pbi_sections:
+        pbi_sections = [{"displayName": "Overview", "visualContainers": []}]
+
+    # Filter out hidden tooltip-only pages if normal pages exist
+    visible_sections = [s for s in pbi_sections if str(s.get("displayName", "")).lower() != "tooltip"]
+    if visible_sections:
+        pbi_sections = visible_sections
+
+    SUPPORTED_BAR_HORIZ = {
+        "barChart",
+        "clusteredBarChart",
+        "stackedBarChart",
+        "hundredPercentStackedBarChart",
+    }
+    SUPPORTED_COL_VERT = {
+        "clusteredColumnChart",
+        "stackedColumnChart",
+        "hundredPercentStackedColumnChart",
+        "lineClusteredColumnComboChart",
+        "lineStackedColumnComboChart",
+    }
+    SUPPORTED_BAR = SUPPORTED_BAR_HORIZ | SUPPORTED_COL_VERT
+    SUPPORTED_LINE = {"lineChart", "areaChart", "stackedAreaChart"}
+    SUPPORTED_PIE = {"pieChart", "donutChart", "treemap"}
+    SUPPORTED_CARD = {"card", "multiRowCard", "kpi", "gauge"}
+    SUPPORTED_TABLE = {"tableEx", "pivotTable"}
+
+    visual_spec = extract_visual_spec_from_pbit(pbit_path, report_name=display_name)
+    color_palette = list(visual_spec.get("color_palette") or [])
+
+    for s_idx, sec in enumerate(pbi_sections[:6]):
+        sec_title = str(sec.get("displayName") or f"Page {s_idx + 1}")
+        page_w = max(float(sec.get("width") or 1280.0), 600.0)
+        visuals = sec.get("visualContainers") or []
+
+        header_lines = [
+            f"## {display_name} — {sec_title}\n",
+            f"Migrated from Power BI → `{target_catalog}.{target_schema}`\n",
+        ]
+        if schema_permission_warning:
+            header_lines.append(f"> **Note:** {schema_permission_warning}\n")
+
+        layout_items: list[dict[str, Any]] = [
+            {
+                "widget": {
+                    "name": f"hdr_{s_idx}",
+                    "multilineTextboxSpec": {"lines": header_lines},
+                },
+                "position": {"x": 0, "y": 0, "width": 6, "height": 2},
+            }
+        ]
+
+        # Classify VISIBLE data visuals on this page (skipping hidden bookmark layers & decorative shapes)
+        cards: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        charts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        tables_v: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        for vc in visuals:
+            try:
+                cfg = json.loads(vc.get("config") or "{}")
+            except Exception:
+                continue
+            sv = cfg.get("singleVisual") or {}
+            # Skip hidden bookmark layers!
+            if str((sv.get("display") or {}).get("mode") or "").lower() == "hidden":
+                continue
+            vt = str(sv.get("visualType") or "")
+            if vt in SUPPORTED_CARD:
+                # Skip tiny subtitle multiRowCard bars (height < 40px) when they only show ROI caption text
+                if vt == "multiRowCard" and float(vc.get("height") or 0) < 40:
+                    continue
+                cards.append((vc, sv))
+            elif vt in SUPPORTED_BAR | SUPPORTED_LINE | SUPPORTED_PIE:
+                charts.append((vc, sv))
+            elif vt in SUPPORTED_TABLE:
+                tables_v.append((vc, sv))
+
+        # Sort visuals in natural Power BI visual reading order: top-to-bottom (row band), left-to-right
+        cards.sort(key=lambda pair: (round(float(pair[0].get("y") or 0) / 40.0), float(pair[0].get("x") or 0)))
+        charts.sort(key=lambda pair: (round(float(pair[0].get("y") or 0) / 60.0), float(pair[0].get("x") or 0)))
+        tables_v.sort(key=lambda pair: (round(float(pair[0].get("y") or 0) / 60.0), float(pair[0].get("x") or 0)))
+
+        cursor_y = 2
+
+        # Helper to compile one visual into a Dataset + Lakeview Widget
+        def compile_visual(vc: dict[str, Any], sv: dict[str, Any], v_idx: int) -> tuple[dict[str, Any], dict[str, Any]] | None:
+            vt = str(sv.get("visualType") or "")
+            _, cols, meas = _extract_select_fields(sv)
+            v_filters = _extract_visual_filters(vc)
+            entities = [e for _, e, _ in meas] + [e for _, e, _ in cols]
+            if not entities:
+                return None
+
+            # If a KPI card references a disconnected helper table (e.g. KPI[KPI01]), resolve its underlying fact table!
+            connected_tables = {
+                str(r.get("fromTable")) for r in relationships if r.get("fromTable")
+            } | {
+                str(r.get("toTable")) for r in relationships if r.get("toTable")
+            }
+            base_entity = meas[0][1] if meas else cols[0][1]
+            resolved_measure_ent = base_entity
+            if meas:
+                m_ent0, m_name0 = meas[0][1], meas[0][2]
+                dax0 = measures_dax.get((m_ent0, m_name0), "")
+                _, inferred_ent = _resolve_dax_expression(dax0, measures_by_name, connected_tables)
+                if inferred_ent and inferred_ent in pbi_tables_cols:
+                    resolved_measure_ent = inferred_ent
+                    if base_entity not in connected_tables:
+                        base_entity = inferred_ent
+
+            # Include filter entities (skip disconnected helper table like KPI)
+            filter_entities = [
+                fe
+                for fe, _, _, _ in v_filters
+                if fe in pbi_tables_cols
+                and (
+                    fe == base_entity
+                    or any(r.get("fromTable") == fe or r.get("toTable") == fe for r in relationships)
+                )
+            ]
+            all_needed = [resolved_measure_ent] + entities + filter_entities
+
+            from_sql, aliases = _build_join_sql(
+                base_entity, all_needed, relationships, target_catalog, target_schema, uc_tables, cols_map
+            )
+            base_al = aliases[base_entity]
+
+            # Build WHERE predicates from visual filters
+            where_clauses: list[str] = []
+            for fe, fcol, fop, fvals in v_filters:
+                if fe not in aliases:
+                    continue
+                f_uc = _match_uc_table(fe, uc_tables)
+                uc_fc, _ = _match_uc_col(fcol, cols_map.get(f_uc))
+                if fop == "IN":
+                    where_clauses.append(f"{aliases[fe]}.`{uc_fc}` IN ({', '.join(fvals)})")
+                elif fop == "=" and fvals:
+                    where_clauses.append(f"{aliases[fe]}.`{uc_fc}` = {fvals[0]}")
+
+            ds_id = f"ds_{s_idx}_{v_idx}_{uuid.uuid4().hex[:5]}"
+            w_id = f"w_{s_idx}_{v_idx}_{uuid.uuid4().hex[:5]}"
+
+            # --- 1. KPI COUNTER WIDGET ---
+            if vt in SUPPORTED_CARD:
+                if meas:
+                    m_ent, m_name = meas[0][1], meas[0][2]
+                    dax = measures_dax.get((m_ent, m_name), "")
+                    target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
+                    m_al = aliases.get(target_m_ent, base_al)
+                    m_uc = _match_uc_table(target_m_ent, uc_tables)
+                    sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    title = _extract_visual_title(sv, m_name)
+                else:
+                    c_ent, c_col = cols[0][1], cols[0][2]
+                    c_al = aliases.get(c_ent, base_al)
+                    c_uc = _match_uc_table(c_ent, uc_tables)
+                    uc_c, _ = _match_uc_col(c_col, cols_map.get(c_uc))
+                    sql_agg = f"COUNT(DISTINCT {c_al}.`{uc_c}`)"
+                    title = _extract_visual_title(sv, f"Count of {c_col}")
+
+                val_field = _safe_id(title, "kpi_value")
+                where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                ds = {
+                    "name": ds_id,
+                    "displayName": title,
+                    "queryLines": [f"SELECT {sql_agg} AS `{val_field}`\n{from_sql}{where_sql}"],
+                }
+                widget = {
+                    "name": w_id,
+                    "queries": [
+                        {
+                            "name": "main_query",
+                            "query": {
+                                "datasetName": ds_id,
+                                "fields": [{"name": val_field, "expression": f"`{val_field}`"}],
+                                "disaggregated": True,
+                            },
+                        }
+                    ],
+                    "spec": {
+                        "version": 2,
+                        "widgetType": "counter",
+                        "encodings": {
+                            "value": {
+                                "fieldName": val_field,
+                                "displayName": title,
+                                "format": {"type": "number-plain", "abbreviation": "compact", "decimalPlaces": {"type": "max", "places": 2}},
+                            }
+                        },
+                        "frame": {"showTitle": True, "title": title},
+                    },
+                }
+                return ds, widget
+
+            # --- 2. BAR / COLUMN / LINE / AREA / PIE / DONUT CHART WIDGET ---
+            if vt in SUPPORTED_BAR | SUPPORTED_LINE | SUPPORTED_PIE:
+                cat_cols = _resolve_projection_col(sv, ("Category", "Axis", "X", "Group"), cols)
+                ser_cols = _resolve_projection_col(sv, ("Series", "Legend", "Details"), cols)
+
+                # Choose Series/Color column first if explicitly projected
+                series_tuple = ser_cols[0] if ser_cols else None
+                # Choose primary Category column (if Category has 2 cols and one duplicates Series, pick the other e.g. Date.Months!)
+                dim_tuple = None
+                if cat_cols:
+                    if series_tuple and len(cat_cols) > 1:
+                        dim_tuple = next((c for c in cat_cols if (c[1], c[2]) != (series_tuple[1], series_tuple[2])), cat_cols[0])
+                    else:
+                        dim_tuple = cat_cols[0]
+                elif cols:
+                    dim_tuple = cols[0]
+
+                if dim_tuple and dim_tuple[1] in aliases:
+                    dim_ent, dim_col = dim_tuple[1], dim_tuple[2]
+                else:
+                    # Try any joined column from cols
+                    joined_c = next((c for c in cols if c[1] in aliases), None)
+                    if joined_c:
+                        dim_ent, dim_col = joined_c[1], joined_c[2]
+                    else:
+                        dim_ent = base_entity
+                        base_uc = _match_uc_table(base_entity, uc_tables)
+                        dim_col = next((c for c, t in cols_map.get(base_uc, []) if t == "string"), "")
+                if not dim_col:
+                    return None
+
+                dim_al = aliases[dim_ent]
+                dim_uc = _match_uc_table(dim_ent, uc_tables)
+                uc_dim_col, _ = _match_uc_col(dim_col, cols_map.get(dim_uc))
+
+                # Choose Y measure
+                if meas:
+                    m_ent, m_name = meas[0][1], meas[0][2]
+                    dax = measures_dax.get((m_ent, m_name), "")
+                    target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
+                    m_al = aliases.get(target_m_ent, base_al)
+                    m_uc = _match_uc_table(target_m_ent, uc_tables)
+                    sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    y_label = m_name
+                else:
+                    sql_agg = "COUNT(*)"
+                    y_label = "Count"
+
+                x_field = _safe_id(uc_dim_col, "category")
+                y_field = _safe_id(y_label, "metric_value")
+                if y_field == x_field:
+                    y_field = f"{y_field}_val"
+                title = _extract_visual_title(sv, f"{y_label} by {uc_dim_col}")
+
+                # Optional Series/Legend column for multi-color grouped/stacked charts
+                series_field = ""
+                series_sql_col = ""
+                series_label = ""
+                if vt not in SUPPORTED_PIE:
+                    cand_series = series_tuple
+                    if not cand_series and len(cols) >= 2:
+                        cand_series = next((c for c in cols if (c[1], c[2]) != (dim_ent, dim_col) and c[1] in aliases), None)
+                    if cand_series and cand_series[1] in aliases:
+                        s_ent, s_col = cand_series[1], cand_series[2]
+                        s_uc = _match_uc_table(s_ent, uc_tables)
+                        uc_s_col, _ = _match_uc_col(s_col, cols_map.get(s_uc))
+                        cand_sf = _safe_id(uc_s_col, "series")
+                        if cand_sf not in (x_field, y_field):
+                            series_field = cand_sf
+                            series_sql_col = f"{aliases[s_ent]}.`{uc_s_col}`"
+                            series_label = uc_s_col
+
+                all_where = [f"{dim_al}.`{uc_dim_col}` IS NOT NULL"]
+                if series_sql_col:
+                    all_where.append(f"{series_sql_col} IS NOT NULL")
+                all_where.extend(where_clauses)
+                where_sql = f"\nWHERE {' AND '.join(all_where)}"
+
+                # Sort chronologically if X-axis is a month/date dimension with a MonthNo column, otherwise top by measure
+                dim_cols_list = [c for c, _ in (cols_map.get(dim_uc) or [])]
+                month_no_col = next((c for c in dim_cols_list if c.lower() in ("monthno", "month_no", "monthid", "monthindex")), None)
+                is_month_dim = month_no_col is not None and any(tok in uc_dim_col.lower() for tok in ("month", "quarter"))
+                row_limit = 15 if vt in SUPPORTED_BAR_HORIZ else 60 if series_field else 25
+
+                if series_field:
+                    order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`), 2" if is_month_dim else "ORDER BY 3 DESC"
+                    query_str = (
+                        f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {series_sql_col} AS `{series_field}`, {sql_agg} AS `{y_field}`\n"
+                        f"{from_sql}{where_sql}\n"
+                        f"GROUP BY 1, 2\n"
+                        f"{order_clause}\n"
+                        f"LIMIT {row_limit}"
+                    )
+                    query_fields = [
+                        {"name": x_field, "expression": f"`{x_field}`"},
+                        {"name": series_field, "expression": f"`{series_field}`"},
+                        {"name": y_field, "expression": f"`{y_field}`"},
+                    ]
+                else:
+                    order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`)" if is_month_dim else "ORDER BY 2 DESC"
+                    query_str = (
+                        f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {sql_agg} AS `{y_field}`\n"
+                        f"{from_sql}{where_sql}\n"
+                        f"GROUP BY 1\n"
+                        f"{order_clause}\n"
+                        f"LIMIT {row_limit}"
+                    )
+                    query_fields = [
+                        {"name": x_field, "expression": f"`{x_field}`"},
+                        {"name": y_field, "expression": f"`{y_field}`"},
+                    ]
+
+                ds = {
+                    "name": ds_id,
+                    "displayName": title,
+                    "queryLines": [query_str],
+                }
+
+                if vt in SUPPORTED_PIE:
+                    w_type = "pie"
+                    encodings: dict[str, Any] = {
+                        "angle": {"fieldName": y_field, "scale": {"type": "quantitative"}, "displayName": y_label},
+                        "color": {"fieldName": x_field, "scale": {"type": "categorical"}, "displayName": uc_dim_col},
+                    }
+                elif vt in SUPPORTED_BAR_HORIZ:
+                    w_type = "bar"
+                    encodings = {
+                        "x": {"fieldName": y_field, "scale": {"type": "quantitative"}, "displayName": y_label},
+                        "y": {"fieldName": x_field, "scale": {"type": "categorical"}, "displayName": uc_dim_col},
+                    }
+                    if series_field:
+                        encodings["color"] = {"fieldName": series_field, "scale": {"type": "categorical"}, "displayName": series_label}
+                else:
+                    w_type = "area" if "area" in vt.lower() else "line" if vt in SUPPORTED_LINE else "bar"
+                    encodings = {
+                        "x": {"fieldName": x_field, "scale": {"type": "categorical"}, "displayName": uc_dim_col},
+                        "y": {"fieldName": y_field, "scale": {"type": "quantitative"}, "displayName": y_label},
+                    }
+                    if series_field:
+                        encodings["color"] = {"fieldName": series_field, "scale": {"type": "categorical"}, "displayName": series_label}
+
+                widget = {
+                    "name": w_id,
+                    "queries": [
+                        {
+                            "name": "main_query",
+                            "query": {
+                                "datasetName": ds_id,
+                                "fields": query_fields,
+                                "disaggregated": True,
+                            },
+                        }
+                    ],
+                    "spec": {
+                        "version": 3,
+                        "widgetType": w_type,
+                        "encodings": encodings,
+                        "frame": {"showTitle": True, "title": title},
+                    },
+                }
+                return ds, widget
+
+            # --- 3. TABLE / MATRIX WIDGET ---
+            if vt in SUPPORTED_TABLE:
+                select_exprs: list[str] = []
+                out_cols: list[tuple[str, str]] = []
+                seen_names: set[str] = set()
+
+                for _, c_ent, c_col in cols[:4]:
+                    if c_ent not in aliases:
+                        continue
+                    c_uc = _match_uc_table(c_ent, uc_tables)
+                    uc_c, c_t = _match_uc_col(c_col, cols_map.get(c_uc))
+                    f_id = _safe_id(uc_c, "col")
+                    if f_id in seen_names:
+                        continue
+                    seen_names.add(f_id)
+                    select_exprs.append(f"{aliases[c_ent]}.`{uc_c}` AS `{f_id}`")
+                    out_cols.append((f_id, c_t))
+
+                group_count = len(select_exprs)
+                for _, m_ent, m_name in meas[:3]:
+                    target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
+                    m_al = aliases.get(target_m_ent, base_al)
+                    m_uc = _match_uc_table(target_m_ent, uc_tables)
+                    sql_agg, _ = _dax_to_sql_agg(measures_dax.get((m_ent, m_name), ""), m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    f_id = _safe_id(m_name, "metric")
+                    if f_id in seen_names:
+                        continue
+                    seen_names.add(f_id)
+                    select_exprs.append(f"{sql_agg} AS `{f_id}`")
+                    out_cols.append((f_id, "double"))
+
+                if not select_exprs:
+                    return None
+
+                title = _extract_visual_title(sv, f"{sec_title} — Breakdown Table")
+                where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                group_clause = f"\nGROUP BY {', '.join(str(i + 1) for i in range(group_count))}" if group_count > 0 and meas else ""
+                ds = {
+                    "name": ds_id,
+                    "displayName": title,
+                    "queryLines": [f"SELECT {', '.join(select_exprs)}\n{from_sql}{where_sql}{group_clause}\nLIMIT 200"],
+                }
+                widget = {
+                    "name": w_id,
+                    "queries": [
+                        {
+                            "name": "main_query",
+                            "query": {
+                                "datasetName": ds_id,
+                                "fields": [{"name": c, "expression": f"`{c}`"} for c, _ in out_cols],
+                                "disaggregated": True,
+                            },
+                        }
+                    ],
+                    "spec": {
+                        "version": 1,
+                        "widgetType": "table",
+                        "encodings": {"columns": [_table_column_spec(c, i, t) for i, (c, t) in enumerate(out_cols)]},
+                        "invisibleColumns": [],
+                        "allowHTMLByDefault": False,
+                        "itemsPerPage": 20,
+                        "paginationSize": "default",
+                        "condensed": True,
+                        "withRowNumber": True,
+                        "frame": {"showTitle": True, "title": title},
+                    },
+                }
+                return ds, widget
+
+            return None
+
+        # Place KPI cards across top row (up to 6 cards; 1-3 cards get width 2, 4-6 cards fit cleanly)
+        compiled_cards: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for idx, (vc, sv) in enumerate(cards[:6]):
+            res = compile_visual(vc, sv, idx)
+            if res:
+                compiled_cards.append(res)
+        if compiled_cards:
+            n_cards = len(compiled_cards)
+            if n_cards <= 3:
+                widths = [6 // n_cards] * n_cards
+            elif n_cards == 4:
+                widths = [2, 2, 1, 1]
+            elif n_cards == 5:
+                widths = [2, 1, 1, 1, 1]
+            else:
+                widths = [1] * 6
+            cx = 0
+            for (ds, w), cw in zip(compiled_cards, widths):
+                datasets.append(ds)
+                layout_items.append({"widget": w, "position": {"x": cx, "y": cursor_y, "width": cw, "height": 3}})
+                cx += cw
+            cursor_y += 3
+
+        # Group charts into horizontal rows based on Power BI's actual Y position (preserving side-by-side & full-width charts!)
+        chart_rows: list[list[tuple[dict[str, Any], dict[str, Any]]]] = []
+        for pair in charts[:8]:
+            vc_y = float(pair[0].get("y") or 0)
+            if chart_rows and abs(vc_y - float(chart_rows[-1][0][0].get("y") or 0)) <= 70.0:
+                chart_rows[-1].append(pair)
+            else:
+                chart_rows.append([pair])
+
+        c_counter = 100
+        for row_pairs in chart_rows:
+            row_compiled: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+            for vc, sv in row_pairs:
+                res = compile_visual(vc, sv, c_counter)
+                c_counter += 1
+                if res:
+                    row_compiled.append((vc, res[0], res[1]))
+            if not row_compiled:
+                continue
+
+            if len(row_compiled) == 1:
+                _, ds, w = row_compiled[0]
+                datasets.append(ds)
+                layout_items.append({"widget": w, "position": {"x": 0, "y": cursor_y, "width": 6, "height": 6}})
+            else:
+                # Allocate Lakeview 6-column widths proportionally to Power BI widths (e.g. 478px vs 725px -> width 2 vs 4!)
+                raw_ws = [max(float(vc.get("width") or 1.0), 1.0) for vc, _, _ in row_compiled]
+                tot_w = sum(raw_ws)
+                grid_ws = [max(1, round(6 * rw / tot_w)) for rw in raw_ws]
+                while sum(grid_ws) > 6:
+                    grid_ws[grid_ws.index(max(grid_ws))] -= 1
+                while sum(grid_ws) < 6:
+                    grid_ws[grid_ws.index(max(grid_ws))] += 1
+                cx = 0
+                for (_, ds, w), gw in zip(row_compiled, grid_ws):
+                    datasets.append(ds)
+                    layout_items.append({"widget": w, "position": {"x": cx, "y": cursor_y, "width": gw, "height": 6}})
+                    cx += gw
+            cursor_y += 6
+
+        # Place Tables full-width (width 6, height 6)
+        for idx, (vc, sv) in enumerate(tables_v[:2]):
+            compiled = compile_visual(vc, sv, 200 + idx)
+            if not compiled:
+                continue
+            ds, w = compiled
+            datasets.append(ds)
+            layout_items.append({"widget": w, "position": {"x": 0, "y": cursor_y, "width": 6, "height": 6}})
+            cursor_y += 6
+
+        pages_spec.append(
+            {
+                "name": _safe_id(sec_title, f"page_{s_idx + 1}") + f"_{s_idx}",
+                "displayName": sec_title,
+                "pageType": "PAGE_TYPE_CANVAS",
+                "layout": layout_items,
+            }
+        )
+
+    dashboard_doc: dict[str, Any] = {"datasets": datasets, "pages": pages_spec}
+    if color_palette:
+        dashboard_doc["uiSettings"] = {
+            "theme": {
+                "visualizationColors": color_palette[:10],
+                "widgetHeaderAlignment": "LEFT",
+            }
+        }
+    return json.dumps(dashboard_doc, indent=2)

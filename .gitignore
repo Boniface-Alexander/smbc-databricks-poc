@@ -1,0 +1,11 @@
+.factory_data/
+.env
+.env.*
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+.venv/
+.DS_Store
+

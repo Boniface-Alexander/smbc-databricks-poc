@@ -1,0 +1,16 @@
+command:
+  - uvicorn
+  - app.main:app
+  - --host
+  - 0.0.0.0
+  - --port
+  - "8004"
+
+env:
+  - name: MIGRATION_FACTORY_ENV
+    value: "dev"
+  - name: MIGRATION_FACTORY_STORAGE
+    value: "lakebase"
+  - name: MIGRATION_FACTORY_STAGING_ROOT
+    value: "/Volumes/migration_factory/staging"
+

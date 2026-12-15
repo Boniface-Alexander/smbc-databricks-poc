@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class FactorySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="MIGRATION_FACTORY_", extra="ignore")
+
+    env: str = Field(default="dev", description="dev | test | prod")
+    storage_backend: str = Field(default="sqlite", description="sqlite | lakebase")
+    database_url: str = Field(
+        default="",
+        description="Postgres/Lakebase DSN when storage_backend=lakebase",
+    )
+    sqlite_path: str = Field(
+        default=str(Path(".factory_data") / "migration_factory.db"),
+        description="Local SQLite database for standalone dev/POC",
+    )
+    staging_root: str = Field(
+        default=str(Path(".factory_data") / "staging"),
+        description="UC Volume path (/Volumes/...) in Databricks or local dir in dev",
+    )
+    release_git_dir: str = Field(
+        default=str(Path(".factory_data") / "release_repo"),
+        description="Local export path for promoted Metric View YAML and .lvdash.json",
+    )
+    actor_hash_salt: str = Field(
+        default="dev-only-hmac-salt-rotate-via-secret-scope",
+        description="Secret salt for HMAC-SHA-256 hashing of Power BI actor IDs",
+    )
+    allow_self_approval: bool = Field(
+        default=True,
+        description="Allowed only in dev; must be False in test and prod",
+    )
+    default_approval_expiry_days: int = Field(default=7)
+    default_dim_date_table: str = Field(default="prod_gold.common.dim_date")
+    default_batch_size: int = Field(default=10, ge=2, le=100)
+
+    # Optional live Fabric / Databricks credentials (loaded from Secret Scope in prod)
+    fabric_git_repo_path: str = Field(default="")
+    fabric_tenant_id: str = Field(default="")
+    fabric_client_id: str = Field(default="")
+    fabric_client_secret: str = Field(default="")
+    databricks_host: str = Field(default="")
+    databricks_token: str = Field(default="")
+    databricks_warehouse_id: str = Field(default="")
+
+    def enforce_security_invariants(self) -> None:
+        if self.env in ("test", "prod") and self.allow_self_approval:
+            raise ValueError("Self-approval MUST be disabled in test and prod environments.")
+        Path(self.staging_root).mkdir(parents=True, exist_ok=True)
+        Path(self.release_git_dir).mkdir(parents=True, exist_ok=True)
+        if self.storage_backend == "sqlite":
+            Path(self.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings() -> FactorySettings:
+    s = FactorySettings()
+    if os.getenv("MIGRATION_FACTORY_ENV") in ("test", "prod"):
+        s.allow_self_approval = False
+    s.enforce_security_invariants()
+    return s
+

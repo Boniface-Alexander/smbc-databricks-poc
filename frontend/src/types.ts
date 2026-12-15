@@ -1,0 +1,236 @@
+export interface PlatformAccount {
+  account_id: string;
+  name: string;
+  plugin_id: 'fabric' | 'fabric_git' | 'databricks';
+  auth_mode: string;
+  config: Record<string, string>;
+  masked_secrets: Record<string, string>;
+  last_test_status: 'untested' | 'connected' | 'failed';
+  last_test_message: string;
+  owner: string;
+  updated_at: string;
+}
+
+export interface DiscoveredOption {
+  value: string;
+  label: string;
+}
+
+export interface MigrationProject {
+  project_id: string;
+  name: string;
+  execution_mode: 'genie_two_wave' | 'direct_automated';
+  source_mode: 'fabric_git' | 'xmla_liveconnect' | 'fabric_api' | 'demo';
+  selection_mode: 'single' | 'multiple' | 'workspace' | 'usage' | 'hybrid';
+  source_account_id: string;
+  source_workspace_id: string;
+  source_workspace_name: string;
+  target_account_id: string;
+  target_catalog: string;
+  target_schema: string;
+  target_warehouse_path: string;
+  staging_volume_path: string;
+  dim_date_table: string;
+  created_by: string;
+  version: number;
+  created_at: string;
+}
+
+export interface UsageMetrics {
+  views_28d: number;
+  unique_viewers_28d: number;
+  days_since_last_view: number | null;
+  trend_ratio: number;
+  criticality: number | null;
+  score: number;
+  confidence: string;
+  review_tier: number;
+}
+
+export interface SanitizationFinding {
+  code: string;
+  severity: 'info' | 'warning' | 'blocker';
+  message: string;
+  table_name?: string | null;
+  gold_view_sql_stub?: string | null;
+}
+
+export interface ReportInfo {
+  report_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  name: string;
+  model_id: string;
+  model_name: string;
+  owner: string;
+  layout_format: 'PBIR_LEGACY' | 'PBIR_ENHANCED' | 'UNSUPPORTED';
+  visual_count: number;
+  page_count: number;
+  custom_visuals: string[];
+  readiness: 'ready' | 'needs_gold_view' | 'needs_review' | 'retire_candidate' | 'unsupported' | 'unknown';
+  retired: boolean;
+  usage: UsageMetrics;
+  findings: SanitizationFinding[];
+}
+
+export interface SemanticModelInfo {
+  model_id: string;
+  workspace_id: string;
+  name: string;
+  storage_mode: string;
+  last_refresh_utc: string | null;
+  tables: string[];
+  measure_count: number;
+  rls_roles: string[];
+  has_m_transforms: boolean;
+  local_date_table_count: number;
+}
+
+export interface PreflightResponse {
+  project: MigrationProject;
+  summary: {
+    total_reports: number;
+    ready: number;
+    needs_gold_view: number;
+    needs_review: number;
+    retired_or_unused: number;
+    shared_models: number;
+  };
+  reports: ReportInfo[];
+  models: SemanticModelInfo[];
+  gold_view_stubs: {
+    report_id: string;
+    report_name: string;
+    table_name: string;
+    sql_stub: string;
+  }[];
+}
+
+export interface TableMappingRule {
+  source_model_id: string;
+  pbi_table: string;
+  uc_catalog: string;
+  uc_schema: string;
+  uc_table: string;
+  column_renames: Record<string, string>;
+  uc_verified: boolean;
+  has_uc_comments: boolean;
+  has_pk_fk: boolean;
+}
+
+export interface ManifestRecord {
+  manifest_id: string;
+  project_id: string;
+  selection_mode: string;
+  target_catalog: string;
+  target_schema: string;
+  model_ids: string[];
+  report_ids: string[];
+  retired_report_ids: string[];
+  canonical_json: string;
+  sha256: string;
+  state: string;
+  version: number;
+  created_by: string;
+  created_at: string;
+  approval?: {
+    approval_id: string;
+    approver: string;
+    decision: string;
+    reason: string | null;
+    decided_at: string;
+    expires_at: string;
+  } | null;
+}
+
+export interface BatchRecord {
+  batch_id: string;
+  run_id: string;
+  wave: number;
+  batch_no: number;
+  volume_path: string;
+  generated_prompt: string;
+  state: string;
+  item_ids: string[];
+  artifact_files: {
+    item_id: string;
+    filename: string;
+    sha256: string;
+    byte_size: number;
+    format: string;
+    uploaded_to_uc?: boolean;
+    upload_error?: string;
+    stripped_auto_dates?: number;
+    pdf_filename?: string;
+    pdf_byte_size?: number;
+    pdf_uploaded_to_uc?: boolean;
+    pdf_status?: string;
+    visual_spec_filename?: string;
+    color_palette?: string[];
+    visual_type_counts?: Record<string, number>;
+  }[];
+}
+
+export interface MigrationItemRecord {
+  item_id: string;
+  run_id: string;
+  batch_id: string | null;
+  asset_type: 'semantic_model' | 'report';
+  source_id: string;
+  display_name: string;
+  readiness_state: string;
+  artifact_sha256: string | null;
+  artifact_path: string | null;
+  target_object_id: string | null;
+  state: string;
+  reason_code: string | null;
+  updated_at: string;
+}
+
+export interface MigrationRunRecord {
+  run_id: string;
+  project_id: string;
+  manifest_id: string;
+  state: string;
+  current_wave: number;
+  created_at: string;
+  updated_at: string;
+  batches: BatchRecord[];
+  items: MigrationItemRecord[];
+}
+
+export interface ValidationResultRecord {
+  evidence_id: string;
+  run_id: string;
+  item_id: string;
+  asset_name: string;
+  check_code: string;
+  check_name: string;
+  status: 'pass' | 'review' | 'fail' | 'not_applicable';
+  pbi_refresh_ts: string | null;
+  delta_snapshot_ts: string | null;
+  pbi_query: string | null;
+  dbx_query: string | null;
+  summary: string;
+  diffs: {
+    measure: string;
+    grain: string;
+    pbi: number;
+    dbx: number;
+    status: string;
+    detail: string;
+  }[];
+  executed_at: string;
+}
+
+export interface AuditEventRecord {
+  event_id: string;
+  occurred_at: string;
+  actor: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  correlation_id: string;
+  payload: Record<string, unknown>;
+}
+

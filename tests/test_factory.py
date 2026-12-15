@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "src"))
+
+from starlette.testclient import TestClient
+
+from migration_factory.config import FactorySettings
+from migration_factory.manifest.governance import GovernanceError
+from migration_factory.models import ExecutionMode, ReadinessState, SelectionMode, SourceMode
+from migration_factory.packager.pbit_builder import PurePythonPbitPackager
+from migration_factory.rationalization.scoring import hash_actor_id
+from migration_factory.sanitizer.clean_data import CleanDataSanitizer
+from migration_factory.service import MigrationFactoryService
+from migration_factory.validation.parity_engine import compare_numeric_value
+
+
+def _create_temp_pbip_git_mirror(root: Path) -> Path:
+    """Creates a real PBIP Fabric Git mirror directory (TMSL model.bim + PBIR-Legacy report.json) for offline testing."""
+    ws = root / "Treasury_Workspace"
+    model_dir = ws / "Treasury_Model.SemanticModel"
+    (model_dir / "definition").mkdir(parents=True, exist_ok=True)
+    report_dir = ws / "Liquidity_Report.Report"
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    model_bim = {
+        "name": "Treasury_Model",
+        "compatibilityLevel": 1567,
+        "model": {
+            "tables": [
+                {
+                    "name": "Fact_Liquidity",
+                    "columns": [{"name": "AsOfDate", "dataType": "dateTime"}, {"name": "AmountUSD", "dataType": "double"}],
+                    "measures": [{"name": "Total Liquidity", "expression": "SUM('Fact_Liquidity'[AmountUSD])"}],
+                    "partitions": [
+                        {
+                            "name": "Fact_Liquidity",
+                            "source": {"type": "m", "expression": ['let Source = Databricks.Catalogs("adb-1.azuredatabricks.net") in Source']},
+                        }
+                    ],
+                },
+                {
+                    "name": "LocalDateTable_12345",
+                    "isHidden": True,
+                    "columns": [{"name": "Date", "dataType": "dateTime"}],
+                },
+            ],
+            "relationships": [
+                {"name": "rel_date", "fromTable": "Fact_Liquidity", "fromColumn": "AsOfDate", "toTable": "LocalDateTable_12345", "toColumn": "Date"}
+            ],
+        },
+    }
+    (model_dir / "model.bim").write_text(json.dumps(model_bim), encoding="utf-8")
+    (model_dir / "definition" / "model.tmdl").write_text("model Treasury_Model\n\tculture: en-US\n", encoding="utf-8")
+
+    (report_dir / "definition.pbir").write_text(
+        json.dumps({"version": "1.0", "datasetReference": {"byPath": {"path": "../Treasury_Model.SemanticModel"}}}),
+        encoding="utf-8",
+    )
+    (report_dir / "report.json").write_text(
+        json.dumps({"id": 0, "sections": [{"id": 0, "displayName": "Executive Overview", "visualContainers": [{"x": 0, "y": 0}]}]}),
+        encoding="utf-8",
+    )
+    return root
+
+
+class TestMigrationFactoryLivePipeline(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="mf_live_test_")
+        base = Path(self.tmp.name)
+        self.git_mirror = _create_temp_pbip_git_mirror(base / "fabric_git_mirror")
+        self.settings = FactorySettings(
+            env="dev",
+            storage_backend="sqlite",
+            sqlite_path=str(base / "test.db"),
+            staging_root=str(base / "staging"),
+            release_git_dir=str(base / "release"),
+            allow_self_approval=False,
+        )
+        self.settings.enforce_security_invariants()
+        self.svc = MigrationFactoryService(self.settings)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_clean_startup_has_zero_mocked_data(self) -> None:
+        self.assertEqual(len(self.svc.list_accounts()), 0)
+        self.assertEqual(len(self.svc.list_projects()), 0)
+
+    def test_actor_hashing_and_parity_tolerances(self) -> None:
+        h1 = hash_actor_id("User@Bank.com", "salt-x")
+        h2 = hash_actor_id("user@bank.com ", "salt-x")
+        self.assertEqual(h1, h2)
+        self.assertTrue(compare_numeric_value(100.00, 100.009, "currency")[0])
+        self.assertFalse(compare_numeric_value(100.00, 100.05, "currency")[0])
+        self.assertTrue(compare_numeric_value(None, None, "currency")[0])
+        self.assertFalse(compare_numeric_value(None, 0.0, "currency")[0])
+
+    def test_end_to_end_real_pbip_git_mirror_two_wave_and_pbit_packaging(self) -> None:
+        # 1. Save real Fabric Git Mirror account into Fernet Vault
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Local PBIP Git Mirror",
+            plugin_id="fabric_git",
+            auth_mode="local_path",
+            config={"local_repo_path": str(self.git_mirror)},
+            secrets={"git_token": "ghp_secret_token_4321"},
+            actor="engineer@bank.com",
+            correlation_id="req_1",
+        )
+        self.assertEqual(git_acc.masked_secrets["git_token"], "••••••••4321")
+
+        # 2. Test live connection & workspace discovery
+        test_res = self.svc.test_account(git_acc.account_id, "engineer@bank.com", "req_2")
+        self.assertEqual(test_res["status"], "connected")
+
+        disc = self.svc.discover_endpoint_resources("fabric_git", "workspaces", git_acc.account_id, {})
+        self.assertEqual(disc["options"][0]["value"], "Treasury_Workspace")
+
+        # 3. Create project bound to real workspace
+        proj = self.svc.create_project(
+            name="Treasury Migration",
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Treasury_Workspace",
+            source_workspace_name="Treasury_Workspace",
+            target_catalog="prod_gold",
+            target_schema="treasury_migrated",
+            staging_volume_path="/Volumes/prod_gold/treasury_migrated/staging",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_3",
+        )
+
+        # 4. Run real pre-flight sanitization (strips LocalDateTable_12345)
+        pf = self.svc.evaluate_preflight(proj.project_id)
+        self.assertEqual(pf["summary"]["total_reports"], 1)
+        self.assertEqual(pf["reports"][0]["readiness"], ReadinessState.READY.value)
+        self.assertTrue(any(f["code"] == "AUTO_DATE_STRIPPED" for f in pf["reports"][0]["findings"]))
+
+        # 5. Freeze manifest + enforce separation of duties
+        mf = self.svc.freeze_manifest(proj.project_id, ["Liquidity_Report"], "engineer@bank.com", "req_4")
+        with self.assertRaises(GovernanceError) as ctx:
+            self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "engineer@bank.com", "self", "req_5")
+        self.assertEqual(ctx.exception.code, "SELF_APPROVAL_FORBIDDEN")
+
+        approved, _ = self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_6")
+        self.assertEqual(approved.state.value, "approved")
+
+        # 6. Start Run -> Wave 1 (.tmdl.zip) -> Wave 2 (real UTF-16LE .pbit without LocalDateTable_12345!)
+        run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_live_1", "req_7")
+        self.assertEqual(run.current_wave, 1)
+        run = self.svc.complete_batch_and_advance(run.run_id, run.batches[0].batch_id, "engineer@bank.com", "done", "req_8")
+        self.assertEqual(run.current_wave, 2)
+        pbit_item = next(i for i in run.items if i.asset_type == "report")
+        assert pbit_item.artifact_path is not None
+        with zipfile.ZipFile(pbit_item.artifact_path, "r") as zf:
+            schema = json.loads(zf.read("DataModelSchema").decode("utf-16-le"))
+            table_names = [t["name"] for t in schema["model"]["tables"]]
+            self.assertIn("Fact_Liquidity", table_names)
+            self.assertNotIn("LocalDateTable_12345", table_names)
+            layout = json.loads(zf.read("Report/Layout").decode("utf-16-le"))
+            self.assertEqual(layout["sections"][0]["displayName"], "Executive Overview")
+
+        # 7. Test Pre-Deploy Snapshot + Stage Revert (Wave 2 -> Wave 1) + Full Rollback
+        self.svc.repo.save_rollback_snapshot(
+            run_id=run.run_id,
+            item_id=pbit_item.item_id,
+            asset_type="dashboard",
+            display_name="Liquidity_Report",
+            target_object_id="01f1_test_dashboard_id",
+            action_taken="created",
+        )
+        snaps = self.svc.list_rollback_snapshots(run.run_id)
+        self.assertEqual(len(snaps), 1)
+        self.assertFalse(snaps[0]["rolled_back"])
+
+        rev_w2 = self.svc.rollback_run(run.run_id, "wave2", "engineer@bank.com", "req_9")
+        self.assertEqual(rev_w2["run"]["state"], "wave2_awaiting_operator")
+        self.assertTrue(self.svc.list_rollback_snapshots(run.run_id)[0]["rolled_back"])
+
+        rev_w1 = self.svc.rollback_run(run.run_id, "wave1", "engineer@bank.com", "req_10")
+        self.assertEqual(rev_w1["run"]["state"], "wave1_awaiting_operator")
+        self.assertEqual(len(rev_w1["run"]["batches"]), 1)
+
+        full_rb = self.svc.rollback_run(run.run_id, "full_rollback", "engineer@bank.com", "req_11")
+        self.assertEqual(full_rb["run"]["state"], "rolled_back")
+
+    def test_direct_automated_mode_skips_wave1_manual_step_and_completes_in_one_shot(self) -> None:
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Local Git Mirror Auto",
+            plugin_id="fabric_git",
+            auth_mode="local_path",
+            config={"local_repo_path": str(self.git_mirror)},
+            secrets={},
+            actor="engineer@bank.com",
+            correlation_id="req_auto_1",
+        )
+        proj = self.svc.create_project(
+            name="Direct Automated Wave",
+            execution_mode=ExecutionMode.DIRECT_AUTOMATED,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Treasury_Workspace",
+            source_workspace_name="Treasury_Workspace",
+            target_catalog="prod_gold",
+            target_schema="treasury_migrated",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_auto_2",
+        )
+        mf = self.svc.freeze_manifest(proj.project_id, ["Liquidity_Report"], "engineer@bank.com", "req_auto_3")
+        self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_auto_4")
+
+        # Direct automated mode skips wave1_awaiting_operator and completes immediately in Wave 2 with validation evidence
+        run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_auto_1", "req_auto_5")
+        self.assertEqual(run.current_wave, 2)
+        self.assertEqual(run.state.value, "completed")
+        self.assertEqual(len(run.batches), 1)
+        self.assertEqual(run.batches[0].wave, 2)
+        self.assertGreaterEqual(len(self.svc.repo.list_validation_results(run.run_id)), 2)
+
+    def test_pdf_attachment_visual_spec_and_lakeview_colors(self) -> None:
+        from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
+        from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
+
+        # Build a PBIP mirror with colored visuals
+        pbip_root = Path(self.tmp.name) / "pbip_colors"
+        ws = pbip_root / "Color_Workspace"
+        model_dir = ws / "Sales_Model.SemanticModel"
+        report_dir = ws / "Sales_Exec.Report"
+        model_dir.mkdir(parents=True)
+        report_dir.mkdir(parents=True)
+        (model_dir / "model.bim").write_text(
+            json.dumps(
+                {
+                    "model": {
+                        "tables": [
+                            {
+                                "name": "SalesFact",
+                                "columns": [{"name": "Region", "dataType": "string"}, {"name": "Amount", "dataType": "double"}],
+                                "measures": [{"name": "Total Sales", "expression": "SUM(SalesFact[Amount])"}],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (report_dir / "definition.pbir").write_text(
+            json.dumps({"datasetReference": {"byPath": {"path": "../Sales_Model.SemanticModel"}}}),
+            encoding="utf-8",
+        )
+        (report_dir / "report.json").write_text(
+            json.dumps(
+                {
+                    "sections": [
+                        {
+                            "displayName": "Executive",
+                            "width": 1280,
+                            "height": 720,
+                            "visualContainers": [
+                                {
+                                    "x": 10,
+                                    "y": 20,
+                                    "width": 600,
+                                    "height": 340,
+                                    "config": json.dumps(
+                                        {
+                                            "singleVisual": {
+                                                "visualType": "barChart",
+                                                "prototypeQuery": {
+                                                    "From": [{"Name": "s", "Entity": "SalesFact"}],
+                                                    "Select": [
+                                                        {"Column": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Region"}, "Name": "SalesFact.Region"},
+                                                        {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total Sales"}, "Name": "SalesFact.Total Sales"},
+                                                    ],
+                                                },
+                                                "objects": {
+                                                    "dataPoint": [
+                                                        {"properties": {"fill": {"solid": {"color": {"expr": {"Literal": {"Value": "'#D9593D'"}}}}}}},
+                                                        {"properties": {"fill": {"solid": {"color": {"expr": {"Literal": {"Value": "'#212C4C'"}}}}}}},
+                                                    ]
+                                                },
+                                            }
+                                        }
+                                    ),
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        git_acc = self.svc.save_account(
+            account_id="",
+            name="Color Git Mirror",
+            plugin_id="fabric_git",
+            auth_mode="local_mirror",
+            config={"local_repo_path": str(pbip_root)},
+            secrets={},
+            actor="engineer@bank.com",
+            correlation_id="req_clr_1",
+        )
+        proj = self.svc.create_project(
+            name="Color Test Project",
+            execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=git_acc.account_id,
+            source_workspace_id="Color_Workspace",
+            source_workspace_name="Color_Workspace",
+            target_catalog="prod_gold",
+            target_schema="sales_migrated",
+            dim_date_table="prod_gold.common.dim_date",
+            actor="engineer@bank.com",
+            correlation_id="req_clr_2",
+        )
+        mf = self.svc.freeze_manifest(proj.project_id, ["Sales_Exec"], "engineer@bank.com", "req_clr_3")
+        self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_clr_4")
+
+        run = self.svc.start_run(mf.manifest_id, "engineer@bank.com", "idem_clr_1", "req_clr_5")
+        run = self.svc.complete_batch_and_advance(run.run_id, run.batches[0].batch_id, "engineer@bank.com", None, "req_clr_6")
+
+        wave2_batch = next(b for b in run.batches if b.wave == 2)
+        wave2_item = next(i for i in run.items if i.batch_id == wave2_batch.batch_id)
+        self.assertIsNotNone(wave2_item.artifact_path)
+
+        # Verify visual_spec extraction & Lakeview color palette injection
+        vspec = extract_visual_spec_from_pbit(wave2_item.artifact_path, report_name="Sales_Exec")
+        self.assertIn("#D9593D", vspec["color_palette"])
+        self.assertIn("#212C4C", vspec["color_palette"])
+        self.assertEqual(vspec["visual_type_counts"].get("barChart"), 1)
+
+        lvdash = json.loads(
+            build_lvdash_from_pbit(
+                pbit_path=wave2_item.artifact_path,
+                display_name="Sales_Exec",
+                target_catalog="prod_gold",
+                target_schema="sales_migrated",
+            )
+        )
+        self.assertIn("#D9593D", lvdash["uiSettings"]["theme"]["visualizationColors"])
+        # Horizontal barChart maps quantitative measure to x and categorical dimension to y
+        bar_widget = next(w["widget"] for w in lvdash["pages"][0]["layout"] if w["widget"].get("spec", {}).get("widgetType") == "bar")
+        self.assertEqual(bar_widget["spec"]["encodings"]["x"]["scale"]["type"], "quantitative")
+        self.assertEqual(bar_widget["spec"]["encodings"]["y"]["scale"]["type"], "categorical")
+
+        # Attach manual PDF and verify prompt + ZIP bundling
+        fake_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"
+        run = self.svc.attach_pdf_to_item(run.run_id, wave2_item.item_id, fake_pdf, "engineer@bank.com", "req_clr_7")
+        w2_after = next(b for b in run.batches if b.wave == 2)
+        self.assertIn("sales_exec.pdf", w2_after.generated_prompt)
+        self.assertIn("#D9593D", w2_after.generated_prompt)
+
+        zpath = self.svc.build_batch_zip(run.run_id, w2_after.batch_id)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("sales_exec.pbit", names)
+        self.assertIn("sales_exec.pdf", names)
+        self.assertIn("sales_exec_visual_spec.json", names)
+
+
+class TestRestApiLiveStartup(unittest.TestCase):
+    def test_health_and_oauth_routes(self) -> None:
+        from app.main import app
+
+        client = TestClient(app)
+        r = client.get("/api/v1/migration-factory/health")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "ok")
+        self.assertEqual(client.get("/api/v1/migration-factory/settings/accounts").status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

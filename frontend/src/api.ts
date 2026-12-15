@@ -1,0 +1,229 @@
+import type {
+  AuditEventRecord,
+  DiscoveredOption,
+  ManifestRecord,
+  MigrationProject,
+  MigrationRunRecord,
+  PlatformAccount,
+  PreflightResponse,
+  TableMappingRule,
+  ValidationResultRecord,
+} from './types';
+
+const BASE = '/api/v1/migration-factory';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data?.error?.message || `Request failed (${resp.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () => request<{ status: string; version: string; env: string; allow_self_approval: boolean; quotas: Record<string, { used: number; limit: number }> }>('/health'),
+
+  // Encrypted Account Vault & Live Resource Discovery
+  listAccounts: (pluginId?: string) =>
+    request<{ accounts: PlatformAccount[] }>(pluginId ? `/settings/accounts?plugin_id=${pluginId}` : '/settings/accounts'),
+
+  saveAccount: (payload: {
+    account_id?: string;
+    name: string;
+    plugin_id: string;
+    auth_mode: string;
+    config: Record<string, string>;
+    secrets: Record<string, string>;
+  }) => request<PlatformAccount>('/settings/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+
+  testAccount: (accountId: string) =>
+    request<{ status: string; message: string; account: PlatformAccount }>(`/settings/accounts/${accountId}/test`, {
+      method: 'POST',
+    }),
+
+  deleteAccount: (accountId: string) =>
+    request<{ status: string }>(`/settings/accounts/${accountId}`, { method: 'DELETE' }),
+
+  importEnvAccounts: () =>
+    request<{ imported_count: number; accounts: PlatformAccount[] }>('/settings/accounts/import-env', {
+      method: 'POST',
+    }),
+
+  startFabricDeviceOAuth: (tenantId = 'organizations') =>
+    request<{ flow_id: string; user_code: string; verification_uri: string; message: string }>(
+      '/settings/oauth/fabric/device-start',
+      { method: 'POST', body: JSON.stringify({ tenant_id: tenantId }) }
+    ),
+
+  pollFabricDeviceOAuth: (flowId: string) =>
+    request<{ status: string; username?: string; account?: PlatformAccount; error?: string }>(
+      `/settings/oauth/fabric/device-poll/${flowId}`
+    ),
+
+  discoverResources: (
+    pluginId: string,
+    payload: { resource_kind: string; account_id?: string; config?: Record<string, string> }
+  ) =>
+    request<{ plugin_id: string; resource_kind: string; account_id: string; options: DiscoveredOption[]; message: string }>(
+      `/endpoints/${pluginId}/discover`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  listProjects: () => request<{ projects: MigrationProject[] }>('/projects'),
+
+  createProject: (payload: {
+    name: string;
+    execution_mode: 'genie_two_wave' | 'direct_automated';
+    source_mode: string;
+    selection_mode: string;
+    source_account_id?: string;
+    source_workspace_id?: string;
+    source_workspace_name?: string;
+    target_account_id?: string;
+    target_catalog: string;
+    target_schema: string;
+    target_warehouse_path?: string;
+    staging_volume_path?: string;
+    dim_date_table: string;
+  }) => request<MigrationProject>('/projects', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateProject: (projectId: string, payload: Record<string, string>) =>
+    request<MigrationProject>(`/projects/${projectId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+
+  deleteProject: (projectId: string) =>
+    request<{ status: string; project_id: string }>(`/projects/${projectId}`, { method: 'DELETE' }),
+
+  getPreflight: (projectId: string) => request<PreflightResponse>(`/projects/${projectId}/preflight`),
+
+  overrideReport: (projectId: string, reportId: string, body: { retired?: boolean; gold_view_resolved?: boolean }) =>
+    request<PreflightResponse>(`/projects/${projectId}/reports/${reportId}/override`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getMappings: (projectId: string) => request<{ mappings: TableMappingRule[] }>(`/projects/${projectId}/mappings`),
+
+  saveMappings: (projectId: string, mappings: TableMappingRule[]) =>
+    request<{ mappings: TableMappingRule[] }>(`/projects/${projectId}/mappings`, {
+      method: 'PUT',
+      body: JSON.stringify({ mappings }),
+    }),
+
+  listManifests: (projectId?: string) =>
+    request<{ manifests: ManifestRecord[] }>(projectId ? `/manifests?project_id=${projectId}` : '/manifests'),
+
+  freezeManifest: (projectId: string, reportIds: string[]) =>
+    request<ManifestRecord>('/manifests', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: projectId, report_ids: reportIds }),
+    }),
+
+  approveManifest: (
+    manifestId: string,
+    payload: { manifest_sha256: string; target_catalog: string; target_schema: string; approver: string; reason: string }
+  ) =>
+    request<{ manifest: ManifestRecord }>(`/manifests/${manifestId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listRuns: (projectId?: string) =>
+    request<{ runs: MigrationRunRecord[] }>(projectId ? `/runs?project_id=${projectId}` : '/runs'),
+
+  startRun: (manifestId: string) =>
+    request<MigrationRunRecord>('/runs', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': `run_${manifestId}_${Date.now()}` },
+      body: JSON.stringify({ manifest_id: manifestId }),
+    }),
+
+  completeBatch: (runId: string, batchId: string, notes?: string) =>
+    request<MigrationRunRecord>(`/runs/${runId}/batches/${batchId}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ notes: notes || 'Verified in Genie Code status card' }),
+    }),
+
+  getValidation: (runId: string) => request<{ results: ValidationResultRecord[] }>(`/runs/${runId}/validation`),
+
+  acceptException: (evidenceId: string, reason: string) =>
+    request<{ evidence_id: string; status: string }>(`/validation/${evidenceId}/exception`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  promoteRun: (runId: string) =>
+    request<{
+      branch: string;
+      release_dir: string;
+      exported_files: string[];
+      live_dashboards?: { name: string; dashboard_id: string; url: string }[];
+      databricks_dashboards_url?: string;
+      dabs_command: string;
+    }>(`/runs/${runId}/promote`, {
+      method: 'POST',
+    }),
+
+  deployItemToDatabricks: (runId: string, itemId: string) =>
+    request<{ dashboard_id: string; display_name: string; url: string; action?: string }>(
+      `/runs/${runId}/items/${itemId}/deploy-databricks`,
+      { method: 'POST' }
+    ),
+
+  rollbackItem: (runId: string, itemId: string) =>
+    request<{ run_id: string; item_id: string; results: { display_name: string; ok: boolean; detail: string }[] }>(
+      `/runs/${runId}/items/${itemId}/rollback`,
+      { method: 'POST' }
+    ),
+
+  rollbackRun: (runId: string, targetStage: 'full_rollback' | 'wave2' | 'wave1') =>
+    request<{ run: MigrationRunRecord; target_stage: string; rollback_results: { display_name: string; ok: boolean; detail: string }[] }>(
+      `/runs/${runId}/rollback`,
+      { method: 'POST', body: JSON.stringify({ target_stage: targetStage }) }
+    ),
+
+  listSnapshots: (runId: string) =>
+    request<{
+      snapshots: {
+        snapshot_id: string;
+        item_id: string;
+        asset_type: string;
+        display_name: string;
+        target_object_id: string;
+        action_taken: string;
+        has_previous_payload: boolean;
+        rolled_back: boolean;
+        created_at: string;
+        rolled_back_at: string | null;
+      }[];
+    }>(`/runs/${runId}/snapshots`),
+
+  artifactDownloadUrl: (runId: string, itemId: string) => `${BASE}/runs/${runId}/items/${itemId}/artifact`,
+
+  itemPdfDownloadUrl: (runId: string, itemId: string) => `${BASE}/runs/${runId}/items/${itemId}/pdf`,
+
+  attachItemPdf: async (runId: string, itemId: string, file: File): Promise<MigrationRunRecord> => {
+    const form = new FormData();
+    form.append('file', file);
+    const resp = await fetch(`${BASE}/runs/${runId}/items/${itemId}/attach-pdf`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data?.error?.message || `PDF upload failed (${resp.status})`);
+    }
+    return data as MigrationRunRecord;
+  },
+
+  batchZipDownloadUrl: (runId: string, batchId: string) => `${BASE}/runs/${runId}/batches/${batchId}/download-zip`,
+
+  listAudit: () => request<{ events: AuditEventRecord[] }>('/audit'),
+};
+

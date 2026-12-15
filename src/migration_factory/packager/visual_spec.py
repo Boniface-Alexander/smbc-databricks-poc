@@ -1,0 +1,311 @@
+"""
+Power BI Visual Layout, Chart Type & Theme Color Palette Extractor.
+
+Extracts exact chart types, grid positions, theme colors, and per-visual hex colors
+directly from Power BI Report/Layout and StaticResources (BaseTheme/CustomTheme JSON),
+so both Genie Code `/importBI` prompts and Lakeview `.lvdash.json` preserve Power BI
+visual fidelity even when a workspace cannot auto-export PDFs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+_HEX_RE = re.compile(r"#([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
+
+# Standard neutral/chrome greys & pure black/white that shouldn't crowd out chart series colors
+_NEUTRAL_HEXES = {
+    "#FFFFFF",
+    "#000000",
+    "#F5F5F5",
+    "#F6F6F6",
+    "#F2F2F2",
+    "#EDEDED",
+    "#E6E6E6",
+    "#E5E5E5",
+    "#DDDFE7",
+    "#CCCCCC",
+    "#C7C8CE",
+    "#B3B3B3",
+    "#999999",
+    "#808080",
+    "#666666",
+    "#4D4D4D",
+    "#333333",
+    "#1A1A1A",
+}
+
+_DECORATIVE_VISUALS = {"basicShape", "shape", "actionButton", "image", "textbox", "pageNavigator", "bookmarkNavigator"}
+
+# Power BI Classic Default Theme palette (Teal, Charcoal, Coral, Gold, Slate, Sky, Peach, Plum)
+_PBI_DEFAULT_PALETTE = [
+    "#01B8AA",
+    "#374649",
+    "#FD625E",
+    "#F2C80F",
+    "#5F6B6D",
+    "#8AD4EB",
+    "#FE9666",
+    "#A66999",
+]
+
+
+def _is_low_saturation_grey(hex_color: str) -> bool:
+    if hex_color in _NEUTRAL_HEXES:
+        return True
+    try:
+        r = int(hex_color[1:3], 16)
+        g = int(hex_color[3:5], 16)
+        b = int(hex_color[5:7], 16)
+        # Near-grey (R, G, B within 12 units of each other)
+        return max(r, g, b) - min(r, g, b) <= 12
+    except Exception:
+        return False
+
+
+def _extract_title(sv: dict[str, Any]) -> str:
+    try:
+        for obj in ((sv.get("vcObjects") or {}).get("title")) or []:
+            lit = (((obj.get("properties") or {}).get("text") or {}).get("expr") or {}).get("Literal") or {}
+            val = str(lit.get("Value") or "").strip().strip("'\"")
+            if val:
+                return val
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_hex_colors(obj: Any) -> list[str]:
+    if not obj:
+        return []
+    raw = json.dumps(obj)
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _HEX_RE.finditer(raw):
+        h = f"#{m.group(1).upper()}"
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def extract_visual_spec(
+    report_json: dict[str, Any],
+    static_resources: dict[str, bytes] | None = None,
+    report_name: str = "",
+) -> dict[str, Any]:
+    """Extracts Power BI theme, brand/series color palette, chart inventory, and per-page layout."""
+    static_res = static_resources or {}
+    cfg_raw = report_json.get("config")
+    cfg = json.loads(cfg_raw) if isinstance(cfg_raw, str) else (cfg_raw or {})
+    theme_coll = cfg.get("themeCollection") or {}
+    theme_name = str(
+        (theme_coll.get("customTheme") or {}).get("name")
+        or (theme_coll.get("baseTheme") or {}).get("name")
+        or "Default Power BI Theme"
+    )
+
+    theme_data_colors: list[str] = []
+    bg_color = ""
+    fg_color = ""
+
+    # 1. Inspect any theme JSON embedded in StaticResources
+    for path, raw_bytes in static_res.items():
+        if not path.lower().endswith(".json"):
+            continue
+        try:
+            tdoc = json.loads(raw_bytes.decode("utf-8-sig", errors="ignore"))
+            if isinstance(tdoc, dict):
+                if tdoc.get("name"):
+                    theme_name = str(tdoc["name"])
+                for c in tdoc.get("dataColors") or []:
+                    if isinstance(c, str) and _HEX_RE.match(c.strip()):
+                        h = c.strip().upper()[:7]
+                        if h not in theme_data_colors:
+                            theme_data_colors.append(h)
+                if not bg_color and isinstance(tdoc.get("background"), str) and _HEX_RE.match(tdoc["background"]):
+                    bg_color = tdoc["background"].upper()[:7]
+                if not fg_color and isinstance(tdoc.get("foreground"), str) and _HEX_RE.match(tdoc["foreground"]):
+                    fg_color = tdoc["foreground"].upper()[:7]
+        except Exception:
+            continue
+
+    # 2. Walk every page & visual container
+    visual_type_counts: dict[str, int] = {}
+    accent_colors: list[str] = []
+    all_explicit_colors: list[str] = []
+    pages_out: list[dict[str, Any]] = []
+
+    for s_idx, sec in enumerate(report_json.get("sections") or []):
+        page_name = str(sec.get("displayName") or f"Page {s_idx + 1}")
+        page_w = int(sec.get("width") or 1280)
+        page_h = int(sec.get("height") or 720)
+        page_visuals: list[dict[str, Any]] = []
+
+        for vc in sec.get("visualContainers") or []:
+            try:
+                vcfg = json.loads(vc.get("config") or "{}") if isinstance(vc.get("config"), str) else (vc.get("config") or {})
+            except Exception:
+                continue
+            sv = vcfg.get("singleVisual") or {}
+            vt = str(sv.get("visualType") or "")
+            if not vt:
+                continue
+            # Skip hidden bookmark visuals so hidden layers never pollute charts or palette
+            if str((sv.get("display") or {}).get("mode") or "").lower() == "hidden":
+                continue
+            visual_type_counts[vt] = visual_type_counts.get(vt, 0) + 1
+
+            if vt in _DECORATIVE_VISUALS:
+                continue
+
+            # Extract explicit series/dataPoint colors ONLY from active selectors matching this visual's actual Select columns
+            # (Power BI ignores orphaned selectors referencing columns no longer bound to the visual)
+            pq = sv.get("prototypeQuery") or {}
+            src_map = {str(f.get("Name")): str(f.get("Entity")) for f in (pq.get("From") or []) if f.get("Name") and f.get("Entity")}
+            bound_cols: set[tuple[str, str]] = set()
+            bound_select_names: set[str] = set()
+            for sel in pq.get("Select") or []:
+                if sel.get("Name"):
+                    bound_select_names.add(str(sel["Name"]))
+                col_n = sel.get("Column") or {}
+                src_a = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+                prop_n = str(col_n.get("Property") or "")
+                if src_a in src_map and prop_n:
+                    bound_cols.add((src_map[src_a], prop_n))
+
+            active_dp_entries: list[Any] = []
+            for dp_entry in ((sv.get("objects") or {}).get("dataPoint") or []):
+                if not isinstance(dp_entry, dict):
+                    continue
+                # Skip conditional-formatting FillRule gradients (not categorical series colors)
+                fill_expr = (((dp_entry.get("properties") or {}).get("fill") or {}).get("solid") or {}).get("color", {}).get("expr", {})
+                if isinstance(fill_expr, dict) and "FillRule" in fill_expr:
+                    continue
+                sel_node = dp_entry.get("selector")
+                if not sel_node:
+                    active_dp_entries.append(dp_entry)
+                    continue
+                if isinstance(sel_node, dict) and "metadata" in sel_node:
+                    if str(sel_node["metadata"]) in bound_select_names:
+                        active_dp_entries.append(dp_entry)
+                    continue
+                sel_json = json.dumps(sel_node)
+                sel_pairs = set(
+                    re.findall(r'"Entity"\s*:\s*"([^"]+)"[^}]*"Property"\s*:\s*"([^"]+)"', sel_json)
+                )
+                if sel_pairs and (sel_pairs & bound_cols):
+                    active_dp_entries.append(dp_entry)
+
+            dp_colors = _extract_hex_colors(active_dp_entries)
+            for h in dp_colors:
+                if h not in all_explicit_colors:
+                    all_explicit_colors.append(h)
+                if not _is_low_saturation_grey(h) and h not in accent_colors:
+                    accent_colors.append(h)
+
+            # Extract bound field names from projections
+            proj_fields: list[str] = []
+            for role, items in (sv.get("projections") or {}).items():
+                if not isinstance(items, list):
+                    continue
+                for it in items:
+                    qref = str((it or {}).get("queryRef") or "")
+                    if qref:
+                        proj_fields.append(f"{role}:{qref}")
+
+            page_visuals.append(
+                {
+                    "title": _extract_title(sv) or vt,
+                    "visual_type": vt,
+                    "x": round(float(vc.get("x") or 0), 1),
+                    "y": round(float(vc.get("y") or 0), 1),
+                    "width": round(float(vc.get("width") or 0), 1),
+                    "height": round(float(vc.get("height") or 0), 1),
+                    "fields": proj_fields[:8],
+                    "colors": [h for h in dp_colors if not _is_low_saturation_grey(h)][:6],
+                }
+            )
+
+        pages_out.append(
+            {
+                "page_name": page_name,
+                "width": page_w,
+                "height": page_h,
+                "data_visual_count": len(page_visuals),
+                "visuals": page_visuals,
+            }
+        )
+
+    # Combine theme dataColors + extracted non-grey accent colors (preserving order, deduplicated)
+    palette: list[str] = []
+    for c in theme_data_colors + accent_colors:
+        if c not in palette:
+            palette.append(c)
+    if not palette:
+        palette = list(_PBI_DEFAULT_PALETTE)
+
+    data_visual_types = {k: v for k, v in visual_type_counts.items() if k not in _DECORATIVE_VISUALS}
+
+    return {
+        "report_name": report_name,
+        "theme_name": theme_name,
+        "color_palette": palette[:12],
+        "background_color": bg_color or "#FFFFFF",
+        "foreground_color": fg_color or "#1A1A1A",
+        "all_explicit_colors": all_explicit_colors[:20],
+        "visual_type_counts": data_visual_types,
+        "total_visual_containers": sum(visual_type_counts.values()),
+        "pages": pages_out,
+    }
+
+
+def extract_visual_spec_from_pbit(pbit_path: str | Path, report_name: str = "") -> dict[str, Any]:
+    """Loads Report/Layout + StaticResources from a .pbit archive and returns extract_visual_spec()."""
+    p = Path(pbit_path)
+    if not p.exists():
+        return extract_visual_spec({}, {}, report_name=report_name)
+    report_json: dict[str, Any] = {}
+    static_res: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            for member in zf.namelist():
+                if member == "Report/Layout":
+                    raw = zf.read(member)
+                    try:
+                        txt = raw.decode("utf-16-le")
+                    except UnicodeDecodeError:
+                        txt = raw.decode("utf-8", errors="ignore")
+                    report_json = json.loads(txt.lstrip("\ufeff").replace("\x00", ""))
+                elif member.startswith("Report/StaticResources/"):
+                    static_res[member] = zf.read(member)
+    except Exception:
+        pass
+    return extract_visual_spec(report_json, static_res, report_name=report_name)
+
+
+def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None = None) -> str:
+    """Formats a compact, high-signal visual & color instruction block for Genie Code /importBI."""
+    name = spec.get("report_name") or "Report"
+    palette = spec.get("color_palette") or []
+    vt_counts = spec.get("visual_type_counts") or {}
+    pages = spec.get("pages") or []
+
+    vt_str = ", ".join(f"{k}×{v}" for k, v in sorted(vt_counts.items(), key=lambda kv: -kv[1])) or "standard visuals"
+    pal_str = ", ".join(palette[:8]) if palette else "(Power BI default palette)"
+
+    lines = [f"  - **{name}**:"]
+    if pdf_filename:
+        lines.append(f"      Visual Reference PDF: `{pdf_filename}` (MATCH exact layout, chart types & colors from this PDF)")
+    lines.append(f"      Color Palette ({spec.get('theme_name', 'Theme')}): {pal_str}")
+    lines.append(f"      Chart Types: {vt_str}")
+    for pg in pages[:5]:
+        v_brief = ", ".join(f"{v['visual_type']}({v['title'][:28]})" for v in (pg.get("visuals") or [])[:6])
+        if v_brief:
+            lines.append(f"      Page '{pg['page_name']}': {v_brief}")
+    return "\n".join(lines)
+
