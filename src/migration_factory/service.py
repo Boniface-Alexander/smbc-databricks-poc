@@ -1120,8 +1120,10 @@ class MigrationFactoryService:
             if snake in by_ex:
                 return by_ex[snake]
             by_nm = {_norm_key(c): (c, t) for c, t in uc_cols}
-            if _norm_key(mapped_name) in by_nm:
-                return by_nm[_norm_key(mapped_name)]
+            spelled_out = mapped_name.replace("%", " pct ")
+            for candidate in (mapped_name, spelled_out, f"col_{mapped_name}", f"col_{spelled_out}"):
+                if _norm_key(candidate) in by_nm:
+                    return by_nm[_norm_key(candidate)]
             return None
 
         # Pre-fetch each unique semantic model ONCE in parallel (skip slow Report/Layout downloads!)
@@ -1243,7 +1245,7 @@ class MigrationFactoryService:
                     ]
                     # Skip disconnected parameter-only tables that aren't in Databricks (e.g. What-If slider tables)
                     matched_sch, matched_tbl, renames = _match_uc_tbl(mid, tname, preferred_schema)
-                    if is_param_only and not matched_tbl:
+                    if (is_param_only or not raw_cols) and not matched_tbl:
                         continue
 
                     uc_cols = uc_catalog_map.get(matched_sch or "", {}).get(matched_tbl or "", []) if matched_tbl else []

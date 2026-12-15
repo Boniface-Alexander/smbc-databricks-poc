@@ -859,7 +859,21 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         pbip_root = Path(self.tmp.name) / "pbip_avail"
         ws = pbip_root / "Avail_Workspace"
         for mname, tables in [
-            ("Model_Ready", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "Revenue", "dataType": "double"}]}]),
+            (
+                "Model_Ready",
+                [
+                    {
+                        "name": "SalesFact",
+                        "columns": [
+                            {"name": "ProductID", "dataType": "int64"},
+                            {"name": "Revenue", "dataType": "double"},
+                            {"name": "Date", "dataType": "dateTime"},
+                            {"name": "Margin %", "dataType": "double"},
+                        ],
+                    },
+                    {"name": "Measures Only", "columns": [], "measures": [{"name": "Total", "expression": "SUM(SalesFact[Revenue])"}]},
+                ],
+            ),
             ("Model_Cols", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "MissingCol", "dataType": "double"}]}]),
             ("Model_Tbls", [{"name": "MissingTable", "columns": [{"name": "Id", "dataType": "int64"}]}]),
         ]:
@@ -905,7 +919,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         )
 
         fake_dbx = MagicMock()
-        gold_schema = {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE")]}
+        gold_schema = {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE"), ("COL_DATE", "TIMESTAMP"), ("MARGIN_PCT", "DOUBLE")]}
         catalogs = {
             "prod_gold": {"sales_analytics": gold_schema, "other_schema": {"missing_table": [("Id", "BIGINT")]}},
             "prod_bronze": {"raw": {"sales_fact": [("ProductID", "BIGINT"), ("MissingCol", "DOUBLE")]}},
