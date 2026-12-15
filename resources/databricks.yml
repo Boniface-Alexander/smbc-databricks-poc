@@ -17,6 +17,15 @@ variables:
   warehouse_id:
     description: Serverless SQL Warehouse ID
     default: "<configure-warehouse-id>"
+  project_id:
+    description: Migration project the discovery job scans
+    default: "<configure-project-id>"
+  manifest_id:
+    description: Approved migration plan the packager job stages
+    default: "<configure-manifest-id>"
+  run_id:
+    description: Migration run the validation and promotion jobs act on
+    default: "<configure-run-id>"
 
 resources:
   jobs:
@@ -27,7 +36,7 @@ resources:
           python_wheel_task:
             package_name: migration_factory
             entry_point: job_discovery
-            parameters: ["--target", "${bundle.target}"]
+            parameters: ["--project-id", "${var.project_id}"]
 
     preflight_sanitizer_packager:
       name: "[${bundle.target}] BI Migration Factory — Sanitizer & .pbit Packager"
@@ -36,7 +45,7 @@ resources:
           python_wheel_task:
             package_name: migration_factory
             entry_point: job_packager
-            parameters: ["--staging-root", "/Volumes/${var.factory_catalog}/${var.factory_schema}/staging"]
+            parameters: ["--manifest-id", "${var.manifest_id}"]
 
     reconcile_and_validate:
       name: "[${bundle.target}] BI Migration Factory — Reconciliation & V1-V10 Validation"
@@ -45,7 +54,7 @@ resources:
           python_wheel_task:
             package_name: migration_factory
             entry_point: job_validate
-            parameters: ["--warehouse-id", "${var.warehouse_id}"]
+            parameters: ["--run-id", "${var.run_id}"]
 
     git_dabs_promoter:
       name: "[${bundle.target}] BI Migration Factory — Git & DABs Promoter"
@@ -54,7 +63,7 @@ resources:
           python_wheel_task:
             package_name: migration_factory
             entry_point: job_promote
-            parameters: ["--target", "${bundle.target}"]
+            parameters: ["--run-id", "${var.run_id}"]
 
 targets:
   dev:

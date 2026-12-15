@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 import zipfile
+from datetime import date, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 import httpx
 
 from migration_factory.models import LayoutFormat
+from migration_factory.packager.pbir_adapter import pbir_to_legacy_report_json
 from migration_factory.ports import LayoutBundle, ModelBundle
 
 # Microsoft Azure CLI / Power BI first-party public client ID supporting delegated Fabric & Power BI scopes
@@ -24,6 +26,30 @@ PBI_SCOPE = "https://analysis.windows.net/powerbi/api/.default"
 
 _FLOW_LOCK = threading.Lock()
 _DEVICE_FLOWS: dict[str, dict[str, Any]] = {}
+
+# Power BI executeQueries allows 120 requests per minute per user.
+DAX_MIN_INTERVAL_S = 60.0 / 110
+DAX_MAX_ATTEMPTS = 4
+
+
+class MinIntervalThrottle:
+    def __init__(self, min_interval_s: float) -> None:
+        self._min_interval_s = min_interval_s
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+
+    def wait(self) -> float:
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self._min_interval_s
+        delay = slot - now
+        if delay > 0:
+            time.sleep(delay)
+        return delay
+
+
+_DAX_THROTTLE = MinIntervalThrottle(DAX_MIN_INTERVAL_S)
 
 
 def format_entra_error(resp: httpx.Response) -> str:
@@ -439,6 +465,7 @@ class LiveFabricClient:
                     name=report_name,
                     model_id=model_id,
                     layout_format=LayoutFormat.PBIR_ENHANCED.value,
+                    report_json=pbir_to_legacy_report_json(pbir_parts),
                     pbir_parts=pbir_parts,
                     static_resources=static_res,
                 )
@@ -501,12 +528,17 @@ class LiveFabricClient:
 
     def execute_dax(self, workspace_id: str, dataset_id: str, dax_query: str) -> list[dict[str, Any]]:
         pbi_token = self._get_token(PBI_SCOPE)
-        r = httpx.post(
-            f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/datasets/{dataset_id}/executeQueries",
-            headers={"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"},
-            json={"queries": [{"query": dax_query}], "serializerSettings": {"includeNulls": True}},
-            timeout=30.0,
-        )
+        for attempt in range(DAX_MAX_ATTEMPTS):
+            _DAX_THROTTLE.wait()
+            r = httpx.post(
+                f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/datasets/{dataset_id}/executeQueries",
+                headers={"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"},
+                json={"queries": [{"query": dax_query}], "serializerSettings": {"includeNulls": True}},
+                timeout=30.0,
+            )
+            if r.status_code != 429 or attempt == DAX_MAX_ATTEMPTS - 1:
+                break
+            time.sleep(min(float(r.headers.get("Retry-After") or 2 ** (attempt + 1)), 60.0))
         r.raise_for_status()
         results = r.json().get("results") or []
         if not results:
@@ -520,26 +552,55 @@ class LiveFabricClient:
         report_id: str,
         timeout_s: float = 75.0,
     ) -> tuple[bytes | None, str]:
+        return self._export_report_file(workspace_id, report_id, "PDF", timeout_s)
+
+    def export_report_screenshots(
+        self,
+        workspace_id: str,
+        report_id: str,
+        timeout_s: float = 75.0,
+    ) -> tuple[list[bytes], str]:
+        """One PNG per report page. Power BI returns a single .png for one page and a .zip of them for several."""
+        content, status = self._export_report_file(workspace_id, report_id, "PNG", timeout_s)
+        if not content:
+            return [], status
+        if not content.startswith(b"PK"):
+            return [content], "Exported 1 page screenshot"
+        try:
+            with zipfile.ZipFile(BytesIO(content), "r") as zf:
+                pages = [zf.read(n) for n in sorted(zf.namelist()) if n.lower().endswith(".png")]
+        except zipfile.BadZipFile:
+            return [], "PNG export returned an unreadable archive."
+        return pages, f"Exported {len(pages)} page screenshot(s)"
+
+    def _export_report_file(
+        self,
+        workspace_id: str,
+        report_id: str,
+        export_format: str,
+        timeout_s: float,
+    ) -> tuple[bytes | None, str]:
         """
-        Exports a rendered PDF visual reference of a Power BI report via the Power BI REST ExportTo API.
+        Exports a rendered visual reference of a Power BI report via the Power BI REST ExportTo API.
         Works automatically on Fabric F-SKU / Premium P-SKU / Embedded A-SKU capacities; degrades
-        gracefully with a clear explanation on Pro/Personal shared capacities.
+        gracefully with a clear explanation on Pro/Personal shared capacities. PNG also needs the
+        "Export reports as image files" tenant setting, which is off by default.
         """
         try:
             pbi_token = self._get_token(PBI_SCOPE)
         except Exception as exc:
-            return None, f"PDF export skipped (Power BI token unavailable): {exc}"
+            return None, f"{export_format} export skipped (Power BI token unavailable): {exc}"
 
         headers = {"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"}
         base_url = f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}"
         resp: httpx.Response | None = None
         for attempt in range(4):
             try:
-                resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": "PDF"}, timeout=30.0)
+                resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
                 # Personal workspace ("My workspace") requires /myorg/reports/{id}/ExportTo without /groups/{ws_id}
                 if resp.status_code == 401 and "GroupNotAccessible" in resp.text:
                     base_url = f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}"
-                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": "PDF"}, timeout=30.0)
+                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
                 if resp.status_code == 429 and attempt < 3:
                     retry_after = float(resp.headers.get("Retry-After") or (2 ** (attempt + 1)))
                     time.sleep(min(retry_after, 15.0))
@@ -547,11 +608,11 @@ class LiveFabricClient:
                 break
             except Exception as exc:
                 if attempt == 3:
-                    return None, f"PDF export request failed: {exc}"
+                    return None, f"{export_format} export request failed: {exc}"
                 time.sleep(1.5 * (attempt + 1))
 
         if resp is None:
-            return None, "PDF export request returned no response."
+            return None, f"{export_format} export request returned no response."
 
         if resp.status_code not in (200, 202):
             txt = resp.text or ""
@@ -560,11 +621,11 @@ class LiveFabricClient:
                     None,
                     "Workspace is on Pro/shared capacity (Microsoft requires Fabric F-SKU / Premium capacity for automated ExportTo PDF). Visual & color spec extracted from .pbit automatically; you can also attach a manual PDF.",
                 )
-            return None, f"PDF export skipped (HTTP {resp.status_code}): {txt[:180]}"
+            return None, f"{export_format} export skipped (HTTP {resp.status_code}): {txt[:180]}"
 
         export_id = str((resp.json() or {}).get("id") or "")
         if not export_id:
-            return None, "PDF export returned no job id."
+            return None, f"{export_format} export returned no job id."
 
         poll_url = f"{base_url}/exports/{export_id}"
         deadline = time.time() + timeout_s
@@ -579,15 +640,108 @@ class LiveFabricClient:
                 if status == "Succeeded":
                     fr = httpx.get(f"{poll_url}/file", headers={"Authorization": f"Bearer {pbi_token}"}, timeout=60.0)
                     if fr.status_code == 200 and fr.content:
-                        return fr.content, f"Exported rendered PDF ({len(fr.content) / 1024:.1f} KB)"
-                    return None, f"PDF download failed (HTTP {fr.status_code})."
+                        return fr.content, f"Exported rendered {export_format} ({len(fr.content) / 1024:.1f} KB)"
+                    return None, f"{export_format} download failed (HTTP {fr.status_code})."
                 if status in ("Failed", "Cancelled"):
                     err_detail = (pdata.get("error") or {}).get("message") or status
-                    return None, f"PDF export {status.lower()}: {err_detail}"
+                    return None, f"{export_format} export {status.lower()}: {err_detail}"
             except Exception as exc:
-                return None, f"PDF export polling error: {exc}"
+                return None, f"{export_format} export polling error: {exc}"
 
-        return None, f"PDF export timed out after {int(timeout_s)}s."
+        return None, f"{export_format} export timed out after {int(timeout_s)}s."
+
+    @staticmethod
+    def _capacity_sku(capacity_id: str, fabric_token: str) -> str:
+        try:
+            r = httpx.get(
+                "https://api.fabric.microsoft.com/v1/capacities",
+                headers={"Authorization": f"Bearer {fabric_token}"},
+                timeout=15.0,
+            )
+            if r.status_code != 200:
+                return ""
+            match = next((c for c in (r.json().get("value") or []) if str(c.get("id") or "").lower() == capacity_id.lower()), None)
+            return str((match or {}).get("sku") or "")
+        except Exception:
+            return ""
+
+    def count_report_pages(self, workspace_id: str, report_id: str) -> int | None:
+        try:
+            headers = {"Authorization": f"Bearer {self._get_token(PBI_SCOPE)}"}
+            r = httpx.get(
+                f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}/pages",
+                headers=headers,
+                timeout=20.0,
+            )
+            if r.status_code == 401 and "GroupNotAccessible" in (r.text or ""):
+                r = httpx.get(f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}/pages", headers=headers, timeout=20.0)
+            if r.status_code != 200:
+                return None
+            return len(r.json().get("value") or [])
+        except Exception:
+            return None
+
+    def fetch_report_view_events(self, days: int, today: date) -> list[dict[str, Any]] | None:
+        """ViewReport activity for the last `days` days from the admin activity log; None when the caller may not read it."""
+        try:
+            headers = {"Authorization": f"Bearer {self._get_token(PBI_SCOPE)}"}
+        except Exception:
+            return None
+        events: list[dict[str, Any]] = []
+        for offset in range(days):
+            day = (today - timedelta(days=offset)).isoformat()
+            url: str | None = (
+                "https://api.powerbi.com/v1.0/myorg/admin/activityevents"
+                f"?startDateTime='{day}T00:00:00Z'&endDateTime='{day}T23:59:59Z'&$filter=Activity eq 'ViewReport'"
+            )
+            while url:
+                try:
+                    resp = httpx.get(url, headers=headers, timeout=30.0)
+                except Exception:
+                    return None
+                if resp.status_code == 429:
+                    time.sleep(min(float(resp.headers.get("Retry-After") or 5), 60.0))
+                    continue
+                if resp.status_code != 200:
+                    return None
+                body = resp.json() or {}
+                events.extend(body.get("activityEventEntities") or [])
+                url = body.get("continuationUri") if not body.get("lastResultSet") else None
+        return events
+
+    def list_sensitivity_labels(self, workspace_id: str, timeout_s: float = 40.0) -> dict[str, str] | None:
+        """Maps report id to sensitivity label id through the admin metadata scan; None when the caller may not scan."""
+        try:
+            headers = {"Authorization": f"Bearer {self._get_token(PBI_SCOPE)}", "Content-Type": "application/json"}
+            admin = "https://api.powerbi.com/v1.0/myorg/admin/workspaces"
+            started = httpx.post(f"{admin}/getInfo", headers=headers, json={"workspaces": [workspace_id]}, timeout=20.0)
+            if started.status_code not in (200, 202):
+                return None
+            scan_id = str((started.json() or {}).get("id") or "")
+            if not scan_id:
+                return None
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                status = httpx.get(f"{admin}/scanStatus/{scan_id}", headers=headers, timeout=20.0)
+                if status.status_code != 200:
+                    return None
+                state = str((status.json() or {}).get("status") or "")
+                if state == "Succeeded":
+                    result = httpx.get(f"{admin}/scanResult/{scan_id}", headers=headers, timeout=30.0)
+                    if result.status_code != 200:
+                        return None
+                    return {
+                        str(rep.get("id")): str((rep.get("sensitivityLabel") or {}).get("labelId") or "")
+                        for ws in (result.json().get("workspaces") or [])
+                        for rep in (ws.get("reports") or [])
+                        if rep.get("id")
+                    }
+                if state in ("Failed", "Cancelled"):
+                    return None
+                time.sleep(2.0)
+            return None
+        except Exception:
+            return None
 
     def check_workspace_capacity(self, workspace_id: str) -> dict[str, Any]:
         """Checks whether a Fabric/Power BI workspace is on dedicated capacity (supports automated PDF export)."""
@@ -602,15 +756,21 @@ class LiveFabricClient:
                 ws = r.json() or {}
                 cap_id = str(ws.get("capacityId") or "")
                 ws_type = str(ws.get("type") or "Workspace")
-                dedicated = bool(cap_id) and ws_type.lower() != "personal"
+                capacity_sku = self._capacity_sku(cap_id, token) if cap_id else ""
+                premium_per_user = capacity_sku.upper().startswith("PP")
+                dedicated = bool(cap_id) and ws_type.lower() != "personal" and not premium_per_user
                 return {
                     "dedicated_capacity": dedicated,
                     "capacity_id": cap_id,
+                    "capacity_sku": capacity_sku,
+                    "premium_per_user": premium_per_user,
                     "workspace_type": ws_type,
                     "auto_pdf_supported": dedicated,
                     "message": (
                         "Fabric Dedicated Capacity detected — automated PDF visual export enabled."
                         if dedicated
+                        else "Premium Per User workspace detected — Power BI does not support automated export there (manual attach available in Step 5)."
+                        if premium_per_user
                         else "Pro / Personal workspace detected — visual & color spec auto-extracted from .pbit (manual PDF attach available in Step 5)."
                     ),
                 }
@@ -690,6 +850,27 @@ class LocalFabricGitClient:
                 data = cand.read_bytes()
                 return data, f"Loaded sibling PDF from Git mirror ({len(data) / 1024:.1f} KB)"
         return None, "Local Git mirror has no sibling PDF (visual & color spec extracted from .pbit automatically)."
+
+    def export_report_screenshots(self, workspace_id: str, report_id: str, timeout_s: float = 10.0) -> tuple[list[bytes], str]:
+        ws_dir = self._ws_dir(workspace_id)
+        found = sorted({*ws_dir.glob(f"{report_id}*.png"), *(ws_dir / f"{report_id}.Report").glob("*.png")})
+        if not found:
+            return [], "Local Git mirror has no sibling page screenshots."
+        return [f.read_bytes() for f in found], f"Loaded {len(found)} sibling page screenshot(s) from Git mirror"
+
+    def count_report_pages(self, workspace_id: str, report_id: str) -> int | None:
+        report_dir = self._ws_dir(workspace_id) / f"{report_id}.Report"
+        legacy = report_dir / "report.json"
+        try:
+            if legacy.exists():
+                return len(json.loads(legacy.read_text(encoding="utf-8")).get("sections") or [])
+            pages = list((report_dir / "definition" / "pages").glob("*/page.json"))
+            return len(pages) if pages else None
+        except Exception:
+            return None
+
+    def list_sensitivity_labels(self, workspace_id: str) -> dict[str, str] | None:
+        return None
 
     def check_workspace_capacity(self, workspace_id: str) -> dict[str, Any]:
         return {

@@ -402,6 +402,32 @@ def _resolve_projection_col(
     return found
 
 
+CARD_VISUAL_TYPES = {"card", "multiRowCard", "kpi", "gauge"}
+
+
+def card_measures_by_title(pbit_path: str | Path) -> dict[str, str]:
+    """Maps each KPI card's displayed title (lower-cased) to the Power BI measure it shows."""
+    try:
+        with zipfile.ZipFile(pbit_path, "r") as zf:
+            layout_doc = json.loads(zf.read("Report/Layout").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+    except Exception:
+        return {}
+    titles: dict[str, str] = {}
+    for section in layout_doc.get("sections") or []:
+        for vc in section.get("visualContainers") or []:
+            try:
+                single = json.loads(vc.get("config") or "{}").get("singleVisual") or {}
+            except Exception:
+                continue
+            if str(single.get("visualType") or "") not in CARD_VISUAL_TYPES:
+                continue
+            _, _, measures = _extract_select_fields(single)
+            if measures:
+                measure_name = measures[0][2]
+                titles.setdefault(_extract_visual_title(single, measure_name).strip().lower(), measure_name)
+    return titles
+
+
 def build_lvdash_from_pbit(
     pbit_path: str | Path,
     display_name: str,
@@ -503,7 +529,7 @@ def build_lvdash_from_pbit(
     SUPPORTED_BAR = SUPPORTED_BAR_HORIZ | SUPPORTED_COL_VERT
     SUPPORTED_LINE = {"lineChart", "areaChart", "stackedAreaChart"}
     SUPPORTED_PIE = {"pieChart", "donutChart", "treemap"}
-    SUPPORTED_CARD = {"card", "multiRowCard", "kpi", "gauge"}
+    SUPPORTED_CARD = CARD_VISUAL_TYPES
     SUPPORTED_TABLE = {"tableEx", "pivotTable"}
 
     visual_spec = extract_visual_spec_from_pbit(pbit_path, report_name=display_name)

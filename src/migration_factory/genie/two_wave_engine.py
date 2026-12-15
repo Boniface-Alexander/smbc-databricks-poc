@@ -12,6 +12,22 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
 
 
+def extra_rules(first_rule_no: int, source_workspace: str = "", screenshot_paths: list[str] | None = None) -> str:
+    texts: list[str] = []
+    if source_workspace:
+        texts.append(
+            f"If the Power BI connector is connected, check every measure against the live semantic model in "
+            f"Power BI workspace `{source_workspace}` with read-only DAX, and report any measure whose value differs."
+        )
+    if screenshot_paths:
+        listed = "\n".join(f"   - {path}" for path in screenshot_paths)
+        texts.append(
+            "Validate each dashboard's layout and numbers against its Power BI page screenshot(s) "
+            f"before finishing, and report any difference you cannot resolve:\n{listed}"
+        )
+    return "".join(f"\n{first_rule_no + offset}. {text}" for offset, text in enumerate(texts))
+
+
 class TwoWaveGenieEngine:
     """
     Orchestrates the Two-Wave Genie Code /importBI workflow:
@@ -41,6 +57,8 @@ class TwoWaveGenieEngine:
         report_names: list[str],
         visual_briefs: list[str] | None = None,
         pdf_filenames: list[str] | None = None,
+        screenshot_paths: list[str] | None = None,
+        source_workspace: str = "",
     ) -> str:
         """Single-pass Genie Code /importBI prompt for standalone report(s) (no shared model split needed)."""
         mapping_lines = "\n".join(
@@ -73,6 +91,7 @@ class TwoWaveGenieEngine:
             f"{pdf_rule}"
             f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
             f"5. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
+            f"{extra_rules(6, source_workspace, screenshot_paths)}"
         )
 
     def generate_wave1_prompt(
@@ -83,6 +102,7 @@ class TwoWaveGenieEngine:
         dim_date_table: str,
         mappings: list[TableMappingRule],
         model_names: list[str],
+        source_workspace: str = "",
     ) -> str:
         mapping_lines = "\n".join(
             f"  - {m.pbi_table} -> {m.uc_catalog}.{m.uc_schema}.{m.uc_table}"
@@ -104,6 +124,7 @@ class TwoWaveGenieEngine:
             f"2. Bind all date/time-intelligence relationships to `{dim_date_table}`.\n"
             f"3. Prefix each Metric View with `mv_` followed by the model slug.\n"
             f"4. Report any DAX measures that could not be translated cleanly."
+            f"{extra_rules(5, source_workspace)}"
         )
 
     def generate_wave2_prompt(
@@ -116,6 +137,8 @@ class TwoWaveGenieEngine:
         visual_briefs: list[str] | None = None,
         pdf_filenames: list[str] | None = None,
         batch_label: str = "",
+        screenshot_paths: list[str] | None = None,
+        source_workspace: str = "",
     ) -> str:
         mv_lines = "\n".join(f"  - {mv}" for mv in validated_metric_views)
         visual_section = ""
@@ -140,6 +163,7 @@ class TwoWaveGenieEngine:
             f"{pdf_rule}"
             f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
             f"5. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
+            f"{extra_rules(6, source_workspace, screenshot_paths)}"
         )
 
     def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:

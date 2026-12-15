@@ -116,6 +116,18 @@ class FactoryRepository:
                   payload_json TEXT NOT NULL,
                   updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS report_usage (
+                  project_id TEXT PRIMARY KEY,
+                  payload_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS gold_build_plan (
+                  plan_id TEXT PRIMARY KEY,
+                  project_id TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS manifest (
                   manifest_id TEXT PRIMARY KEY,
                   project_id TEXT NOT NULL,
@@ -248,6 +260,9 @@ class FactoryRepository:
                 "target_account_id": "TEXT NOT NULL DEFAULT ''",
                 "target_warehouse_path": "TEXT NOT NULL DEFAULT '/sql/1.0/warehouses/smbc_serverless_s'",
                 "staging_volume_path": "TEXT NOT NULL DEFAULT '/Volumes/semabridge_dev/migration_factory/staging'",
+                "silver_locations": "TEXT NOT NULL DEFAULT ''",
+                "bronze_locations": "TEXT NOT NULL DEFAULT ''",
+                "agent_model_endpoint": "TEXT NOT NULL DEFAULT ''",
             }
             for col_name, col_def in add_cols.items():
                 if col_name not in existing_cols:
@@ -329,8 +344,8 @@ class FactoryRepository:
                 INSERT INTO migration_project
                 (project_id, name, execution_mode, source_mode, selection_mode, source_account_id, source_workspace_id, source_workspace_name,
                  target_account_id, target_catalog, target_schema, target_warehouse_path, staging_volume_path, dim_date_table,
-                 created_by, version, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 silver_locations, bronze_locations, agent_model_endpoint, created_by, version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proj.project_id,
@@ -347,6 +362,9 @@ class FactoryRepository:
                     proj.target_warehouse_path,
                     proj.staging_volume_path,
                     proj.dim_date_table,
+                    ",".join(proj.silver_locations),
+                    ",".join(proj.bronze_locations),
+                    proj.agent_model_endpoint,
                     proj.created_by,
                     proj.version,
                     proj.created_at.isoformat(),
@@ -370,6 +388,9 @@ class FactoryRepository:
         target_warehouse_path: str | None = None,
         staging_volume_path: str | None = None,
         dim_date_table: str | None = None,
+        silver_locations: list[str] | None = None,
+        bronze_locations: list[str] | None = None,
+        agent_model_endpoint: str | None = None,
     ) -> MigrationProject | None:
         cur = self.get_project(project_id)
         if not cur:
@@ -380,7 +401,8 @@ class FactoryRepository:
                 UPDATE migration_project
                 SET execution_mode = ?, source_mode = ?, selection_mode = ?, source_account_id = ?, source_workspace_id = ?,
                     source_workspace_name = ?, target_account_id = ?, target_catalog = ?, target_schema = ?,
-                    target_warehouse_path = ?, staging_volume_path = ?, dim_date_table = ?, version = version + 1
+                    target_warehouse_path = ?, staging_volume_path = ?, dim_date_table = ?,
+                    silver_locations = ?, bronze_locations = ?, agent_model_endpoint = ?, version = version + 1
                 WHERE project_id = ?
                 """,
                 (
@@ -396,6 +418,9 @@ class FactoryRepository:
                     cur.target_warehouse_path if target_warehouse_path is None else target_warehouse_path,
                     cur.staging_volume_path if staging_volume_path is None else staging_volume_path,
                     cur.dim_date_table if dim_date_table is None else dim_date_table,
+                    ",".join(cur.silver_locations if silver_locations is None else silver_locations),
+                    ",".join(cur.bronze_locations if bronze_locations is None else bronze_locations),
+                    cur.agent_model_endpoint if agent_model_endpoint is None else agent_model_endpoint,
                     project_id,
                 ),
             )
@@ -417,6 +442,9 @@ class FactoryRepository:
             target_warehouse_path=r["target_warehouse_path"],
             staging_volume_path=r["staging_volume_path"],
             dim_date_table=r["dim_date_table"],
+            silver_locations=[loc for loc in r["silver_locations"].split(",") if loc],
+            bronze_locations=[loc for loc in r["bronze_locations"].split(",") if loc],
+            agent_model_endpoint=r["agent_model_endpoint"],
             created_by=r["created_by"],
             version=r["version"],
             created_at=datetime.fromisoformat(r["created_at"]),
@@ -449,6 +477,8 @@ class FactoryRepository:
             conn.execute("DELETE FROM project_mapping WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM report_override WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_availability WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM gold_build_plan WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM report_usage WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM migration_project WHERE project_id = ?", (project_id,))
         return run_ids
 
@@ -495,6 +525,48 @@ class FactoryRepository:
             return json.loads(row["payload_json"])
         except Exception:
             return None
+
+    def save_usage(self, project_id: str, payload: dict[str, Any]) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO report_usage (project_id, payload_json, updated_at) VALUES (?, ?, ?)",
+                (project_id, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+            )
+
+    def get_usage(self, project_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT payload_json FROM report_usage WHERE project_id = ?", (project_id,)).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+    def save_gold_build(self, plan: dict[str, Any]) -> dict[str, Any]:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO gold_build_plan (plan_id, project_id, state, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (plan["plan_id"], plan["project_id"], plan["state"], json.dumps(plan), datetime.now(timezone.utc).isoformat()),
+            )
+        return plan
+
+    def get_gold_build(self, plan_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT payload_json FROM gold_build_plan WHERE plan_id = ?", (plan_id,)).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+    def list_gold_builds(self, project_id: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM gold_build_plan WHERE project_id = ? ORDER BY updated_at DESC", (project_id,)
+            ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]
+
+    def delete_mapping(self, project_id: str, source_model_id: str, pbi_table: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "DELETE FROM project_mapping WHERE project_id = ? AND source_model_id = ? AND pbi_table = ?",
+                (project_id, source_model_id, pbi_table),
+            )
 
     def set_report_override(self, project_id: str, report_id: str, retired: bool | None = None, gold_view_resolved: bool | None = None) -> None:
         with self._conn() as conn:

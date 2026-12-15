@@ -6,6 +6,10 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# Genie Code /importBI accepts between 2 and 100 files in one bulk run.
+GENIE_BULK_MAX_FILES = 100
+
+
 class FactorySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MIGRATION_FACTORY_", extra="ignore")
 
@@ -37,7 +41,11 @@ class FactorySettings(BaseSettings):
     )
     default_approval_expiry_days: int = Field(default=7)
     default_dim_date_table: str = Field(default="prod_gold.common.dim_date")
-    default_batch_size: int = Field(default=10, ge=2, le=100)
+    default_batch_size: int = Field(default=50, ge=2, le=GENIE_BULK_MAX_FILES)
+    publish_embed_credentials: bool = Field(
+        default=False,
+        description="False: viewers query with their own Unity Catalog permissions. True: every viewer reads as the publisher",
+    )
 
     # Optional live Fabric / Databricks credentials (loaded from Secret Scope in prod)
     fabric_git_repo_path: str = Field(default="")

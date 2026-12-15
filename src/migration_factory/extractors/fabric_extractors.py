@@ -18,6 +18,7 @@ from migration_factory.models import (
     UsageMetrics,
     WorkspaceInfo,
 )
+from migration_factory.packager.pbir_adapter import pbir_to_legacy_report_json
 from migration_factory.ports import LayoutBundle, ModelBundle
 
 
@@ -93,6 +94,7 @@ class FabricGitExtractor:
                 name=report_id,
                 model_id=self._extract_model_ref(pbir_meta_path),
                 layout_format=LayoutFormat.PBIR_ENHANCED.value,
+                report_json=pbir_to_legacy_report_json(parts),
                 pbir_parts=parts,
                 static_resources=static_resources,
             )

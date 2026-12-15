@@ -36,6 +36,37 @@ def compare_numeric_value(
     return ok, f"rel_diff={rel:.6f} (tol=0.0001)"
 
 
+def select_parity_measure(dataset_label: str, model_measures: list[str]) -> str | None:
+    wanted = dataset_label.strip().lower()
+    if not wanted:
+        return None
+    return next((m for m in model_measures if m.strip().lower() == wanted), None)
+
+
+def classify_live_parity(
+    measure: str,
+    pbi_val: float | None,
+    dbx_val: float | None,
+    pbi_note: str = "",
+) -> tuple[CheckStatus, str, list[dict[str, Any]]]:
+    if dbx_val is None:
+        return CheckStatus.REVIEW, f"Databricks query returned empty/null result for {measure}.", []
+    if pbi_val is None:
+        reason = pbi_note or "Power BI value unavailable"
+        return (
+            CheckStatus.REVIEW,
+            f"Not compared ({measure}): Databricks={dbx_val:,.2f}; {reason}.",
+            [{"measure": measure, "grain": "total", "pbi": None, "dbx": dbx_val, "status": "review", "detail": f"Not compared: {reason}"}],
+        )
+    matched, detail = compare_numeric_value(pbi_val, dbx_val, "currency")
+    verdict = "pass" if matched else "fail"
+    return (
+        CheckStatus.PASS if matched else CheckStatus.FAIL,
+        f"Live Numeric Parity ({measure}): Power BI={pbi_val:,.2f} vs Databricks={dbx_val:,.2f} ({detail}).",
+        [{"measure": measure, "grain": "total", "pbi": pbi_val, "dbx": dbx_val, "status": verdict, "detail": detail}],
+    )
+
+
 class ParityValidationEngine:
     """Runs V1-V10 checks with Delta Time Travel freshness alignment and generates Git/DABs promotion bundles."""
 

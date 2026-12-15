@@ -5,10 +5,12 @@ import type {
   DiscoveredOption,
   GenieCliInfo,
   GenieCliJob,
+  GoldBuildPlan,
   ManifestRecord,
   MigrationProject,
   MigrationRunRecord,
   PlatformAccount,
+  Portfolio,
   PreflightResponse,
   ProjectReadiness,
   RunProgress,
@@ -107,6 +109,28 @@ export const api = {
     staging_volume_path?: string;
     dim_date_table: string;
   }) => request<MigrationProject>('/projects', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getPortfolio: (projectId: string) => request<Portfolio>(`/projects/${projectId}/portfolio`),
+
+  syncUsage: (projectId: string) =>
+    request<{ synced_at: string; reports_with_views: number; view_events: number }>(`/projects/${projectId}/usage/sync`, { method: 'POST' }),
+
+  listModelEndpoints: (projectId: string) =>
+    request<{ endpoints: DiscoveredOption[] }>(`/projects/${projectId}/model-endpoints`),
+
+  listGoldBuilds: (projectId: string) => request<{ plans: GoldBuildPlan[] }>(`/projects/${projectId}/gold-builds`),
+
+  proposeGoldBuilds: (projectId: string) =>
+    request<{ plans: GoldBuildPlan[] }>(`/projects/${projectId}/gold-builds`, { method: 'POST', body: JSON.stringify({}) }),
+
+  approveGoldBuild: (planId: string, approver: string) =>
+    request<GoldBuildPlan>(`/gold-builds/${planId}/approve`, { method: 'POST', headers: { 'X-Actor-Email': approver } }),
+
+  applyGoldBuild: (planId: string) =>
+    request<{ plan: GoldBuildPlan; verdicts: Record<string, string> }>(`/gold-builds/${planId}/apply`, { method: 'POST' }),
+
+  rollbackGoldBuild: (planId: string) =>
+    request<{ plan: GoldBuildPlan; verdicts: Record<string, string> }>(`/gold-builds/${planId}/rollback`, { method: 'POST' }),
 
   updateProject: (projectId: string, payload: Record<string, string>) =>
     request<MigrationProject>(`/projects/${projectId}`, { method: 'PATCH', body: JSON.stringify(payload) }),

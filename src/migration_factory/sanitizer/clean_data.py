@@ -134,15 +134,19 @@ class CleanDataSanitizer:
                 kept_sections.append(sec)
             clean_report_json["sections"] = kept_sections
 
+        pbir_unconverted = layout.layout_format == LayoutFormat.PBIR_ENHANCED.value and clean_report_json is None
         if layout.layout_format == LayoutFormat.PBIR_ENHANCED.value:
             findings.append(
                 SanitizationFinding(
                     code="PBIR_ENHANCED_FORMAT",
                     severity="warning",
-                    message=(
-                        "Report uses enhanced folder-based PBIR rather than PBIR-Legacy (report.json). "
-                        "Requires Track B headless .lvdash.json conversion or PBIR-to-Layout adapter."
-                    ),
+                    message="Report uses folder-based PBIR and its pages could not be converted to a .pbit layout.",
+                )
+                if pbir_unconverted
+                else SanitizationFinding(
+                    code="PBIR_CONVERTED_TO_LAYOUT",
+                    severity="info",
+                    message="Report uses folder-based PBIR; converted to a single-file layout for .pbit packaging.",
                 )
             )
 
@@ -169,7 +173,7 @@ class CleanDataSanitizer:
             )
         elif gold_stubs:
             readiness = ReadinessState.NEEDS_GOLD_VIEW
-        elif layout.layout_format == LayoutFormat.PBIR_ENHANCED.value or bool(custom_visuals):
+        elif pbir_unconverted or bool(custom_visuals):
             readiness = ReadinessState.NEEDS_REVIEW
         else:
             readiness = ReadinessState.READY

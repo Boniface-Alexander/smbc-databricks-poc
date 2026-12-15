@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -36,8 +37,28 @@ def _req_id(request: Request) -> str:
     return request.headers.get("X-Request-ID") or f"req_{uuid.uuid4().hex[:10]}"
 
 
+def _signed_in_user(request: Request) -> str:
+    return request.headers.get("X-Forwarded-Email") or request.headers.get("X-Forwarded-Preferred-Username") or ""
+
+
+def _hosted_app() -> bool:
+    return bool(os.environ.get("DATABRICKS_APP_NAME"))
+
+
 def _actor(request: Request, fallback: str = "operator@useready.com") -> str:
+    if _hosted_app():
+        return _signed_in_user(request) or "unidentified-user"
     return request.headers.get("X-Actor-Email") or fallback
+
+
+def _approver(request: Request, declared: str | None, fallback: str) -> str:
+    """Who is signing off. In the hosted app only the signed-in Databricks user counts; a typed name is ignored."""
+    if not _hosted_app():
+        return declared or _actor(request, fallback=fallback)
+    signed_in = _signed_in_user(request)
+    if not signed_in:
+        raise GovernanceError("IDENTITY_REQUIRED", "Approval needs a signed-in Databricks user; none was forwarded with this request.", 401)
+    return signed_in
 
 
 def _json(data: Any, req_id: str, status_code: int = 200) -> JSONResponse:
@@ -226,6 +247,72 @@ async def get_project_readiness(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def sync_usage(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.sync_usage(request.path_params["project_id"], _actor(request), rid), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_portfolio(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.get_portfolio(request.path_params["project_id"]), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def list_model_endpoints(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json({"endpoints": service.list_model_endpoints(request.path_params["project_id"])}, rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def list_gold_builds(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json({"plans": service.agent.list(request.path_params["project_id"])}, rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def propose_gold_builds(request: Request) -> Response:
+    rid = _req_id(request)
+    body = await request.json() if await request.body() else {}
+    try:
+        plans = service.agent.propose(request.path_params["project_id"], _actor(request), rid, body.get("report_ids"))
+        return _json({"plans": plans}, rid, status_code=201)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def approve_gold_build(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.agent.approve(request.path_params["plan_id"], _approver(request, None, "approver@smbc.example"), rid), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def apply_gold_build(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.agent.apply(request.path_params["plan_id"], _actor(request), rid), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def rollback_gold_build(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.agent.rollback(request.path_params["plan_id"], _actor(request), rid), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
 async def get_project_availability(request: Request) -> Response:
     rid = _req_id(request)
     project_id = request.path_params["project_id"]
@@ -341,7 +428,7 @@ async def approve_manifest(request: Request) -> Response:
             manifest_sha256=body["manifest_sha256"],
             target_catalog=body["target_catalog"],
             target_schema=body["target_schema"],
-            approver=body.get("approver") or _actor(request, fallback="approver@smbc.example"),
+            approver=_approver(request, body.get("approver"), "approver@smbc.example"),
             reason=body.get("reason"),
             correlation_id=rid,
         )
@@ -464,7 +551,10 @@ async def accept_exception(request: Request) -> Response:
     rid = _req_id(request)
     evidence_id = request.path_params["evidence_id"]
     body = await request.json()
-    actor = body.get("actor") or _actor(request, fallback="bi.owner@smbc.example")
+    try:
+        actor = _approver(request, body.get("actor"), "bi.owner@smbc.example")
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
     reason = body.get("reason", "Reviewed visually side-by-side and accepted.")
     service.repo.accept_validation_exception(evidence_id, actor, reason)
     service.repo.append_audit(actor, "VALIDATION_EXCEPTION_ACCEPTED", "validation_evidence", evidence_id, rid, {"reason": reason})
@@ -607,6 +697,14 @@ routes: list[Any] = [
     Route(f"{PREFIX}/projects/{{project_id}}/availability", get_project_availability, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/availability", check_project_availability, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/availability/progress", get_project_availability_progress, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/portfolio", get_portfolio, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/usage/sync", sync_usage, methods=["POST"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/model-endpoints", list_model_endpoints, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/gold-builds", list_gold_builds, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/gold-builds", propose_gold_builds, methods=["POST"]),
+    Route(f"{PREFIX}/gold-builds/{{plan_id}}/approve", approve_gold_build, methods=["POST"]),
+    Route(f"{PREFIX}/gold-builds/{{plan_id}}/apply", apply_gold_build, methods=["POST"]),
+    Route(f"{PREFIX}/gold-builds/{{plan_id}}/rollback", rollback_gold_build, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/reports/{{report_id}}/override", update_report_override, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", get_mappings, methods=["GET"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", put_mappings, methods=["PUT"]),
