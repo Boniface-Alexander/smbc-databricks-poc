@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -178,27 +180,66 @@ def extract_visual_spec(
     theme_data_colors: list[str] = []
     bg_color = ""
     fg_color = ""
+    canvas_bg_color = ""
+    widget_bg_color = ""
 
-    # 1. Inspect any theme JSON embedded in StaticResources
-    for path, raw_bytes in static_res.items():
+    # 1. Inspect theme JSONs embedded in StaticResources — Custom/BuiltIn themes MUST take precedence over BaseThemes!
+    custom_theme_name = str((theme_coll.get("customTheme") or {}).get("name") or "").lower()
+    base_theme_name = str((theme_coll.get("baseTheme") or {}).get("name") or "").lower()
+
+    def _theme_priority(item: tuple[str, bytes]) -> tuple[int, str]:
+        pl = item[0].lower()
+        if "registeredresources/" in pl:
+            return (0, pl)
+        if custom_theme_name and custom_theme_name in pl:
+            return (1, pl)
+        if "builtinthemes/" in pl:
+            return (2, pl)
+        if "basethemes/" in pl or (base_theme_name and base_theme_name in pl):
+            return (4, pl)
+        return (3, pl)
+
+    custom_data_colors: list[str] = []
+    base_data_colors: list[str] = []
+    for path, raw_bytes in sorted(static_res.items(), key=_theme_priority):
         if not path.lower().endswith(".json"):
             continue
+        is_base = "basethemes/" in path.lower()
         try:
             tdoc = json.loads(raw_bytes.decode("utf-8-sig", errors="ignore"))
             if isinstance(tdoc, dict):
-                if tdoc.get("name"):
+                if tdoc.get("name") and (not is_base or theme_name == "Default Power BI Theme"):
                     theme_name = str(tdoc["name"])
+                target_bucket = base_data_colors if is_base else custom_data_colors
                 for c in tdoc.get("dataColors") or []:
                     if isinstance(c, str) and _HEX_RE.match(c.strip()):
                         h = c.strip().upper()[:7]
-                        if h not in theme_data_colors:
-                            theme_data_colors.append(h)
+                        if h not in target_bucket:
+                            target_bucket.append(h)
                 if not bg_color and isinstance(tdoc.get("background"), str) and _HEX_RE.match(tdoc["background"]):
-                    bg_color = tdoc["background"].upper()[:7]
+                    if not is_base:
+                        bg_color = tdoc["background"].upper()[:7]
                 if not fg_color and isinstance(tdoc.get("foreground"), str) and _HEX_RE.match(tdoc["foreground"]):
-                    fg_color = tdoc["foreground"].upper()[:7]
+                    if not is_base:
+                        fg_color = tdoc["foreground"].upper()[:7]
+                vs = tdoc.get("visualStyles") or {}
+                if isinstance(vs, dict) and not is_base:
+                    page_vs = (vs.get("page") or {}).get("*") or {}
+                    for key in ("background", "outspace"):
+                        for entry in (page_vs.get(key) or []):
+                            cols = _extract_hex_colors(entry)
+                            if cols and not canvas_bg_color:
+                                canvas_bg_color = cols[0]
+                    star_vs = (vs.get("*") or {}).get("*") or {}
+                    for entry in (star_vs.get("background") or []):
+                        cols = _extract_hex_colors(entry)
+                        if cols and not widget_bg_color:
+                            widget_bg_color = cols[0]
         except Exception:
             continue
+
+    # Use custom/built-in theme palette cleanly without letting BaseTheme (#118DFF) crowd out the report's actual theme
+    theme_data_colors = custom_data_colors if custom_data_colors else base_data_colors
 
     # 2. Extract report-level global filters & walk every page / visual container
     report_filters = _parse_pbi_filters(report_json.get("filters"))
@@ -216,6 +257,14 @@ def extract_visual_spec(
             continue
         page_w = int(sec.get("width") or 1280)
         page_h = int(sec.get("height") or 720)
+        # Extract explicit page canvas background (e.g., dark charcoal #3B3B3B canvases)
+        sec_objs = sec_cfg.get("objects") or {}
+        if isinstance(sec_objs, dict) and not canvas_bg_color:
+            for bg_key in ("background", "outspace"):
+                cols = _extract_hex_colors(sec_objs.get(bg_key))
+                if cols:
+                    canvas_bg_color = cols[0]
+                    break
         page_filters = _parse_pbi_filters(sec.get("filters"))
         page_visuals: list[dict[str, Any]] = []
         page_slicers: list[dict[str, Any]] = []
@@ -302,10 +351,29 @@ def extract_visual_spec(
                 sel_pairs = set(
                     re.findall(r'"Entity"\s*:\s*"([^"]+)"[^}]*"Property"\s*:\s*"([^"]+)"', sel_json)
                 )
-                if sel_pairs and (sel_pairs & bound_cols):
+                # Accept matches on bound columns OR scopeId/data selectors (Power BI series-value overrides like Female / 30-49)
+                if (sel_pairs and (sel_pairs & bound_cols)) or (isinstance(sel_node, dict) and "data" in sel_node and not sel_pairs):
                     active_dp_entries.append(dp_entry)
 
             dp_colors = _extract_hex_colors(active_dp_entries)
+            # Also resolve Power BI ThemeDataColor references (ColorId 2..N -> theme_data_colors[ColorId - 2])
+            for dp_entry in active_dp_entries:
+                try:
+                    tdc = (
+                        (((dp_entry.get("properties") or {}).get("fill") or {}).get("solid") or {})
+                        .get("color", {})
+                        .get("expr", {})
+                        .get("ThemeDataColor")
+                    )
+                    if isinstance(tdc, dict) and "ColorId" in tdc:
+                        cid = int(tdc["ColorId"])
+                        idx = cid - 2
+                        if 0 <= idx < len(theme_data_colors):
+                            resolved_hex = theme_data_colors[idx]
+                            if resolved_hex not in dp_colors:
+                                dp_colors.append(resolved_hex)
+                except Exception:
+                    continue
             for h in dp_colors:
                 if h not in all_explicit_colors:
                     all_explicit_colors.append(h)
@@ -322,14 +390,34 @@ def extract_visual_spec(
                     if qref:
                         proj_fields.append(f"{role}:{qref}")
 
+            vx = round(float(vc.get("x") or 0), 1)
+            vy = round(float(vc.get("y") or 0), 1)
+            vw = round(float(vc.get("width") or 0), 1)
+            vh = round(float(vc.get("height") or 0), 1)
+            min_gw = 1 if vt in ("card", "kpi", "multiRowCard") else 2
+            grid_w = max(min_gw, min(6, round((vw / max(page_w, 1)) * 6))) if vw > 0 else 3
+            grid_x = max(0, min(6 - grid_w, round((vx / max(page_w, 1)) * 6))) if vw > 0 else 0
+            v_title = _extract_title(sv) or vt
+            joined_meta = f"{v_title} {' '.join(proj_fields)}".lower()
+            is_pct = any(tok in joined_meta for tok in ("%", "pct", "percent", "yoy", "share", "rate", "ratio"))
+            uses_month = any(tok in joined_meta for tok in ("month", "quarter", "weekday"))
+            if not widget_bg_color:
+                wbg = _extract_hex_colors((sv.get("vcObjects") or {}).get("background"))
+                if wbg:
+                    widget_bg_color = wbg[0]
+
             page_visuals.append(
                 {
-                    "title": _extract_title(sv) or vt,
+                    "title": v_title,
                     "visual_type": vt,
-                    "x": round(float(vc.get("x") or 0), 1),
-                    "y": round(float(vc.get("y") or 0), 1),
-                    "width": round(float(vc.get("width") or 0), 1),
-                    "height": round(float(vc.get("height") or 0), 1),
+                    "x": vx,
+                    "y": vy,
+                    "width": vw,
+                    "height": vh,
+                    "grid_x": grid_x,
+                    "grid_w": grid_w,
+                    "is_percentage": is_pct,
+                    "needs_chronological_sort": uses_month,
                     "fields": proj_fields[:8],
                     "filters": _parse_pbi_filters(vc.get("filters")),
                     "colors": [h for h in dp_colors if not _is_low_saturation_grey(h)][:6],
@@ -349,9 +437,15 @@ def extract_visual_spec(
             }
         )
 
-    # Combine theme dataColors + extracted non-grey accent colors (preserving order, deduplicated)
+    # Combine theme dataColors + explicitly bound accent colors:
+    # Keep theme's primary color first, elevate visual-bound ThemeDataColor/hex overrides right behind it, then remaining theme colors.
     palette: list[str] = []
-    for c in theme_data_colors + accent_colors:
+    ordered_candidates = (
+        (theme_data_colors[:1] + accent_colors + theme_data_colors[1:])
+        if theme_data_colors and accent_colors
+        else (theme_data_colors + accent_colors)
+    )
+    for c in ordered_candidates:
         if c not in palette:
             palette.append(c)
     if not palette:
@@ -364,6 +458,8 @@ def extract_visual_spec(
         "theme_name": theme_name,
         "color_palette": palette[:12],
         "background_color": bg_color or "#FFFFFF",
+        "canvas_background_color": canvas_bg_color or bg_color or "#FFFFFF",
+        "widget_background_color": widget_bg_color or "#FFFFFF",
         "foreground_color": fg_color or "#1A1A1A",
         "all_explicit_colors": all_explicit_colors[:20],
         "report_filters": report_filters,
@@ -371,6 +467,57 @@ def extract_visual_spec(
         "total_visual_containers": sum(visual_type_counts.values()),
         "pages": pages_out,
     }
+
+
+def render_pdf_to_pngs(pdf_path: str | Path, out_dir: str | Path | None = None, max_pages: int = 3) -> list[str]:
+    """Renders up to `max_pages` of a Power BI reference PDF to PNG files for `genie exec -i` visual grounding."""
+    p = Path(pdf_path)
+    if not p.exists() or p.stat().st_size == 0:
+        return []
+    target_dir = Path(out_dir) if out_dir else p.parent / "screenshots"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stem = p.stem
+
+    existing = sorted(str(f) for f in target_dir.glob(f"{stem}_page*.png") if f.is_file() and f.stat().st_size > 0)
+    if existing:
+        return existing[:max_pages]
+
+    # 1. Prefer pdftoppm (poppler) for multi-page rendering when installed
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm:
+        prefix = str(target_dir / f"{stem}_page")
+        try:
+            subprocess.run(
+                [pdftoppm, "-png", "-r", "150", "-f", "1", "-l", str(max_pages), str(p), prefix],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            rendered = sorted(str(f) for f in target_dir.glob(f"{stem}_page*.png") if f.is_file() and f.stat().st_size > 0)
+            if rendered:
+                return rendered[:max_pages]
+        except Exception:
+            pass
+
+    # 2. Built-in macOS sips fallback (renders page 1 cleanly with zero extra dependencies)
+    sips = shutil.which("sips")
+    if sips:
+        out_png = target_dir / f"{stem}_page01.png"
+        try:
+            subprocess.run(
+                [sips, "-s", "format", "png", str(p), "--out", str(out_png)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+            if out_png.exists() and out_png.stat().st_size > 0:
+                return [str(out_png)]
+        except Exception:
+            pass
+
+    return []
 
 
 def extract_visual_spec_from_pbit(pbit_path: str | Path, report_name: str = "") -> dict[str, Any]:
@@ -410,13 +557,31 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
     lines = [f"  - **{name}**:"]
     if pdf_filename:
         lines.append(f"      Visual Reference PDF: `{pdf_filename}` (MATCH exact layout, chart types & colors from this PDF)")
-    lines.append(f"      Color Palette ({spec.get('theme_name', 'Theme')}): {pal_str}")
+    canvas_bg = spec.get("canvas_background_color") or spec.get("background_color") or "#FFFFFF"
+    widget_bg = spec.get("widget_background_color") or "#FFFFFF"
+    lines.append(
+        f"      Color Palette ({spec.get('theme_name', 'Theme')}): {pal_str} | Canvas BG: {canvas_bg} | Card BG: {widget_bg}"
+    )
     lines.append(f"      Chart Types: {vt_str}")
     rep_filters = spec.get("report_filters") or []
     if rep_filters:
         lines.append(f"      Report Filters: {'; '.join(rep_filters[:5])}")
     for pg in pages[:5]:
-        v_brief = ", ".join(f"{v['visual_type']}({v['title'][:28]})" for v in (pg.get("visuals") or [])[:6])
+        v_parts: list[str] = []
+        for v in (pg.get("visuals") or [])[:8]:
+            gw = v.get("grid_w")
+            tags: list[str] = []
+            if gw:
+                tags.append(f"w={gw}/6")
+            if v.get("is_percentage"):
+                tags.append("% format + labels")
+            if v.get("needs_chronological_sort"):
+                tags.append("sort chronologically by MonthNumber")
+            if v.get("colors"):
+                tags.append(f"colors: {'/'.join(v['colors'][:3])}")
+            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            v_parts.append(f"{v['visual_type']}({v['title'][:28]}){tag_str}")
+        v_brief = ", ".join(v_parts)
         slicers = [s["title"] for s in (pg.get("slicers") or [])]
         pg_flts = pg.get("page_filters") or []
         extras: list[str] = []

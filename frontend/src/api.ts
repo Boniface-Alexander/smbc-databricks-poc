@@ -236,6 +236,17 @@ export const api = {
   getValidationReport: (runId: string, itemId: string) =>
     request<ValidationReportResponse>(`/runs/${runId}/items/${itemId}/validation-report`),
 
+  polishItemViaGenieCli: (runId: string, itemId: string, customInstructions = '') =>
+    request<{ job: GenieCliJob & { attached_images?: string[] } }>(`/runs/${runId}/items/${itemId}/polish-genie-cli`, {
+      method: 'POST',
+      body: JSON.stringify({ custom_instructions: customInstructions }),
+    }),
+
+  getItemPolishStatus: (runId: string, itemId: string) =>
+    request<{ run_id: string; item_id: string; job: (GenieCliJob & { attached_images?: string[] }) | null }>(
+      `/runs/${runId}/items/${itemId}/polish-status`,
+    ),
+
   submitVisualQa: async (runId: string, itemId: string, file: File, endpoint?: string): Promise<ValidationReportResponse> => {
     const fd = new FormData();
     fd.append('file', file);

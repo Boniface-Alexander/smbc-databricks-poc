@@ -521,5 +521,7 @@ export interface ValidationReportResponse {
     polish_actions?: string[];
     endpoint?: string;
   } | null;
+  genie_cli?: GenieCliInfo;
+  polish_job?: (GenieCliJob & { attached_images?: string[] }) | null;
 }
 

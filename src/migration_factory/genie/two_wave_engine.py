@@ -158,12 +158,15 @@ class TwoWaveGenieEngine:
             f"{mv_lines or '  - (Reuse existing Metric Views in target schema)'}\n"
             f"{visual_section}"
             f"Rules:\n"
-            f"1. Name each AI/BI Dashboard cleanly matching its `.pbit` report slug.\n"
+            f"1. Name each AI/BI Dashboard cleanly matching its `.pbit` report slug, and ALWAYS use 3-part fully-qualified Unity Catalog names (`{target_catalog}.{target_schema}.<table>`) in every dataset SQL query (NEVER unqualified table names like `FROM employee`, because the warehouse default catalog may differ).\n"
             f"2. Preserve all visible page tabs, slicers, and cross-filter bindings from Report/Layout.\n"
             f"{pdf_rule}"
-            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
-            f"5. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
-            f"{extra_rules(6, source_workspace, screenshot_paths)}"
+            f"4. Apply exact Power BI series hex colors to `uiSettings.theme.visualizationColors` AND match the canvas/card background (`canvasBackgroundColor`, `widgetBackgroundColor`) from the reference screenshot/PDF and `*_visual_spec.json` — do NOT leave Databricks default blue/light theme when Power BI uses a custom palette or dark canvas.\n"
+            f"5. Chronological date/month sorting: NEVER sort Month/Quarter/Weekday axes alphabetically (e.g. Apr, Aug, Dec). Always order chronologically by `MonthNumber` / `MONTH(date)` / date key.\n"
+            f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and enable data labels on bar/column charts.\n"
+            f"7. Preserve 6-column Lakeview grid proportions (`w=2/6` beside `w=4/6` as indicated above) so side-by-side charts and matrix/pivot tables stay on the same row instead of stretching full width, and keep donut/pie legends untruncated.\n"
+            f"8. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
+            f"{extra_rules(9, source_workspace, screenshot_paths)}"
         )
 
     def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:

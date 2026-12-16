@@ -1356,6 +1356,105 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
         self.assertIn("Regional Drilldown", audit["genie_polish_prompt"])
         self.assertIn("#FD625E", audit["genie_polish_prompt"])
 
+    def test_visual_spec_canvas_grid_sort_hints_and_genie_cli_image_flags(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from migration_factory.genie.cli_runner import GenieCliRunner
+        from migration_factory.packager.visual_spec import extract_visual_spec, format_visual_spec_for_prompt
+
+        report_json = {
+            "sections": [
+                {
+                    "displayName": "Bad Hires",
+                    "width": 1280,
+                    "height": 720,
+                    "config": json.dumps(
+                        {
+                            "objects": {
+                                "background": [
+                                    {"properties": {"color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#3B3B3B'"}}}}}}}
+                                ]
+                            }
+                        }
+                    ),
+                    "visualContainers": [
+                        {
+                            "x": 20,
+                            "y": 380,
+                            "width": 360,
+                            "height": 300,
+                            "config": json.dumps(
+                                {
+                                    "singleVisual": {
+                                        "visualType": "barChart",
+                                        "vcObjects": {
+                                            "title": [{"properties": {"text": {"expr": {"Literal": {"Value": "'BadHire%ofActives by AgeGroup'"}}}}}],
+                                        },
+                                        "projections": {"Category": [{"queryRef": "AgeGroup"}], "Y": [{"queryRef": "BadHire%ofActives"}]},
+                                    }
+                                }
+                            ),
+                        },
+                        {
+                            "x": 400,
+                            "y": 20,
+                            "width": 840,
+                            "height": 300,
+                            "config": json.dumps(
+                                {
+                                    "singleVisual": {
+                                        "visualType": "lineChart",
+                                        "vcObjects": {
+                                            "title": [{"properties": {"text": {"expr": {"Literal": {"Value": "'Bad Hires YoY % Change by Month'"}}}}}],
+                                        },
+                                        "projections": {"Category": [{"queryRef": "Month"}], "Y": [{"queryRef": "Bad Hires YoY % Change"}]},
+                                    }
+                                }
+                            ),
+                        },
+                    ],
+                }
+            ]
+        }
+        spec = extract_visual_spec(report_json, report_name="Employee Hiring")
+        self.assertEqual(spec["canvas_background_color"], "#3B3B3B")
+        v0, v1 = spec["pages"][0]["visuals"]
+        self.assertEqual((v0["grid_w"], v0["is_percentage"]), (2, True))
+        self.assertEqual((v1["grid_w"], v1["needs_chronological_sort"]), (4, True))
+
+        brief = format_visual_spec_for_prompt(spec)
+        self.assertIn("Canvas BG: #3B3B3B", brief)
+        self.assertIn("w=2/6", brief)
+        self.assertIn("% format + labels", brief)
+        self.assertIn("sort chronologically by MonthNumber", brief)
+
+        # Verify GenieCliRunner passes -i <image> to genie exec
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "source_page01.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            runner = GenieCliRunner(max_concurrent=1)
+            fake_proc = MagicMock()
+            fake_proc.stdin = MagicMock()
+            fake_proc.stdout = iter(["ok\n"])
+            fake_proc.wait.return_value = 0
+            captured_cmds: list[list[str]] = []
+
+            def _fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+                captured_cmds.append(list(cmd))
+                return fake_proc
+
+            with (
+                patch("migration_factory.genie.cli_runner.detect_genie_cli", return_value={"installed": True, "binary_path": "/fake/genie"}),
+                patch("migration_factory.genie.cli_runner.subprocess.Popen", side_effect=_fake_popen),
+            ):
+                runner._execute_one("/fake/genie", "bat_img", "Polish dashboard", None, [str(img_path)])
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("-i", captured_cmds[0])
+            self.assertIn(str(img_path), captured_cmds[0])
+            self.assertEqual(captured_cmds[0][-2:], ["--", "-"])
+            fake_proc.stdin.write.assert_called_once_with("Polish dashboard")
+            fake_proc.stdin.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

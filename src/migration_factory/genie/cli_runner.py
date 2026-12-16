@@ -40,11 +40,17 @@ def detect_genie_cli() -> dict[str, Any]:
     binary = "" if hosted_app else next((c for c in candidates if _safe_exists(c)), "")
     dbx_candidates = [shutil.which("databricks"), "/opt/homebrew/bin/databricks", "/usr/local/bin/databricks", str(Path.home() / ".local" / "bin" / "databricks")]
     dbx_cli = "" if hosted_app else next((c for c in dbx_candidates if _safe_exists(c)), "")
+    auth_configured = (
+        not hosted_app
+        and _safe_exists(str(Path.home() / ".databrickscfg"))
+        and _safe_exists(str(Path.home() / ".genie" / "config.toml"))
+    )
     return {
         "installed": bool(binary) and not hosted_app,
         "hosted_databricks_app": hosted_app,
         "binary_path": binary,
         "databricks_cli_installed": bool(dbx_cli),
+        "auth_configured": auth_configured,
         "install_command": "curl -fsSL https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh | bash",
         "login_command": "databricks auth login --host https://<your-workspace>",
     }
@@ -71,7 +77,14 @@ class GenieCliRunner:
                 if j.get("run_id") == run_id
             }
 
-    def start_batch(self, run_id: str, batch_id: str, prompt: str, cwd: str | None = None) -> dict[str, Any]:
+    def start_batch(
+        self,
+        run_id: str,
+        batch_id: str,
+        prompt: str,
+        cwd: str | None = None,
+        image_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         info = detect_genie_cli()
         if not info["installed"]:
             raise RuntimeError(
@@ -79,6 +92,13 @@ class GenieCliRunner:
                 f"Install via `{info['install_command']}` and authenticate with `databricks auth login`, "
                 "or click Copy Command + Open in Databricks."
             )
+
+        valid_imgs: list[str] = []
+        for p in image_paths or []:
+            if p and _safe_exists(p) and p not in valid_imgs:
+                valid_imgs.append(p)
+            if len(valid_imgs) >= 4:
+                break
 
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -90,16 +110,28 @@ class GenieCliRunner:
                 "batch_id": batch_id,
                 "status": "queued",
                 "logs": [f"[{now}] Queued `genie exec` for batch {batch_id}…"],
+                "attached_images": [Path(p).name for p in valid_imgs],
                 "exit_code": None,
                 "started_at": now,
                 "finished_at": None,
             }
 
-        self._pool.submit(self._execute_one, info["binary_path"], batch_id, prompt, cwd)
+        self._pool.submit(self._execute_one, info["binary_path"], batch_id, prompt, cwd, valid_imgs)
         return self.get_batch_job(batch_id) or {}
 
-    def start_batches_parallel(self, run_id: str, batches: list[tuple[str, str]], cwd: str | None = None) -> list[dict[str, Any]]:
-        return [self.start_batch(run_id, bid, prompt, cwd=cwd) for bid, prompt in batches]
+    def start_batches_parallel(
+        self,
+        run_id: str,
+        batches: list[tuple[str, str]] | list[tuple[str, str, list[str]]],
+        cwd: str | None = None,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in batches:
+            bid = item[0]
+            prompt = item[1]
+            imgs = item[2] if len(item) >= 3 else None  # type: ignore[misc]
+            out.append(self.start_batch(run_id, bid, prompt, cwd=cwd, image_paths=imgs))
+        return out
 
     def _append_log(self, batch_id: str, line: str) -> None:
         with self._lock:
@@ -109,11 +141,25 @@ class GenieCliRunner:
                 if len(job["logs"]) > 200:
                     job["logs"] = job["logs"][-200:]
 
-    def _execute_one(self, binary: str, batch_id: str, prompt: str, cwd: str | None) -> None:
+    def _execute_one(
+        self,
+        binary: str,
+        batch_id: str,
+        prompt: str,
+        cwd: str | None,
+        image_paths: list[str] | None = None,
+    ) -> None:
         with self._lock:
             if batch_id in self._jobs:
                 self._jobs[batch_id]["status"] = "running"
-        self._append_log(batch_id, f"Starting: {binary} exec --approve-for-me --skip-git-repo-check <prompt> < /dev/null")
+        imgs = [p for p in (image_paths or []) if p and _safe_exists(p)]
+        if imgs:
+            self._append_log(batch_id, f"Attaching {len(imgs)} visual reference image(s) via -i: {', '.join(Path(p).name for p in imgs)}")
+        img_summary = " ".join(f"-i {Path(p).name}" for p in imgs)
+        self._append_log(
+            batch_id,
+            f"Starting: {binary} exec --approve-for-me --skip-git-repo-check {img_summary + ' ' if img_summary else ''}-- - (prompt via stdin)",
+        )
         try:
             env = dict(os.environ)
             extra_bins = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
@@ -121,23 +167,30 @@ class GenieCliRunner:
             missing = [b for b in extra_bins if b not in cur_path.split(":")]
             if missing:
                 env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
+            cmd = [
+                binary,
+                "exec",
+                "--approve-for-me",
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+            ]
+            for img_p in imgs:
+                cmd.extend(["-i", img_p])
+            # `--` ends variadic `-i <FILE>...` so `-` is parsed as [PROMPT] and read from stdin cleanly
+            cmd.extend(["--", "-"])
             proc = subprocess.Popen(
-                [
-                    binary,
-                    "exec",
-                    "--approve-for-me",
-                    "--skip-git-repo-check",
-                    "--color",
-                    "never",
-                    prompt,
-                ],
-                stdin=subprocess.DEVNULL,
+                cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 cwd=cwd,
                 env=env,
             )
+            if proc.stdin is not None:
+                proc.stdin.write(prompt)
+                proc.stdin.close()
             assert proc.stdout is not None
             for line in proc.stdout:
                 self._append_log(batch_id, line)

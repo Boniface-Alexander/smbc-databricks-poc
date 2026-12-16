@@ -607,6 +607,33 @@ async def download_target_screenshot(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def polish_item_genie_cli(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    raw = await request.body()
+    body = json.loads(raw.decode("utf-8")) if raw else {}
+    custom = str(body.get("custom_instructions") or "")
+    try:
+        job = service.polish_item_via_genie_cli(
+            run_id=run_id,
+            item_id=item_id,
+            custom_instructions=custom,
+            actor=_actor(request),
+            correlation_id=rid,
+        )
+        return _json({"job": job}, rid, status_code=202)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_item_polish_status(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    return _json(service.get_item_polish_status(run_id, item_id), rid)
+
+
 async def accept_exception(request: Request) -> Response:
     rid = _req_id(request)
     evidence_id = request.path_params["evidence_id"]
@@ -787,6 +814,8 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/validation-report", get_item_validation_report, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/visual-qa", submit_item_visual_qa, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/target-screenshot", download_target_screenshot, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/polish-genie-cli", polish_item_genie_cli, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/polish-status", get_item_polish_status, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/deploy-databricks", deploy_item_to_databricks, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/rollback", rollback_item, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/rollback", rollback_run, methods=["POST"]),

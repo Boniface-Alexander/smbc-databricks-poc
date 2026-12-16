@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, Sparkles, Upload, X } from 'lucide-react';
+import { CheckCircle2, Copy, Download, Sparkles, Terminal, Upload, X } from 'lucide-react';
 import { api } from '../api';
-import type { ValidationReportResponse } from '../types';
+import type { GenieCliJob, ValidationReportResponse } from '../types';
 
 interface ValidationReportModalProps {
   runId: string;
@@ -22,6 +22,9 @@ export const ValidationReportModal: React.FC<ValidationReportModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'visuals' | 'parity' | 'screens'>('overview');
+  const [polishJob, setPolishJob] = useState<(GenieCliJob & { attached_images?: string[] }) | null>(null);
+  const [customPolishNotes, setCustomPolishNotes] = useState('');
+  const [polishing, setPolishing] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -30,7 +33,10 @@ export const ValidationReportModal: React.FC<ValidationReportModalProps> = ({
     api
       .getValidationReport(runId, itemId)
       .then((res) => {
-        if (alive) setReport(res);
+        if (alive) {
+          setReport(res);
+          setPolishJob(res.polish_job || null);
+        }
       })
       .catch((e: unknown) => {
         if (alive) setError(e instanceof Error ? e.message : 'Failed to load validation report');
@@ -42,6 +48,37 @@ export const ValidationReportModal: React.FC<ValidationReportModalProps> = ({
       alive = false;
     };
   }, [runId, itemId]);
+
+  useEffect(() => {
+    if (!polishJob || (polishJob.status !== 'queued' && polishJob.status !== 'running')) return;
+    const timer = window.setInterval(() => {
+      api
+        .getItemPolishStatus(runId, itemId)
+        .then((res) => {
+          if (res.job) {
+            setPolishJob(res.job);
+            if (res.job.status === 'succeeded') {
+              api.getValidationReport(runId, itemId).then(setReport).catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [polishJob?.status, runId, itemId]);
+
+  async function handleRunGeniePolish() {
+    setPolishing(true);
+    setError(null);
+    try {
+      const res = await api.polishItemViaGenieCli(runId, itemId, customPolishNotes);
+      setPolishJob(res.job);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to start Genie CLI polish job');
+    } finally {
+      setPolishing(false);
+    }
+  }
 
   async function handleTargetScreenshot(file: File) {
     setUploading(true);
@@ -248,31 +285,78 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                     </div>
                   )}
 
-                  {report.genie_polish_prompt && (
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                        <span className="sb-label" style={{ margin: 0 }}>
-                          <Sparkles size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                          1-Click Genie Code Polish Prompt (Copy to Fix Gaps)
-                        </span>
-                        <button
-                          type="button"
-                          className="sb-btn-secondary"
-                          style={{ height: 26, fontSize: 11 }}
-                          onClick={() => {
-                            navigator.clipboard?.writeText(report.genie_polish_prompt);
-                            setCopied(true);
-                            setTimeout(() => setCopied(false), 1800);
-                          }}
-                        >
-                          <Copy size={12} /> {copied ? 'Copied ✓' : 'Copy Fix Prompt'}
-                        </button>
-                      </div>
-                      <div className="sb-code-box" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                        {report.genie_polish_prompt}
+                  <div style={{ border: '1px solid var(--sb-border)', borderRadius: 10, padding: 14, background: 'var(--sb-surface-muted)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                      <span className="sb-label" style={{ margin: 0 }}>
+                        <Sparkles size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                        1-Click Genie Code Visual &amp; Accuracy Polish
+                      </span>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {report.genie_cli?.installed && (
+                          <button
+                            type="button"
+                            className="sb-btn-primary"
+                            style={{ height: 28, fontSize: 11.5 }}
+                            onClick={handleRunGeniePolish}
+                            disabled={polishing || polishJob?.status === 'running' || polishJob?.status === 'queued'}
+                          >
+                            <Terminal size={12} />{' '}
+                            {polishJob?.status === 'running' || polishJob?.status === 'queued'
+                              ? 'Polishing in Genie CLI…'
+                              : 'Polish Live Dashboard via Genie CLI'}
+                          </button>
+                        )}
+                        {report.genie_polish_prompt && (
+                          <button
+                            type="button"
+                            className="sb-btn-secondary"
+                            style={{ height: 28, fontSize: 11.5 }}
+                            onClick={() => {
+                              navigator.clipboard?.writeText(report.genie_polish_prompt);
+                              setCopied(true);
+                              setTimeout(() => setCopied(false), 1800);
+                            }}
+                          >
+                            <Copy size={12} /> {copied ? 'Copied ✓' : 'Copy Fix Prompt'}
+                          </button>
+                        )}
                       </div>
                     </div>
-                  )}
+                    <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)', marginBottom: 8 }}>
+                      Automatically attaches your source Power BI visual reference &amp; uploaded Databricks screenshot via{' '}
+                      <code>genie exec -i</code> to fix theme colors, chronological month sorting, <code>%</code> formulas/labels, and grid widths.
+                    </div>
+                    <input
+                      className="sb-input"
+                      style={{ height: 32, fontSize: 12, marginBottom: report.genie_polish_prompt || polishJob ? 10 : 0 }}
+                      placeholder="Optional extra instructions (e.g., use dark charcoal canvas #3B3B3B, keep Region matrix side-by-side)…"
+                      value={customPolishNotes}
+                      onChange={(e) => setCustomPolishNotes(e.target.value)}
+                    />
+                    {report.genie_polish_prompt && (
+                      <div className="sb-code-box" style={{ maxHeight: 130, overflowY: 'auto', marginBottom: polishJob ? 10 : 0 }}>
+                        {report.genie_polish_prompt}
+                      </div>
+                    )}
+                    {polishJob && (
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                            Genie CLI Polish Output
+                            {polishJob.attached_images && polishJob.attached_images.length > 0
+                              ? ` · Images: ${polishJob.attached_images.join(', ')}`
+                              : ''}
+                          </span>
+                          <span className={`sb-badge ${polishJob.status === 'succeeded' ? 'pass' : polishJob.status === 'failed' ? 'fail' : 'info'}`}>
+                            {polishJob.status}
+                          </span>
+                        </div>
+                        <div className="sb-code-box" style={{ maxHeight: 140, overflowY: 'auto' }}>
+                          {polishJob.logs.join('\n')}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -460,6 +544,29 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                           ))}
                         </ul>
                       )}
+                    </div>
+                  )}
+
+                  {report.genie_cli?.installed && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 14px', border: '1px solid var(--sb-border)', borderRadius: 8, background: 'var(--sb-surface-muted)', flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)' }}>
+                        <strong>Spot color, sort, or layout differences?</strong> Run a side-by-side visual polish directly via local <code>genie exec -i</code>.
+                      </div>
+                      <button
+                        type="button"
+                        className="sb-btn-primary"
+                        style={{ height: 30, fontSize: 12 }}
+                        onClick={() => {
+                          setActiveTab('overview');
+                          handleRunGeniePolish();
+                        }}
+                        disabled={polishing || polishJob?.status === 'running' || polishJob?.status === 'queued'}
+                      >
+                        <Terminal size={13} />{' '}
+                        {polishJob?.status === 'running' || polishJob?.status === 'queued'
+                          ? 'Polishing in Genie CLI…'
+                          : 'Fix Differences via Genie CLI'}
+                      </button>
                     </div>
                   )}
                 </div>

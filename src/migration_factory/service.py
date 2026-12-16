@@ -66,7 +66,11 @@ from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, ca
 from migration_factory.packager.metric_view_builder import MetricViewSpec, build_metric_view_from_pbit
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager, sha256_file
 from migration_factory.packager.release_bundle import build_release_bundle_yaml
-from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit, format_visual_spec_for_prompt
+from migration_factory.packager.visual_spec import (
+    extract_visual_spec_from_pbit,
+    format_visual_spec_for_prompt,
+    render_pdf_to_pngs,
+)
 from migration_factory.platform.discovery import discover_resources, test_account_connection
 from migration_factory.platform.repository import FactoryRepository
 from migration_factory.platform.vault import SecretVault, mask_secret
@@ -3165,6 +3169,54 @@ class MigrationFactoryService:
             run = self.complete_batch_and_advance(run_id, b.batch_id, actor, notes, correlation_id)
         return run
 
+    def _collect_item_image_paths(
+        self,
+        run: MigrationRunRecord,
+        item_id: str,
+        *,
+        include_target: bool = False,
+        max_source_images: int = 2,
+    ) -> list[str]:
+        """Collects local PNG visual references for a report item (converting attached PDF pages if needed)."""
+        imgs: list[str] = []
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        for b in run.batches:
+            for af in b.artifact_files:
+                if af.get("item_id") != item_id:
+                    continue
+                for sp in af.get("screenshot_paths") or []:
+                    if sp and Path(sp).exists() and sp not in imgs:
+                        imgs.append(sp)
+                    if len(imgs) >= max_source_images:
+                        break
+        # If no pre-extracted PNG screenshots exist, render pages from attached PDF reference
+        if not imgs and item and item.artifact_path:
+            pdf_p = Path(item.artifact_path).with_suffix(".pdf")
+            if pdf_p.exists():
+                for rendered in render_pdf_to_pngs(pdf_p, max_pages=max_source_images):
+                    if rendered not in imgs:
+                        imgs.append(rendered)
+        if include_target and item:
+            qa_dir = Path(item.artifact_path).parent if item.artifact_path else Path(self.settings.staging_root) / "runs" / run.run_id
+            tgt = qa_dir / f"{slugify(item.display_name)}_target_screen.png"
+            if tgt.exists() and str(tgt) not in imgs:
+                imgs.append(str(tgt))
+        return imgs
+
+    def _collect_batch_image_paths(self, run: MigrationRunRecord, batch: BatchRecord) -> list[str]:
+        """Collects up to 4 source visual reference PNGs across the reports in a Wave 2 batch."""
+        imgs: list[str] = []
+        for af in batch.artifact_files:
+            iid = str(af.get("item_id") or "")
+            if not iid:
+                continue
+            for p in self._collect_item_image_paths(run, iid, include_target=False, max_source_images=2):
+                if p not in imgs:
+                    imgs.append(p)
+                if len(imgs) >= 4:
+                    return imgs
+        return imgs
+
     def run_batch_via_genie_cli(
         self,
         run_id: str,
@@ -3178,11 +3230,19 @@ class MigrationFactoryService:
         batch = next((b for b in run.batches if b.batch_id == batch_id), None)
         if not batch:
             raise GovernanceError("BATCH_NOT_FOUND", f"Batch '{batch_id}' not found.", 404)
+        img_paths = self._collect_batch_image_paths(run, batch) if batch.wave == 2 else []
         try:
-            job = self.cli_runner.start_batch(run_id, batch_id, batch.generated_prompt)
+            job = self.cli_runner.start_batch(run_id, batch_id, batch.generated_prompt, image_paths=img_paths)
         except RuntimeError as exc:
             raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
-        self.repo.append_audit(actor, "GENIE_CLI_BATCH_STARTED", "batch", batch_id, correlation_id, {"run_id": run_id})
+        self.repo.append_audit(
+            actor,
+            "GENIE_CLI_BATCH_STARTED",
+            "batch",
+            batch_id,
+            correlation_id,
+            {"run_id": run_id, "attached_images": len(img_paths)},
+        )
         return job
 
     def run_all_batches_via_genie_cli(
@@ -3202,7 +3262,11 @@ class MigrationFactoryService:
         w1 = [b for b in pending if b.wave == 1]
         targets = w1 if w1 else pending
         try:
-            jobs = self.cli_runner.start_batches_parallel(run_id, [(b.batch_id, b.generated_prompt) for b in targets])
+            batch_specs = [
+                (b.batch_id, b.generated_prompt, self._collect_batch_image_paths(run, b) if b.wave == 2 else [])
+                for b in targets
+            ]
+            jobs = self.cli_runner.start_batches_parallel(run_id, batch_specs)
         except RuntimeError as exc:
             raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
         self.repo.append_audit(actor, "GENIE_CLI_PARALLEL_STARTED", "run", run_id, correlation_id, {"batch_count": len(jobs)})
@@ -3578,7 +3642,121 @@ class MigrationFactoryService:
             f"/api/v1/migration-factory/runs/{run_id}/items/{item_id}/target-screenshot" if target_shot.exists() else None
         )
         report["vision_qa"] = vision_qa
+        report["genie_cli"] = detect_genie_cli()
+        report["polish_job"] = self.cli_runner.get_batch_job(f"polish_{item_id}")
         return report
+
+    def polish_item_via_genie_cli(
+        self,
+        *,
+        run_id: str,
+        item_id: str,
+        custom_instructions: str = "",
+        actor: str = "operator@useready.com",
+        correlation_id: str = "",
+    ) -> dict[str, Any]:
+        """Runs a targeted `genie exec -i <source> -i <target>` polish pass to fix visual, color, sort & formula gaps."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+
+        proj = self.repo.get_project(run.project_id)
+        target_catalog = (proj.target_catalog if proj else "").strip()
+        target_schema = (proj.target_schema if proj else "").strip()
+        available_tables: list[str] = []
+        if proj:
+            try:
+                dbx = self._databricks_client(proj)
+                resolved_schema, _, _, _ = self._resolve_report_data_schema(proj, item.display_name, dbx)
+                if resolved_schema:
+                    target_schema = resolved_schema
+                if dbx and target_catalog and target_schema:
+                    available_tables = [
+                        f"{target_catalog}.{target_schema}.{t.get('name')}"
+                        for t in (dbx.list_tables(target_catalog, target_schema) or [])
+                        if t.get("name")
+                    ][:20]
+            except Exception:
+                pass
+        uc_fqn_prefix = f"{target_catalog}.{target_schema}" if (target_catalog and target_schema) else target_catalog
+
+        report = self.get_item_validation_report(run_id, item_id)
+        target_ref = report.get("target_dashboard_id") or report.get("target_dashboard_name") or item.display_name
+        src_palette = (report.get("colors") or {}).get("source_palette") or []
+        vspec = (
+            extract_visual_spec_from_pbit(item.artifact_path, report_name=item.display_name)
+            if item.artifact_path and Path(item.artifact_path).exists()
+            else {}
+        )
+        canvas_bg = vspec.get("canvas_background_color") or "#FFFFFF"
+        widget_bg = vspec.get("widget_background_color") or "#FFFFFF"
+
+        polish_lines: list[str] = [
+            f"Polish and update live Databricks AI/BI Dashboard `{target_ref}` (Report: `{item.display_name}`) to match the Power BI source faithfully.",
+        ]
+        if uc_fqn_prefix:
+            polish_lines.append(f"Target Unity Catalog schema: `{uc_fqn_prefix}`")
+        if available_tables:
+            polish_lines.append(f"Verified Unity Catalog tables/views in `{uc_fqn_prefix}`: {', '.join(f'`{t}`' for t in available_tables)}")
+        polish_lines.append("")
+        if report.get("gap_notes"):
+            polish_lines.append("Detected Structural Gaps:")
+            for g in report["gap_notes"]:
+                polish_lines.append(f"- {g}")
+            polish_lines.append("")
+
+        vision_qa = report.get("vision_qa") or {}
+        if isinstance(vision_qa, dict) and (vision_qa.get("polish_actions") or []):
+            polish_lines.append("Vision AI QA Findings:")
+            for act in vision_qa["polish_actions"][:6]:
+                polish_lines.append(f"- {act}")
+            polish_lines.append("")
+
+        polish_lines.extend(
+            [
+                "Mandatory Visual, Color & Accuracy Polish Checklist:",
+                f"1. STRICT SQL QUALIFICATION: Every dataset query MUST use 3-part fully-qualified Unity Catalog table/view names (`{uc_fqn_prefix or '<catalog>.<schema>'}.<table>`). NEVER write unqualified names like `FROM employee` (the warehouse default catalog may differ). Verify every dataset SQL runs with zero `TABLE_OR_VIEW_NOT_FOUND` errors before publishing.",
+                f"2. Apply exact Power BI series colors `{', '.join(src_palette[:8]) or 'from attached Power BI screenshot'}` to `uiSettings.theme.visualizationColors` and set canvas/card background (`canvasBackgroundColor`: `{canvas_bg}`, `widgetBackgroundColor`: `{widget_bg}`).",
+                "3. Fix any alphabetical month/quarter sorting: order all Month/Quarter axes chronologically by `MonthNumber` / `MONTH(date)` (Jan -> Dec).",
+                "4. Verify all YoY % Change, ratio, and `%` visuals compute true percentages (not raw counts), format axes as percentages, and enable data labels on bar/column charts.",
+                "5. Match exact 6-column Lakeview side-by-side grid proportions from the Power BI layout (do not stretch narrow charts to 100% width or clip donut legends).",
+            ]
+        )
+        if custom_instructions.strip():
+            polish_lines.extend(["", "Additional Operator Instructions:", custom_instructions.strip()])
+
+        imgs = self._collect_item_image_paths(run, item_id, include_target=True, max_source_images=2)
+        if imgs:
+            polish_lines.append("")
+            polish_lines.append(
+                "Compare the attached image(s) carefully (Power BI source screenshot and/or current Databricks screenshot) and close every color, layout, sort, and metric gap directly in the live dashboard."
+            )
+
+        prompt = "\n".join(polish_lines)
+        polish_job_id = f"polish_{item_id}"
+        try:
+            job = self.cli_runner.start_batch(run_id, polish_job_id, prompt, image_paths=imgs)
+        except RuntimeError as exc:
+            raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
+        self.repo.append_audit(
+            actor,
+            "GENIE_CLI_POLISH_STARTED",
+            "item",
+            item_id,
+            correlation_id,
+            {"run_id": run_id, "dashboard_id": target_ref, "attached_images": len(imgs)},
+        )
+        return job
+
+    def get_item_polish_status(self, run_id: str, item_id: str) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "item_id": item_id,
+            "job": self.cli_runner.get_batch_job(f"polish_{item_id}"),
+        }
 
     def submit_item_visual_qa(
         self,
