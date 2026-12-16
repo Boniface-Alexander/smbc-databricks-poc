@@ -25,9 +25,11 @@ import { api } from '../api';
 import { FabricDeviceLoginButton } from './FabricDeviceLoginButton';
 import { ProgramPanel } from './ProgramPanel';
 import { SmartResourceField } from './SmartResourceField';
+import { ValidationReportModal } from './ValidationReportModal';
 import type {
   AvailabilityProgress,
   DataAvailabilityResponse,
+  DiscoveredOption,
   ManifestRecord,
   MigrationProject,
   MigrationRunRecord,
@@ -89,8 +91,21 @@ export const WizardView: React.FC<WizardProps> = ({
   const [stagingVolumePath, setStagingVolumePath] = useState('');
   const [dimDateTable, setDimDateTable] = useState('prod_gold.common.dim_date');
 
+  // Step 2: Medallion Silver / Bronze live catalog+schema pickers
+  const [medallionOpen, setMedallionOpen] = useState(false);
+  const [silverLocations, setSilverLocations] = useState<string[]>([]);
+  const [bronzeLocations, setBronzeLocations] = useState<string[]>([]);
+  const [medallionCatalogs, setMedallionCatalogs] = useState<DiscoveredOption[]>([]);
+  const [silverCat, setSilverCat] = useState('');
+  const [silverSchemas, setSilverSchemas] = useState<DiscoveredOption[]>([]);
+  const [silverSch, setSilverSch] = useState('');
+  const [bronzeCat, setBronzeCat] = useState('');
+  const [bronzeSchemas, setBronzeSchemas] = useState<DiscoveredOption[]>([]);
+  const [bronzeSch, setBronzeSch] = useState('');
+
   // Steps 3-6
-  const [step3Tab, setStep3Tab] = useState<'preflight' | 'mappings'>('preflight');
+  const [step3Tab, setStep3Tab] = useState<'preflight' | 'medallion' | 'mappings'>('preflight');
+  const [validationReportItem, setValidationReportItem] = useState<{ itemId: string; name: string } | null>(null);
   const [preflight, setPreflight] = useState<PreflightResponse | null>(null);
   const [selectedReportIds, setSelectedReportIds] = useState<string[]>([]);
   const [activeStub, setActiveStub] = useState<{ report_id: string; table_name: string; sql_stub: string } | null>(null);
@@ -167,6 +182,8 @@ export const WizardView: React.FC<WizardProps> = ({
       setProjName('');
       setSourceWorkspaceId('');
       setSourceWorkspaceName('');
+      setSilverLocations([]);
+      setBronzeLocations([]);
       setPreflight(null);
       setAvailability(null);
       setAvailabilityProgress(null);
@@ -200,6 +217,8 @@ export const WizardView: React.FC<WizardProps> = ({
     setTargetWarehousePath(activeProject.target_warehouse_path || '');
     setStagingVolumePath(activeProject.staging_volume_path || '');
     setDimDateTable(activeProject.dim_date_table || 'prod_gold.common.dim_date');
+    setSilverLocations(activeProject.silver_locations || []);
+    setBronzeLocations(activeProject.bronze_locations || []);
     setAvailability(null);
     setInspectedReportId(null);
     loadProjectState(activeProject.project_id, Boolean(activeProject.source_account_id && activeProject.source_workspace_id));
@@ -303,6 +322,34 @@ export const WizardView: React.FC<WizardProps> = ({
     return () => clearInterval(timer);
   }, [run?.run_id, run?.state, runProgress?.status, JSON.stringify(Object.values(runProgress?.cli_jobs || {}).map((j) => j.status))]);
 
+  useEffect(() => {
+    if (!targetAccountId || !medallionOpen) return;
+    api
+      .discoverResources('databricks', { resource_kind: 'catalogs', account_id: targetAccountId })
+      .then((res) => {
+        setMedallionCatalogs(res.options);
+        if (!silverCat && res.options[0]) setSilverCat(res.options[0].value);
+        if (!bronzeCat && res.options[0]) setBronzeCat(res.options[0].value);
+      })
+      .catch(() => setMedallionCatalogs([]));
+  }, [targetAccountId, medallionOpen]);
+
+  useEffect(() => {
+    if (!targetAccountId || !silverCat || !medallionOpen) return;
+    api
+      .discoverResources('databricks', { resource_kind: 'schemas', account_id: targetAccountId, config: { catalog: silverCat } })
+      .then((res) => setSilverSchemas(res.options))
+      .catch(() => setSilverSchemas([]));
+  }, [targetAccountId, silverCat, medallionOpen]);
+
+  useEffect(() => {
+    if (!targetAccountId || !bronzeCat || !medallionOpen) return;
+    api
+      .discoverResources('databricks', { resource_kind: 'schemas', account_id: targetAccountId, config: { catalog: bronzeCat } })
+      .then((res) => setBronzeSchemas(res.options))
+      .catch(() => setBronzeSchemas([]));
+  }, [targetAccountId, bronzeCat, medallionOpen]);
+
   async function handleCheckReadiness() {
     if (!activeProject) return;
     setCheckingReadiness(true);
@@ -319,8 +366,10 @@ export const WizardView: React.FC<WizardProps> = ({
         target_catalog: targetCatalog.trim(),
         target_schema: targetSchema.trim(),
         target_warehouse_path: targetWarehousePath.trim(),
-        staging_volume_path: stagingVolumePath.trim() || `/Volumes/${targetCatalog.trim()}/${targetSchema.trim()}/staging`,
+        staging_volume_path: stagingVolumePath.trim() || `/Volumes/${targetCatalog.trim()}/default/staging`,
         dim_date_table: dimDateTable.trim(),
+        silver_locations: silverLocations.join(', '),
+        bronze_locations: bronzeLocations.join(', '),
       });
       onProjectUpdated(updated);
       const rdy = await api.getProjectReadiness(updated.project_id);
@@ -406,8 +455,10 @@ export const WizardView: React.FC<WizardProps> = ({
         target_catalog: targetCatalog.trim(),
         target_schema: targetSchema.trim(),
         target_warehouse_path: targetWarehousePath.trim(),
-        staging_volume_path: stagingVolumePath.trim() || `/Volumes/${targetCatalog.trim()}/${targetSchema.trim()}/staging`,
+        staging_volume_path: stagingVolumePath.trim() || `/Volumes/${targetCatalog.trim()}/default/staging`,
         dim_date_table: dimDateTable.trim(),
+        silver_locations: silverLocations.join(', '),
+        bronze_locations: bronzeLocations.join(', '),
       });
       onProjectUpdated(updated);
       const [pf, mp, rdy] = await Promise.all([
@@ -1221,14 +1272,14 @@ export const WizardView: React.FC<WizardProps> = ({
               />
               {executionMode === 'genie_two_wave' && (
                 <SmartResourceField
-                  label="UC Staging Volume (Required for /importBI)"
+                  label="UC Staging Volume (Catalog-Wide · Shared)"
                   pluginId="databricks"
                   accountId={targetAccountId}
                   resourceKind="volumes"
-                  parentConfig={{ catalog: targetCatalog, schema: targetSchema }}
+                  parentConfig={{ catalog: targetCatalog }}
                   value={stagingVolumePath}
                   onChange={(val) => setStagingVolumePath(val)}
-                  placeholder="/Volumes/catalog/schema/staging"
+                  placeholder="/Volumes/catalog/default/staging"
                 />
               )}
               <div>
@@ -1248,6 +1299,173 @@ export const WizardView: React.FC<WizardProps> = ({
                 </span>
               </div>
             )}
+
+            {/* Collapsible Optional Medallion Layers (Silver / Bronze) with Live Catalog/Schema Pickers */}
+            <div style={{ marginTop: 14, borderRadius: 10, border: '1px solid var(--sb-border)', overflow: 'hidden' }}>
+              <button
+                type="button"
+                onClick={() => setMedallionOpen((v) => !v)}
+                style={{
+                  width: '100%',
+                  padding: '10px 14px',
+                  background: 'var(--sb-surface-muted)',
+                  border: 'none',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 12.5, color: 'var(--sb-text-primary)' }}>
+                    Optional Medallion Layers (Silver / Bronze)
+                  </strong>
+                  <span className="sb-badge info">
+                    {silverLocations.length + bronzeLocations.length} location{silverLocations.length + bronzeLocations.length === 1 ? '' : 's'} set
+                  </span>
+                </div>
+                <span style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', fontWeight: 600 }}>
+                  {medallionOpen ? '▾ Hide' : '▸ Configure'}
+                </span>
+              </button>
+
+              {medallionOpen && (
+                <div style={{ padding: 14, borderTop: '1px solid var(--sb-border)', background: 'var(--sb-surface)' }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginBottom: 10 }}>
+                    Select Silver and Bronze catalogs/schemas from Unity Catalog so Step 3 classifies missing Gold tables into{' '}
+                    <strong>Wave 2 (Amber · base data available)</strong> vs. <strong>Wave 3+ (Red · ETL first)</strong>.
+                  </div>
+                  <div className="sb-grid-2">
+                    {/* Silver Layer Picker */}
+                    <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--sb-border)' }}>
+                      <div className="sb-label" style={{ marginBottom: 6 }}>Silver Layer Locations</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8, minHeight: 24 }}>
+                        {silverLocations.length === 0 ? (
+                          <span style={{ fontSize: 11, color: 'var(--sb-text-muted)' }}>None added</span>
+                        ) : (
+                          silverLocations.map((loc, idx) => (
+                            <span key={loc} className="sb-badge info" style={{ gap: 6 }}>
+                              <span className="sb-mono">{loc}</span>
+                              <button
+                                type="button"
+                                onClick={() => setSilverLocations((prev) => prev.filter((_, i) => i !== idx))}
+                                style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontWeight: 700, padding: 0 }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <select
+                          className="sb-select"
+                          style={{ height: 30, fontSize: 11.5, flex: 1 }}
+                          value={silverCat}
+                          onChange={(e) => {
+                            setSilverCat(e.target.value);
+                            setSilverSch('');
+                          }}
+                        >
+                          <option value="">Catalog…</option>
+                          {medallionCatalogs.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </select>
+                        <select
+                          className="sb-select"
+                          style={{ height: 30, fontSize: 11.5, flex: 1 }}
+                          value={silverSch}
+                          onChange={(e) => setSilverSch(e.target.value)}
+                          disabled={!silverCat}
+                        >
+                          <option value="">(Entire catalog)</option>
+                          {silverSchemas.map((s) => (
+                            <option key={s.value} value={s.value}>{s.label}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="sb-btn-secondary"
+                          style={{ height: 30, fontSize: 11.5, padding: '0 10px' }}
+                          disabled={!silverCat}
+                          onClick={() => {
+                            const loc = silverSch ? `${silverCat}.${silverSch}` : silverCat;
+                            if (loc && !silverLocations.includes(loc)) setSilverLocations((prev) => [...prev, loc]);
+                          }}
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Bronze Layer Picker */}
+                    <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--sb-border)' }}>
+                      <div className="sb-label" style={{ marginBottom: 6 }}>Bronze Layer Locations</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8, minHeight: 24 }}>
+                        {bronzeLocations.length === 0 ? (
+                          <span style={{ fontSize: 11, color: 'var(--sb-text-muted)' }}>None added</span>
+                        ) : (
+                          bronzeLocations.map((loc, idx) => (
+                            <span key={loc} className="sb-badge info" style={{ gap: 6 }}>
+                              <span className="sb-mono">{loc}</span>
+                              <button
+                                type="button"
+                                onClick={() => setBronzeLocations((prev) => prev.filter((_, i) => i !== idx))}
+                                style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontWeight: 700, padding: 0 }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <select
+                          className="sb-select"
+                          style={{ height: 30, fontSize: 11.5, flex: 1 }}
+                          value={bronzeCat}
+                          onChange={(e) => {
+                            setBronzeCat(e.target.value);
+                            setBronzeSch('');
+                          }}
+                        >
+                          <option value="">Catalog…</option>
+                          {medallionCatalogs.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </select>
+                        <select
+                          className="sb-select"
+                          style={{ height: 30, fontSize: 11.5, flex: 1 }}
+                          value={bronzeSch}
+                          onChange={(e) => setBronzeSch(e.target.value)}
+                          disabled={!bronzeCat}
+                        >
+                          <option value="">(Entire catalog)</option>
+                          {bronzeSchemas.map((s) => (
+                            <option key={s.value} value={s.value}>{s.label}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="sb-btn-secondary"
+                          style={{ height: 30, fontSize: 11.5, padding: '0 10px' }}
+                          disabled={!bronzeCat}
+                          onClick={() => {
+                            const loc = bronzeSch ? `${bronzeCat}.${bronzeSch}` : bronzeCat;
+                            if (loc && !bronzeLocations.includes(loc)) setBronzeLocations((prev) => [...prev, loc]);
+                          }}
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Early Pre-Flight Environment Readiness Pills */}
             <div style={{ marginTop: 16, padding: '12px 14px', borderRadius: 10, border: '1px solid var(--sb-border)', background: 'var(--sb-bg-canvas)' }}>
@@ -1427,7 +1645,13 @@ export const WizardView: React.FC<WizardProps> = ({
                   )}
                   <div className="sb-seg-tabs">
                     <button className={`sb-seg-tab ${step3Tab === 'preflight' ? 'active' : ''}`} onClick={() => setStep3Tab('preflight')}>
-                      Reports &amp; Readiness ({preflight.summary.total_reports})
+                      Reports &amp; Availability ({preflight.summary.total_reports})
+                    </button>
+                    <button className={`sb-seg-tab ${step3Tab === 'medallion' ? 'active' : ''}`} onClick={() => setStep3Tab('medallion')}>
+                      Medallion &amp; Waves
+                      {((availability?.summary?.amber ?? 0) > 0 || (availability?.summary?.red ?? 0) > 0)
+                        ? ` (${availability?.summary?.amber ?? 0} Amber · ${availability?.summary?.red ?? 0} Red)`
+                        : ''}
                     </button>
                     <button className={`sb-seg-tab ${step3Tab === 'mappings' ? 'active' : ''}`} onClick={() => setStep3Tab('mappings')}>
                       UC Table Mapping ({mappings.length})
@@ -1435,6 +1659,25 @@ export const WizardView: React.FC<WizardProps> = ({
                   </div>
                 </div>
               </div>
+
+              {step3Tab === 'medallion' && activeProject && (
+                <ProgramPanel
+                  project={activeProject}
+                  refreshKey={`${availability?.checked_at ?? ''}:${run?.run_id ?? ''}:${validation.length}`}
+                  onProjectUpdated={onProjectUpdated}
+                  onEditLayers={() => {
+                    setMedallionOpen(true);
+                    setStep(2);
+                  }}
+                  onReadinessChanged={() => {
+                    api
+                      .getSavedAvailability(activeProject.project_id)
+                      .then((saved) => saved?.availability && setAvailability(saved.availability))
+                      .catch(() => undefined);
+                    api.getPreflight(activeProject.project_id).then(setPreflight).catch(() => undefined);
+                  }}
+                />
+              )}
 
               {step3Tab === 'preflight' && (
                 <>
@@ -1450,20 +1693,6 @@ export const WizardView: React.FC<WizardProps> = ({
                         <div className="sb-progress-fill" style={{ width: `${Math.max(6, availabilityProgress.percent)}%` }} />
                       </div>
                     </div>
-                  )}
-                  {activeProject && (
-                    <ProgramPanel
-                      project={activeProject}
-                      refreshKey={`${availability?.checked_at ?? ''}:${run?.run_id ?? ''}:${validation.length}`}
-                      onProjectUpdated={onProjectUpdated}
-                      onReadinessChanged={() => {
-                        api
-                          .getSavedAvailability(activeProject.project_id)
-                          .then((saved) => saved?.availability && setAvailability(saved.availability))
-                          .catch(() => undefined);
-                        api.getPreflight(activeProject.project_id).then(setPreflight).catch(() => undefined);
-                      }}
-                    />
                   )}
                   {availability ? (
                     <div className="sb-grid-kpi">
@@ -2975,6 +3204,14 @@ export const WizardView: React.FC<WizardProps> = ({
                                 <Rocket size={13} />
                                 {deployingItemId === item.item_id ? 'Deploying...' : 'Deploy to Databricks'}
                               </button>
+                              <button
+                                type="button"
+                                className="sb-btn-secondary"
+                                style={{ height: 30, fontSize: 12 }}
+                                onClick={() => setValidationReportItem({ itemId: item.item_id, name: item.display_name })}
+                              >
+                                <ShieldCheck size={13} /> Validation Report
+                              </button>
                               {hasPdf && (
                                 <button
                                   type="button"
@@ -3152,6 +3389,16 @@ export const WizardView: React.FC<WizardProps> = ({
               </tbody>
             </table>
           </div>
+
+          {/* Validation Report Modal (Layer 1 Structural Audit + Expanded Parity + Layer 2 Screen Comparison) */}
+          {validationReportItem && (
+            <ValidationReportModal
+              runId={run.run_id}
+              itemId={validationReportItem.itemId}
+              reportName={validationReportItem.name}
+              onClose={() => setValidationReportItem(null)}
+            />
+          )}
 
           {/* Isolated Safe Recovery & Rollback Zone */}
           <div className="sb-danger-zone">

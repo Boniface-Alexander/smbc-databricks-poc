@@ -15,6 +15,7 @@ import type {
   ProjectReadiness,
   RunProgress,
   TableMappingRule,
+  ValidationReportResponse,
   ValidationResultRecord,
 } from './types';
 
@@ -231,6 +232,30 @@ export const api = {
     }),
 
   getValidation: (runId: string) => request<{ results: ValidationResultRecord[] }>(`/runs/${runId}/validation`),
+
+  getValidationReport: (runId: string, itemId: string) =>
+    request<ValidationReportResponse>(`/runs/${runId}/items/${itemId}/validation-report`),
+
+  submitVisualQa: async (runId: string, itemId: string, file: File, endpoint?: string): Promise<ValidationReportResponse> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (endpoint) fd.append('endpoint', endpoint);
+    const resp = await fetch(`${BASE}/runs/${runId}/items/${itemId}/visual-qa`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const body = await resp.json();
+        msg = body.message || body.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return resp.json() as Promise<ValidationReportResponse>;
+  },
 
   acceptException: (evidenceId: string, reason: string) =>
     request<{ evidence_id: string; status: string }>(`/validation/${evidenceId}/exception`, {

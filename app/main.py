@@ -547,6 +547,66 @@ async def get_validation(request: Request) -> Response:
     return _json({"results": [v.model_dump(mode="json") for v in results]}, rid)
 
 
+async def get_item_validation_report(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    try:
+        return _json(service.get_item_validation_report(run_id, item_id), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def submit_item_visual_qa(request: Request) -> Response:
+    import base64
+
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    ct = request.headers.get("content-type", "")
+    img_bytes = b""
+    endpoint = ""
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        up = form.get("file")
+        endpoint = str(form.get("endpoint") or "")
+        if up is not None and hasattr(up, "read"):
+            img_bytes = await up.read()
+    else:
+        body = await request.json()
+        raw_b64 = str(body.get("image_base64") or "")
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if raw_b64:
+            img_bytes = base64.b64decode(raw_b64)
+        endpoint = str(body.get("endpoint") or "")
+    if not img_bytes:
+        return _error("EMPTY_IMAGE", "Upload or paste a PNG/JPEG target dashboard screenshot.", rid, 400)
+    try:
+        res = service.submit_item_visual_qa(
+            run_id=run_id,
+            item_id=item_id,
+            target_image_bytes=img_bytes,
+            endpoint=endpoint,
+            actor=_actor(request),
+            correlation_id=rid,
+        )
+        return _json(res, rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def download_target_screenshot(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    try:
+        p = service.get_target_screenshot_path(run_id, item_id)
+        return FileResponse(str(p), media_type="image/png", filename=p.name)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
 async def accept_exception(request: Request) -> Response:
     rid = _req_id(request)
     evidence_id = request.path_params["evidence_id"]
@@ -724,6 +784,9 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/artifact", download_artifact, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/pdf", download_item_pdf, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/attach-pdf", attach_item_pdf, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/validation-report", get_item_validation_report, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/visual-qa", submit_item_visual_qa, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/target-screenshot", download_target_screenshot, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/deploy-databricks", deploy_item_to_databricks, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/rollback", rollback_item, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/rollback", rollback_run, methods=["POST"]),

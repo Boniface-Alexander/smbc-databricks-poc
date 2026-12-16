@@ -820,10 +820,19 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         from migration_factory.live.fabric_client import LiveFabricClient
 
         parity_dbx = MagicMock()
-        parity_dbx.execute_sql.return_value = [{"kpi": 500.0}]
+        parity_dbx.execute_sql.side_effect = lambda _hp, sql, *_a, **_k: (
+            [{"dim": "Widgets", "val": 25.0}] if "GROUP BY" in sql.upper() else [{"kpi": 500.0}]
+        )
         live_fabric = LiveFabricClient({}, {})
         live_fabric.list_reports = MagicMock(return_value=[{"report_id": rep_items[0].source_id, "model_id": "ds_1"}])  # type: ignore[method-assign]
-        live_fabric.execute_dax = MagicMock(side_effect=[[{"[val]": 500.0}], [{"[val]": 900.0}]])  # type: ignore[method-assign]
+        live_fabric.execute_dax = MagicMock(
+            side_effect=[
+                [{"[val]": 500.0}],
+                [{"[CategoryName]": "Widgets", "[val]": 25.0}],
+                [{"[val]": 900.0}],
+                [{"[CategoryName]": "Widgets", "[val]": 40.0}],
+            ]
+        )  # type: ignore[method-assign]
         originals = (self.svc._databricks_client, self.svc._source_client, self.svc._resolve_report_data_schema)
         self.svc._databricks_client = lambda _p: parity_dbx  # type: ignore[method-assign]
         self.svc._resolve_report_data_schema = lambda *_a, **_k: ("sales_migrated", [], {}, "")  # type: ignore[method-assign]
@@ -837,12 +846,21 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             self.svc.run_live_parity_check(run.run_id, "engineer@bank.com", "req_par_3")
         finally:
             self.svc._databricks_client, self.svc._source_client, self.svc._resolve_report_data_schema = originals  # type: ignore[method-assign]
+        dax_queries = [c.args[2] for c in live_fabric.execute_dax.call_args_list]
         self.assertEqual(
-            [c.args[2] for c in live_fabric.execute_dax.call_args_list],
-            ['EVALUATE ROW("val", [Total Revenue])', 'EVALUATE ROW("val", [Total Revenue])'],
+            dax_queries,
+            [
+                'EVALUATE ROW("val", [Total Revenue])',
+                'EVALUATE TOPN(25, SUMMARIZECOLUMNS(\'Category\'[CategoryName], "val", [Avg Price]), [val], DESC)',
+                'EVALUATE ROW("val", [Total Revenue])',
+                'EVALUATE TOPN(25, SUMMARIZECOLUMNS(\'Category\'[CategoryName], "val", [Avg Price]), [val], DESC)',
+            ],
         )
-        compared = [e for e in self.svc.repo.list_validation_results(run.run_id) if e.check_code == "V4" and e.pbi_query]
-        self.assertEqual(sorted(e.status for e in compared), [CheckStatus.FAIL, CheckStatus.PASS])
+        all_ev = self.svc.repo.list_validation_results(run.run_id)
+        compared_kpi = [e for e in all_ev if e.check_code == "V4" and e.pbi_query]
+        compared_chart = [e for e in all_ev if e.check_code == "V4_CHART" and e.pbi_query]
+        self.assertEqual(sorted(e.status for e in compared_kpi), [CheckStatus.FAIL, CheckStatus.PASS])
+        self.assertEqual(sorted(e.status for e in compared_chart), [CheckStatus.FAIL, CheckStatus.PASS])
 
         promo = self.svc.promote_run(run.run_id, "engineer@bank.com", "req_mv_6")
         exported_mv_files = [f for f in promo["exported_files"] if "/metric_views/" in f and f.endswith(".sql")]
@@ -1180,6 +1198,163 @@ class TestRestApiLiveStartup(unittest.TestCase):
             self.assertEqual((unsigned.status_code, unsigned.json()["error"]["code"]), (401, "IDENTITY_REQUIRED"))
             signed = client.post(f"{prefix}/manifests/mf_missing/approve", json=approval_body, headers={"X-Forwarded-Email": "real.user@bank.com"})
             self.assertNotEqual(signed.status_code, 401)
+
+        self.assertEqual(client.get(f"{prefix}/runs/run_missing/items/itm_missing/validation-report").status_code, 404)
+
+
+class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
+    def test_catalog_wide_volume_discovery_prioritizes_target_and_default_schemas(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from migration_factory.live.databricks_client import LiveDatabricksClient
+        from migration_factory.platform.discovery import discover_resources
+
+        client = LiveDatabricksClient({"host": "dbc-test.cloud.databricks.com"}, {"access_token": "tok"})
+        with (
+            patch.object(
+                client,
+                "list_schemas",
+                return_value=[{"value": "z_schema"}, {"value": "default"}, {"value": "analytics"}],
+            ),
+            patch.object(
+                client,
+                "list_volumes",
+                side_effect=lambda cat, sch: {
+                    "z_schema": [{"value": f"/Volumes/{cat}/z_schema/raw_vol", "label": f"/Volumes/{cat}/z_schema/raw_vol"}],
+                    "default": [{"value": f"/Volumes/{cat}/default/staging", "label": f"/Volumes/{cat}/default/staging"}],
+                    "analytics": [{"value": f"/Volumes/{cat}/analytics/bi_vol", "label": f"/Volumes/{cat}/analytics/bi_vol"}],
+                }.get(sch, []),
+            ),
+        ):
+            vols = client.list_catalog_volumes("prod_gold", preferred_schema="analytics")
+        self.assertEqual(
+            [v["value"] for v in vols],
+            [
+                "/Volumes/prod_gold/analytics/bi_vol",
+                "/Volumes/prod_gold/default/staging",
+                "/Volumes/prod_gold/z_schema/raw_vol",
+            ],
+        )
+
+        # Discovery should work when only catalog is passed (without schema)
+        fake_client = MagicMock()
+        fake_client.list_catalog_volumes.return_value = vols
+        with patch("migration_factory.platform.discovery.LiveDatabricksClient", return_value=fake_client):
+            items, warn = discover_resources(
+                "databricks",
+                "volumes",
+                {"host": "dbc-test.cloud.databricks.com"},
+                {"access_token": "tok"},
+                {"catalog": "prod_gold"},
+            )
+        self.assertEqual(warn, "")
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[1]["value"], "/Volumes/prod_gold/default/staging")
+
+    def test_extended_parity_filtered_kpi_grouped_chart_and_slicer_domain(self) -> None:
+        from migration_factory.validation.extended_parity import (
+            build_dax_grouped_query,
+            build_dax_kpi_query,
+            build_dax_slicer_values_query,
+            compare_grouped_rows,
+            compare_slicer_domain,
+        )
+
+        # Filtered KPI uses CALCULATE + KEEPFILTERS(TREATAS(...))
+        dax_kpi = build_dax_kpi_query("Online Sales", [("Channel", "ChannelName", "IN", ["'Online'"])])
+        self.assertIn("CALCULATE([Online Sales]", dax_kpi)
+        self.assertIn('KEEPFILTERS(TREATAS({"Online"}, \'Channel\'[ChannelName]))', dax_kpi)
+
+        # Grouped chart DAX
+        dax_chart = build_dax_grouped_query("Sales", "Region", "Total Revenue")
+        self.assertIn("SUMMARIZECOLUMNS('Sales'[Region]", dax_chart)
+        self.assertIn('"val", [Total Revenue]', dax_chart)
+
+        # Grouped row comparison: exact pass vs. mismatch fail
+        pbi_rows = [{"[Region]": "APAC", "[val]": 100.0}, {"[Region]": "EMEA", "[val]": 250.0}]
+        dbx_rows_ok = [{"dim": "APAC", "val": 100.0}, {"dim": "EMEA", "val": 250.0}]
+        status_ok, _summary, diffs = compare_grouped_rows("Sales by Region", "Total Revenue", "Region", pbi_rows, dbx_rows_ok)
+        self.assertEqual(status_ok, CheckStatus.PASS)
+        self.assertEqual(len(diffs), 2)
+
+        dbx_rows_bad = [{"dim": "APAC", "val": 100.0}, {"dim": "EMEA", "val": 180.0}]
+        status_bad, summary_bad, _ = compare_grouped_rows("Sales by Region", "Total Revenue", "Region", pbi_rows, dbx_rows_bad)
+        self.assertEqual(status_bad, CheckStatus.FAIL)
+        self.assertIn("1/2 matched", summary_bad)
+
+        # Slicer domain comparison
+        self.assertIn("VALUES('Channel'[ChannelName])", build_dax_slicer_values_query("Channel", "ChannelName"))
+        s_ok, s_sum_ok, _ = compare_slicer_domain("Channel", ["Online", "Stores"], ["Stores", "Online"])
+        self.assertEqual(s_ok, CheckStatus.PASS)
+        self.assertIn("2 distinct filter option(s) match", s_sum_ok)
+        s_bad, _s_sum_bad, s_diff = compare_slicer_domain("Channel", ["Online", "Outlet"], ["Online"])
+        self.assertEqual(s_bad, CheckStatus.REVIEW)
+        self.assertIn("outlet", s_diff[0]["detail"])
+
+    def test_structural_visual_audit_scoring_and_polish_prompt(self) -> None:
+        from migration_factory.models import ValidationResultRecord
+        from migration_factory.validation.visual_audit import build_structural_visual_audit
+
+        source_spec = {
+            "color_palette": ["#00B8AA", "#374649", "#FD625E"],
+            "pages": [
+                {
+                    "name": "Executive Overview",
+                    "visuals": [
+                        {"title": "Total Sales", "type": "card"},
+                        {"title": "Sales by Channel", "type": "donutChart"},
+                        {"title": "Region Slicer", "type": "slicer"},
+                        {"title": "Decomposition Tree", "type": "decompositionTree"},
+                    ],
+                },
+                {
+                    "name": "Regional Drilldown",
+                    "visuals": [
+                        {"title": "Monthly Trend", "type": "lineChart"},
+                    ],
+                },
+            ],
+        }
+        target_lvdash = {
+            "uiSettings": {"theme": {"visualizationColors": ["#00B8AA", "#374649"]}},
+            "pages": [
+                {
+                    "displayName": "Executive Overview",
+                    "layout": [
+                        {"widget": {"spec": {"widgetType": "counter", "frame": {"title": "Total Sales"}}}},
+                        {"widget": {"spec": {"widgetType": "pie", "frame": {"title": "Sales by Channel"}}}},
+                        {"widget": {"spec": {"widgetType": "filter-multi-select", "frame": {"title": "Region Slicer"}}}},
+                    ],
+                }
+            ],
+        }
+        v4_pass = ValidationResultRecord(
+            evidence_id="ev_1",
+            run_id="run_1",
+            item_id="itm_1",
+            asset_name="Competitive Marketing",
+            check_code="V4",
+            check_name="Live KPI Parity",
+            status=CheckStatus.PASS,
+            summary="KPI matched",
+            executed_at="2026-12-16T00:00:00Z",
+        )
+        audit = build_structural_visual_audit(
+            report_name="Competitive Marketing",
+            source_visual_spec=source_spec,
+            target_serialized_dashboard=target_lvdash,
+            parity_records=[v4_pass],
+            target_dashboard_id="dash_123",
+            target_dashboard_name="Competitive Marketing",
+        )
+        self.assertTrue(audit["has_live_dashboard"])
+        self.assertEqual(audit["pages"]["matched"], ["Executive Overview"])
+        self.assertEqual(audit["pages"]["missing"], ["Regional Drilldown"])
+        self.assertEqual(audit["scores"]["pages"], 50)
+        self.assertEqual(audit["scores"]["filters"], 100)
+        self.assertEqual(audit["colors"]["matched"], ["#00B8AA", "#374649"])
+        self.assertIn("Regional Drilldown", audit["genie_polish_prompt"])
+        self.assertIn("#FD625E", audit["genie_polish_prompt"])
 
 
 if __name__ == "__main__":

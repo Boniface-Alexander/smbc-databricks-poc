@@ -172,6 +172,44 @@ class LiveDatabricksClient:
         resp.raise_for_status()
         return []
 
+    def list_catalog_volumes(self, catalog: str, preferred_schema: str = "") -> list[dict[str, str]]:
+        """Discovers Unity Catalog volumes across ALL schemas in `catalog` (default & preferred_schema first)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        schemas = [s["value"] for s in self.list_schemas(catalog) if s.get("value")]
+        if not schemas:
+            return []
+
+        def _vols(sch: str) -> tuple[str, list[dict[str, str]]]:
+            try:
+                return sch, self.list_volumes(catalog, sch)
+            except Exception:
+                return sch, []
+
+        by_schema: dict[str, list[dict[str, str]]] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(schemas))) as pool:
+            for sch, vols in pool.map(_vols, schemas):
+                if vols:
+                    by_schema[sch] = vols
+
+        ordered_schemas: list[str] = []
+        for s in (preferred_schema, "default"):
+            if s and s in by_schema and s not in ordered_schemas:
+                ordered_schemas.append(s)
+        for s in sorted(by_schema.keys()):
+            if s not in ordered_schemas:
+                ordered_schemas.append(s)
+
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for sch in ordered_schemas:
+            for v in by_schema[sch]:
+                val = v.get("value") or ""
+                if val and val not in seen:
+                    seen.add(val)
+                    out.append(v)
+        return out
+
     def list_tables(self, catalog: str, schema: str) -> list[dict[str, Any]]:
         resp = httpx.get(
             f"https://{self.host}/api/2.1/unity-catalog/tables",
@@ -608,3 +646,40 @@ class LiveDatabricksClient:
             "volume_explorer_url": self.volume_explorer_url(vol_path),
             "dashboards_url": f"https://{self.host}/dashboardsv3",
         }
+
+    def invoke_vision_model(
+        self,
+        endpoint: str,
+        system_prompt: str,
+        user_text: str,
+        image_data_urls: list[str],
+    ) -> str:
+        """Calls a Databricks Model Serving multimodal endpoint with image data URLs (zero data leaves Databricks)."""
+        content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        for url in image_data_urls:
+            if url:
+                content_parts.append({"type": "image_url", "image_url": {"url": url}})
+        resp = httpx.post(
+            f"https://{self.host}/serving-endpoints/{endpoint}/invocations",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            json={
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content_parts},
+                ],
+                "temperature": 0,
+                "max_tokens": 1200,
+            },
+            timeout=90.0,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Vision endpoint '{endpoint}' returned HTTP {resp.status_code}: {resp.text[:200]}")
+        body = resp.json() or {}
+        choices = body.get("choices") or []
+        if choices:
+            msg = (choices[0] or {}).get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+            return str(content or "")
+        return ""

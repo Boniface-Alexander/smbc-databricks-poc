@@ -233,6 +233,10 @@ export interface DataAvailabilityResponse {
     missing_columns: number;
     missing_tables: number;
     errors: number;
+    green?: number;
+    amber?: number;
+    red?: number;
+    unknown?: number;
   };
   reports: ReportAvailability[];
 }
@@ -444,5 +448,78 @@ export interface RunProgress {
     dashboards_url?: string;
   };
   run: MigrationRunRecord;
+}
+
+export interface ValidationReportResponse {
+  run_id: string;
+  item_id: string;
+  report_name: string;
+  target_dashboard_id: string;
+  target_dashboard_name: string;
+  has_live_dashboard: boolean;
+  overall_accuracy_score: number;
+  scores: {
+    pages: number;
+    visuals: number;
+    filters: number;
+    colors: number;
+    data_parity: number;
+  };
+  pages: {
+    source_count: number;
+    target_count: number;
+    matched: string[];
+    missing: string[];
+    target_names: string[];
+  };
+  visuals: {
+    source_count: number;
+    target_count: number;
+    matched: { page: string; source_title: string; source_type: string; target_title: string; target_type: string }[];
+    substituted: { page: string; source_title: string; source_type: string; target_title: string; target_type: string; reason: string }[];
+    missing: { page: string; source_title: string; source_type: string; reason: string }[];
+  };
+  filters: {
+    source_slicers: { page: string; label: string }[];
+    target_filter_count: number;
+    target_filters: { page: string; title: string }[];
+  };
+  colors: {
+    source_palette: string[];
+    target_palette: string[];
+    matched: string[];
+  };
+  parity: {
+    total_checks: number;
+    passed: number;
+    review: number;
+    failed: number;
+    checks: {
+      evidence_id: string;
+      check_code: string;
+      check_name: string;
+      status: string;
+      summary: string;
+      diffs: { measure: string; grain: string; pbi: number | null; dbx: number | null; status: string; detail?: string }[];
+    }[];
+  };
+  dataset_count: number;
+  gap_notes: string[];
+  genie_polish_prompt: string;
+  has_source_pdf: boolean;
+  source_pdf_url: string | null;
+  has_source_screenshot: boolean;
+  has_target_screenshot: boolean;
+  target_screenshot_url: string | null;
+  vision_qa: {
+    visual_match_score?: number;
+    summary?: string;
+    layout_findings?: string[];
+    formatting_gaps?: string[];
+    color_findings?: string[];
+    missing_visuals?: string[];
+    polish_actions?: string[];
+    endpoint?: string;
+  } | null;
 }
 

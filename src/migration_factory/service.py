@@ -83,8 +83,17 @@ from migration_factory.validation.medallion_triage import (
     summarise_verdicts,
     triage_report,
 )
+from migration_factory.validation.extended_parity import (
+    build_dax_grouped_query,
+    build_dax_kpi_query,
+    build_dax_slicer_values_query,
+    compare_grouped_rows,
+    compare_slicer_domain,
+    extract_parity_targets_from_pbit,
+)
 from migration_factory.validation.parity_engine import ParityValidationEngine, classify_live_parity, select_parity_measure
 from migration_factory.validation.portfolio import build_portfolio
+from migration_factory.validation.visual_audit import build_structural_visual_audit, run_multimodal_screen_qa
 
 
 PARITY_MAX_KPIS = 10
@@ -3322,37 +3331,37 @@ class MigrationFactoryService:
                         except Exception:
                             dbx_val = None
 
-                    # Optionally query Power BI live DAX if LiveFabricClient has datasetId
+                    # Optionally query Power BI live DAX (now supporting visual-level filters via CALCULATE + TREATAS!)
                     pbi_val: float | None = None
                     pbi_dax = ""
                     pbi_note = ""
-                    if re.search(r"\bWHERE\b", dbx_sql, re.IGNORECASE):
-                        pbi_note = "the card has a visual filter, which the unfiltered Power BI measure total would not apply"
-                    elif kind == "fabric" and isinstance(client, LiveFabricClient):
+                    parity_targets = extract_parity_targets_from_pbit(item.artifact_path or "")
+                    ds_title_low = str(chosen_ds.get("displayName") or "").strip().lower()
+                    matched_card = next(
+                        (c for c in parity_targets["cards"] if c["title"].strip().lower() == ds_title_low),
+                        None,
+                    )
+                    card_filters = (matched_card or {}).get("filters") or []
+                    if kind == "fabric" and isinstance(client, LiveFabricClient):
                         try:
                             reps = client.list_reports(proj.source_workspace_id)
                             rep_m = next((r for r in reps if r["report_id"] == item.source_id), None)
                             ds_id = (rep_m or {}).get("model_id") or ""
                             if ds_id:
-                                # Discover first simple measure name from .pbit DataModelSchema
-                                with zipfile.ZipFile(item.artifact_path, "r") as zf:  # type: ignore[arg-type]
-                                    dm = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
-                                meas_name = chosen_ds.get("displayName") or ""
-                                all_meas = [
-                                    str(m.get("name"))
-                                    for t in (dm.get("model") or {}).get("tables") or []
-                                    for m in (t.get("measures") or [])
-                                    if m.get("name")
-                                ]
-                                card_measure = card_measures_by_title(item.artifact_path or "").get(meas_name.strip().lower())
+                                meas_name = str(chosen_ds.get("displayName") or "")
+                                all_meas = parity_targets["model_measures"]
+                                card_measure = (matched_card or {}).get("measure") or card_measures_by_title(item.artifact_path or "").get(ds_title_low)
                                 target_meas = select_parity_measure(card_measure or meas_name, all_meas)
                                 if target_meas:
-                                    pbi_dax = f'EVALUATE ROW("val", [{target_meas}])'
-                                    pbi_rows = client.execute_dax(proj.source_workspace_id, ds_id, pbi_dax)
-                                    if pbi_rows:
-                                        raw_v = next(iter(pbi_rows[0].values()), None)
-                                        if raw_v is not None:
-                                            pbi_val = float(raw_v)
+                                    if re.search(r"\bWHERE\b", dbx_sql, re.IGNORECASE) and not card_filters:
+                                        pbi_note = "the card has a visual filter not expressible in simple DAX TREATAS"
+                                    else:
+                                        pbi_dax = build_dax_kpi_query(target_meas, card_filters)
+                                        pbi_rows = client.execute_dax(proj.source_workspace_id, ds_id, pbi_dax)
+                                        if pbi_rows:
+                                            raw_v = next(iter(pbi_rows[0].values()), None)
+                                            if raw_v is not None:
+                                                pbi_val = float(raw_v)
                                 else:
                                     pbi_note = f"no Power BI measure named '{meas_name}' in the source model"
                             else:
@@ -3373,12 +3382,112 @@ class MigrationFactoryService:
                             item_id=item.item_id,
                             asset_name=item.display_name,
                             check_code="V4",
-                            check_name="Live Numeric Parity (Databricks SQL vs Power BI)",
+                            check_name="Live KPI Parity (Databricks SQL vs Power BI)",
                             status=status,
                             pbi_query=pbi_dax or None,
                             dbx_query=dbx_sql,
                             summary=summary,
                             diffs=diffs,
+                            executed_at=now,
+                        )
+                    )
+
+                # --- EXPANDED PARITY: Charts & Tables (Grouped Grain: GROUP BY vs SUMMARIZECOLUMNS) ---
+                ds_id_pbi = ""
+                if kind == "fabric" and isinstance(client, LiveFabricClient):
+                    try:
+                        reps_p = client.list_reports(proj.source_workspace_id)
+                        rep_mp = next((r for r in reps_p if r["report_id"] == item.source_id), None)
+                        ds_id_pbi = str((rep_mp or {}).get("model_id") or "")
+                    except Exception:
+                        ds_id_pbi = ""
+
+                parity_targets = extract_parity_targets_from_pbit(item.artifact_path or "")
+                chart_ds_by_title = {str(d.get("displayName") or "").strip().lower(): d for d in datasets}
+                for ch in parity_targets["charts"][:5]:
+                    ch_ds = chart_ds_by_title.get(ch["title"].strip().lower())
+                    if not ch_ds:
+                        continue
+                    ch_sql = (ch_ds.get("queryLines") or [""])[0]
+                    if not ch_sql:
+                        continue
+                    try:
+                        dbx_ch_rows = dbx.execute_sql(hp, ch_sql)
+                    except Exception:
+                        continue
+                    pbi_ch_rows: list[dict[str, Any]] = []
+                    pbi_ch_dax = ""
+                    target_m = select_parity_measure(ch["measure"], parity_targets["model_measures"])
+                    if ds_id_pbi and target_m and isinstance(client, LiveFabricClient):
+                        pbi_ch_dax = build_dax_grouped_query(
+                            dim_entity=ch["dim_entity"],
+                            dim_col=ch["dim_col"],
+                            measure_name=target_m,
+                            series_entity=ch.get("series_entity") or "",
+                            series_col=ch.get("series_col") or "",
+                            filters=ch.get("filters") or [],
+                        )
+                        try:
+                            pbi_ch_rows = client.execute_dax(proj.source_workspace_id, ds_id_pbi, pbi_ch_dax)
+                        except Exception:
+                            pbi_ch_rows = []
+                    k_cnt = 2 if ch.get("series_col") else 1
+                    grain = f"{ch['dim_col']} x {ch['series_col']}" if ch.get("series_col") else ch["dim_col"]
+                    c_stat, c_sum, c_diffs = compare_grouped_rows(
+                        ch["title"], ch["measure"], grain, pbi_ch_rows, dbx_ch_rows, key_count=k_cnt
+                    )
+                    new_results.append(
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V4_CHART",
+                            check_name="Grouped Chart/Table Parity",
+                            status=c_stat,
+                            pbi_query=pbi_ch_dax or None,
+                            dbx_query=ch_sql,
+                            summary=c_sum,
+                            diffs=c_diffs,
+                            executed_at=now,
+                        )
+                    )
+
+                # --- EXPANDED PARITY: Slicers & Global Filters (Distinct Option Domain Parity) ---
+                from migration_factory.packager.lvdash_builder import _match_uc_col, _match_uc_table
+
+                for sl in parity_targets["slicers"][:3]:
+                    uc_t = _match_uc_table(sl["entity"], uc_tables)
+                    uc_c, _ = _match_uc_col(sl["col"], cols_map.get(uc_t))
+                    sl_sql = f"SELECT DISTINCT `{uc_c}` FROM `{proj.target_catalog}`.`{data_schema}`.`{uc_t}` WHERE `{uc_c}` IS NOT NULL ORDER BY 1 LIMIT 100"
+                    try:
+                        dbx_sl_rows = dbx.execute_sql(hp, sl_sql)
+                        dbx_vals = [str(next(iter(r.values()))) for r in dbx_sl_rows if r]
+                    except Exception:
+                        continue
+                    pbi_vals: list[str] = []
+                    sl_dax = ""
+                    if ds_id_pbi and isinstance(client, LiveFabricClient):
+                        sl_dax = build_dax_slicer_values_query(sl["entity"], sl["col"])
+                        try:
+                            pbi_sl_rows = client.execute_dax(proj.source_workspace_id, ds_id_pbi, sl_dax)
+                            pbi_vals = [str(next(iter(r.values()))) for r in pbi_sl_rows if r]
+                        except Exception:
+                            pbi_vals = []
+                    s_stat, s_sum, s_diffs = compare_slicer_domain(sl["title"], pbi_vals, dbx_vals)
+                    new_results.append(
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item.item_id,
+                            asset_name=item.display_name,
+                            check_code="V4_SLICER",
+                            check_name="Slicer / Filter Domain Parity",
+                            status=s_stat,
+                            pbi_query=sl_dax or None,
+                            dbx_query=sl_sql,
+                            summary=s_sum,
+                            diffs=s_diffs,
                             executed_at=now,
                         )
                     )
@@ -3401,6 +3510,158 @@ class MigrationFactoryService:
             self.repo.save_validation_results(new_results)
         self.repo.append_audit(actor, "LIVE_NUMERIC_PARITY_EXECUTED", "run", run_id, correlation_id, {"checks": len(new_results)})
         return self.repo.list_validation_results(run_id)
+
+    def get_item_validation_report(self, run_id: str, item_id: str) -> dict[str, Any]:
+        """Builds the full Step 6 Validation Report (Layer 1 Structural Audit + Parity + optional Layer 2 Vision QA)."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+
+        vspec: dict[str, Any] = {}
+        if item.artifact_path and Path(item.artifact_path).exists():
+            vspec = extract_visual_spec_from_pbit(item.artifact_path, report_name=item.display_name)
+
+        dbx = self._databricks_client(proj)
+        target_serialized: str | None = None
+        target_name = item.display_name
+        target_id = item.target_object_id or ""
+        if dbx and _is_lakeview_id(target_id):
+            live_dash = dbx.get_lakeview_dashboard(target_id)
+            if live_dash:
+                target_serialized = live_dash.get("serialized_dashboard")
+                target_name = str(live_dash.get("display_name") or item.display_name)
+
+        all_ev = self.repo.list_validation_results(run_id)
+        item_ev = [e for e in all_ev if e.item_id == item_id or e.asset_name == item.display_name]
+
+        report = build_structural_visual_audit(
+            report_name=item.display_name,
+            source_visual_spec=vspec,
+            target_serialized_dashboard=target_serialized,
+            parity_records=item_ev,
+            target_dashboard_id=target_id if _is_lakeview_id(target_id) else "",
+            target_dashboard_name=target_name,
+        )
+
+        # Attach source PDF/PNG and any saved target screenshot + Layer 2 Vision AI QA
+        has_source_pdf = any(
+            af.get("item_id") == item_id and bool(af.get("pdf_filename"))
+            for b in run.batches
+            for af in b.artifact_files
+        )
+        source_screenshots = next(
+            (af.get("screenshot_paths") or [] for b in run.batches for af in b.artifact_files if af.get("item_id") == item_id),
+            [],
+        )
+        qa_dir = Path(item.artifact_path).parent if item.artifact_path else Path(self.settings.staging_root) / "runs" / run_id
+        target_shot = qa_dir / f"{slugify(item.display_name)}_target_screen.png"
+        vision_qa_file = qa_dir / f"{slugify(item.display_name)}_vision_qa.json"
+        vision_qa = None
+        if vision_qa_file.exists():
+            try:
+                vision_qa = json.loads(vision_qa_file.read_text(encoding="utf-8"))
+            except Exception:
+                vision_qa = None
+
+        report["item_id"] = item_id
+        report["run_id"] = run_id
+        report["has_source_pdf"] = has_source_pdf
+        report["source_pdf_url"] = f"/api/v1/migration-factory/runs/{run_id}/items/{item_id}/pdf" if has_source_pdf else None
+        report["has_source_screenshot"] = bool(source_screenshots)
+        report["has_target_screenshot"] = target_shot.exists()
+        report["target_screenshot_url"] = (
+            f"/api/v1/migration-factory/runs/{run_id}/items/{item_id}/target-screenshot" if target_shot.exists() else None
+        )
+        report["vision_qa"] = vision_qa
+        return report
+
+    def submit_item_visual_qa(
+        self,
+        *,
+        run_id: str,
+        item_id: str,
+        target_image_bytes: bytes,
+        endpoint: str = "",
+        actor: str = "operator@useready.com",
+        correlation_id: str = "",
+    ) -> dict[str, Any]:
+        """Saves a pasted/uploaded target Databricks screenshot and optionally runs Layer 2 Vision AI QA."""
+        import base64
+
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+
+        qa_dir = Path(item.artifact_path).parent if item.artifact_path else Path(self.settings.staging_root) / "runs" / run_id
+        qa_dir.mkdir(parents=True, exist_ok=True)
+        slug = slugify(item.display_name)
+        target_shot = qa_dir / f"{slug}_target_screen.png"
+        target_shot.write_bytes(target_image_bytes)
+
+        base_report = self.get_item_validation_report(run_id, item_id)
+        vision_qa_file = qa_dir / f"{slug}_vision_qa.json"
+
+        chosen_ep = endpoint.strip() or proj.agent_model_endpoint.strip()
+        dbx = self._databricks_client(proj)
+        if dbx and chosen_ep:
+            # Prefer a staged source PNG screenshot if available; otherwise pass target screenshot alone for single-screen QA
+            src_png_path = next(
+                (
+                    Path(p)
+                    for b in run.batches
+                    for af in b.artifact_files
+                    if af.get("item_id") == item_id
+                    for p in (af.get("screenshot_paths") or [])
+                    if Path(p).exists()
+                ),
+                None,
+            )
+            tgt_b64 = "data:image/png;base64," + base64.b64encode(target_image_bytes).decode("ascii")
+            src_b64 = (
+                "data:image/png;base64," + base64.b64encode(src_png_path.read_bytes()).decode("ascii")
+                if src_png_path
+                else ""
+            )
+            try:
+                qa_res = run_multimodal_screen_qa(
+                    invoke_vision_fn=lambda sp, ut, imgs: dbx.invoke_vision_model(chosen_ep, sp, ut, imgs),
+                    source_image_data_url=src_b64,
+                    target_image_data_url=tgt_b64,
+                    structural_report=base_report,
+                )
+                qa_res["endpoint"] = chosen_ep
+                vision_qa_file.write_text(json.dumps(qa_res, indent=2), encoding="utf-8")
+            except Exception as exc:
+                vision_qa_file.write_text(
+                    json.dumps({"visual_match_score": base_report["overall_accuracy_score"], "summary": f"Vision AI unavailable: {exc}", "polish_actions": []}),
+                    encoding="utf-8",
+                )
+
+        self.repo.append_audit(actor, "VISUAL_QA_SCREENSHOT_UPLOADED", "item", item_id, correlation_id, {"run_id": run_id, "bytes": len(target_image_bytes)})
+        return self.get_item_validation_report(run_id, item_id)
+
+    def get_target_screenshot_path(self, run_id: str, item_id: str) -> Path:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+        qa_dir = Path(item.artifact_path).parent if item.artifact_path else Path(self.settings.staging_root) / "runs" / run_id
+        p = qa_dir / f"{slugify(item.display_name)}_target_screen.png"
+        if not p.exists():
+            raise GovernanceError("SCREENSHOT_NOT_FOUND", "No target screenshot uploaded yet.", 404)
+        return p
 
     def build_batch_zip(self, run_id: str, batch_id: str) -> Path:
         run = self.repo.get_run(run_id)

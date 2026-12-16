@@ -110,8 +110,8 @@ def discover_resources(
                 options = client.list_schemas(str(merged["catalog"]))
             elif resource_kind == "sql_warehouses":
                 options = client.list_sql_warehouses()
-            elif resource_kind == "volumes" and merged.get("catalog") and merged.get("schema"):
-                options = client.list_volumes(str(merged["catalog"]), str(merged["schema"]))
+            elif resource_kind == "volumes" and merged.get("catalog"):
+                options = client.list_catalog_volumes(str(merged["catalog"]), str(merged.get("schema") or ""))
         except Exception as exc:
             warning = str(exc)
 
