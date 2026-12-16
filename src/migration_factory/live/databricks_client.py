@@ -15,9 +15,10 @@ def _quote_id(name: str) -> str:
 class LiveDatabricksClient:
     """Real Databricks workspace client powered by Fernet Vault credentials."""
 
-    def __init__(self, config: dict[str, Any], secrets: dict[str, str]) -> None:
+    def __init__(self, config: dict[str, Any], secrets: dict[str, str], embed_credentials: bool = False) -> None:
         self.config = config
         self.secrets = secrets
+        self.embed_credentials = embed_credentials
         self.host = str(config.get("host") or "").strip().replace("https://", "").rstrip("/")
         if not self.host:
             raise ValueError("Databricks Workspace Host is required in the saved account.")
@@ -292,7 +293,7 @@ class LiveDatabricksClient:
                 httpx.post(
                     f"https://{self.host}/api/2.0/lakeview/dashboards/{dash_id}/published",
                     headers={**self._headers(), "Content-Type": "application/json"},
-                    json={"embed_credentials": True, "warehouse_id": warehouse_id},
+                    json={"embed_credentials": self.embed_credentials, "warehouse_id": warehouse_id},
                     timeout=20.0,
                 )
             except Exception:
@@ -429,6 +430,37 @@ class LiveDatabricksClient:
         except Exception as exc:
             return False, str(exc)
 
+    def describe_query(self, select_sql: str) -> list[str]:
+        """Column names a SELECT would return; Databricks compiles the query without running it."""
+        rows = self.execute_sql(self._resolve_warehouse_http_path(), f"DESCRIBE QUERY {select_sql}")
+        return [str(r.get("col_name") or "") for r in rows if r.get("col_name")]
+
+    def list_serving_endpoints(self) -> list[dict[str, str]]:
+        resp = httpx.get(f"https://{self.host}/api/2.0/serving-endpoints", headers=self._headers(), timeout=20.0)
+        resp.raise_for_status()
+        return [
+            {"value": str(e["name"]), "label": f"{e['name']} ({(e.get('state') or {}).get('ready', 'UNKNOWN')})"}
+            for e in (resp.json().get("endpoints") or [])
+            if e.get("name")
+        ]
+
+    def invoke_chat_model(self, endpoint: str, system_prompt: str, user_prompt: str) -> str:
+        resp = httpx.post(
+            f"https://{self.host}/serving-endpoints/{endpoint}/invocations",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            json={
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                "max_tokens": 4000,
+                "temperature": 0,
+            },
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        return str(content or "")
+
     def metric_view_explorer_url(self, catalog: str, schema: str, view_name: str) -> str:
         return f"https://{self.host}/explore/data/{catalog}/{schema}/{view_name}"
 
@@ -472,7 +504,7 @@ class LiveDatabricksClient:
             httpx.post(
                 f"https://{self.host}/api/2.0/lakeview/dashboards/{dashboard_id}/published",
                 headers={**self._headers(), "Content-Type": "application/json"},
-                json={"embed_credentials": True, "warehouse_id": wh_id},
+                json={"embed_credentials": self.embed_credentials, "warehouse_id": wh_id},
                 timeout=20.0,
             )
         except Exception:

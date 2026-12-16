@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { FabricDeviceLoginButton } from './FabricDeviceLoginButton';
+import { ProgramPanel } from './ProgramPanel';
 import { SmartResourceField } from './SmartResourceField';
 import type {
   AvailabilityProgress,
@@ -115,7 +116,7 @@ export const WizardView: React.FC<WizardProps> = ({
   const [checkingReadiness, setCheckingReadiness] = useState(false);
   const [runProgress, setRunProgress] = useState<RunProgress | null>(null);
   const [showTechnicalJson, setShowTechnicalJson] = useState(false);
-  const [batchSize, setBatchSize] = useState<number>(10);
+  const [batchSize, setBatchSize] = useState<number>(50);
   const [runningParity, setRunningParity] = useState(false);
   const [reportSearch, setReportSearch] = useState('');
   const [reportFilter, setReportFilter] = useState<'all' | 'ready' | 'missing_cols' | 'missing_tables' | 'gold' | 'excluded'>('all');
@@ -1294,6 +1295,20 @@ export const WizardView: React.FC<WizardProps> = ({
                   >
                     {readiness.genie_cli.installed ? 'Genie Code CLI: Detected ✓' : 'Genie Code: Browser Copy Mode'}
                   </span>
+                  {(readiness.medallion || []).map((layer) => (
+                    <span
+                      key={`${layer.layer}:${layer.location}`}
+                      className={`sb-badge ${layer.ok ? 'pass' : 'review'}`}
+                      title={layer.message}
+                    >
+                      {layer.layer.charAt(0).toUpperCase() + layer.layer.slice(1)}: {layer.ok ? `${layer.location} ✓` : layer.location || 'not set'}
+                    </span>
+                  ))}
+                  {readiness.genie_powerbi_connector?.applicable && (
+                    <span className="sb-badge info" title={readiness.genie_powerbi_connector.message}>
+                      Power BI Connector: Confirm in Genie Code
+                    </span>
+                  )}
                 </div>
               ) : (
                 <div style={{ fontSize: 11.5, color: 'var(--sb-text-secondary)', marginTop: 6 }}>
@@ -1435,6 +1450,20 @@ export const WizardView: React.FC<WizardProps> = ({
                         <div className="sb-progress-fill" style={{ width: `${Math.max(6, availabilityProgress.percent)}%` }} />
                       </div>
                     </div>
+                  )}
+                  {activeProject && (
+                    <ProgramPanel
+                      project={activeProject}
+                      refreshKey={`${availability?.checked_at ?? ''}:${run?.run_id ?? ''}:${validation.length}`}
+                      onProjectUpdated={onProjectUpdated}
+                      onReadinessChanged={() => {
+                        api
+                          .getSavedAvailability(activeProject.project_id)
+                          .then((saved) => saved?.availability && setAvailability(saved.availability))
+                          .catch(() => undefined);
+                        api.getPreflight(activeProject.project_id).then(setPreflight).catch(() => undefined);
+                      }}
+                    />
                   )}
                   {availability ? (
                     <div className="sb-grid-kpi">
@@ -1742,6 +1771,27 @@ export const WizardView: React.FC<WizardProps> = ({
                                                   ✕ Check Error
                                                 </span>
                                               )}
+                                              {av?.verdict && av.verdict !== 'green' && (
+                                                <span
+                                                  className={`sb-badge ${av.verdict === 'red' ? 'fail' : av.verdict === 'amber' ? 'review' : 'info'}`}
+                                                  style={{ marginLeft: 6 }}
+                                                >
+                                                  {av.verdict === 'red'
+                                                    ? 'Red · ETL first'
+                                                    : av.verdict === 'amber'
+                                                    ? 'Amber · Agent Migrator IQ'
+                                                    : 'Not classified'}
+                                                </span>
+                                              )}
+                                              {av?.migration_flags && av.migration_flags.length > 0 && (
+                                                <span
+                                                  className="sb-badge review"
+                                                  style={{ marginLeft: 6 }}
+                                                  title={av.migration_flags.map((flag) => flag.message).join('\n')}
+                                                >
+                                                  ⚠ {av.migration_flags.length} migration flag{av.migration_flags.length === 1 ? '' : 's'}
+                                                </span>
+                                              )}
                                             </td>
                                           </>
                                         ) : (
@@ -1832,6 +1882,16 @@ export const WizardView: React.FC<WizardProps> = ({
                               </button>
                             </div>
 
+                            {inspectedAvail.migration_flags && inspectedAvail.migration_flags.length > 0 && (
+                              <div className="sb-avail-banner warn">
+                                <strong>Migration flags (the report can still proceed):</strong>
+                                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                                  {inspectedAvail.migration_flags.map((flag) => (
+                                    <li key={flag.code}>{flag.message}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
                             {inspectedAvail.status === 'ready' ? (
                               <div className="sb-avail-banner ok">
                                 <strong>All {inspectedAvail.total_tables} table(s) &amp; {inspectedAvail.total_columns} column(s) available</strong> in{' '}
@@ -2292,6 +2352,8 @@ export const WizardView: React.FC<WizardProps> = ({
                     <option value={10}>10 reports / batch</option>
                     <option value={15}>15 reports / batch</option>
                     <option value={20}>20 reports / batch</option>
+                    <option value={50}>50 reports / batch</option>
+                    <option value={100}>100 reports / batch (Genie Code maximum)</option>
                   </select>
                 </div>
               )}
@@ -2715,6 +2777,11 @@ export const WizardView: React.FC<WizardProps> = ({
                                         {f.pdf_status}
                                       </div>
                                     )}
+                                    {f.screenshot_status && (
+                                      <div style={{ fontSize: 10.5, color: 'var(--sb-text-secondary)', maxWidth: 260 }}>
+                                        Screenshots: {f.screenshot_paths?.length ?? 0} staged · {f.screenshot_status}
+                                      </div>
+                                    )}
                                   </div>
                                 </td>
                               )}
@@ -2997,7 +3064,7 @@ export const WizardView: React.FC<WizardProps> = ({
                               <div style={{ marginTop: 6, fontSize: 11.5 }} className="sb-mono">
                                 {chk.diffs.map((d, di) => (
                                   <div key={di}>
-                                    {d.measure}: PBI={Number(d.pbi).toLocaleString()} vs DBX={Number(d.dbx).toLocaleString()} ({d.status})
+                                    {d.measure}: PBI={d.pbi === null ? 'not compared' : Number(d.pbi).toLocaleString()} vs DBX={Number(d.dbx).toLocaleString()} ({d.status})
                                   </div>
                                 ))}
                               </div>

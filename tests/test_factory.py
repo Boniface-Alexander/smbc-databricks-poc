@@ -12,14 +12,18 @@ sys.path.insert(0, str(ROOT_DIR / "src"))
 
 from starlette.testclient import TestClient
 
+from migration_factory.agent.gold_builder import plan_gold_build
 from migration_factory.config import FactorySettings
+from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine
 from migration_factory.manifest.governance import GovernanceError
-from migration_factory.models import ExecutionMode, ReadinessState, SelectionMode, SourceMode
+from migration_factory.live.fabric_client import MinIntervalThrottle
+from migration_factory.models import CheckStatus, ExecutionMode, ReadinessState, SelectionMode, SourceMode
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager
 from migration_factory.rationalization.scoring import hash_actor_id
 from migration_factory.sanitizer.clean_data import CleanDataSanitizer
+from migration_factory.sanitizer.migration_flags import build_migration_flags
 from migration_factory.service import MigrationFactoryService
-from migration_factory.validation.parity_engine import compare_numeric_value
+from migration_factory.validation.parity_engine import classify_live_parity, compare_numeric_value, select_parity_measure
 
 
 def _create_temp_pbip_git_mirror(root: Path) -> Path:
@@ -98,10 +102,49 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         h1 = hash_actor_id("User@Bank.com", "salt-x")
         h2 = hash_actor_id("user@bank.com ", "salt-x")
         self.assertEqual(h1, h2)
+        from datetime import date
+
+        from migration_factory.rationalization.usage import aggregate_report_usage
+
+        usage = aggregate_report_usage(
+            [
+                {"ReportId": "RPT-1", "UserId": "User@Bank.com", "CreationTime": "2026-12-15T09:00:00Z"},
+                {"ReportId": "rpt-1", "UserId": "user@bank.com ", "CreationTime": "2026-12-10T09:00:00Z"},
+                {"ReportId": "rpt-1", "UserId": "other@bank.com", "CreationTime": "2026-11-25T09:00:00Z"},
+                {"ReportId": "rpt-1", "UserId": "old@bank.com", "CreationTime": "2026-10-01T09:00:00Z"},
+            ],
+            "salt-x",
+            date(2026, 12, 16),
+        )
+        self.assertEqual(
+            usage,
+            {"rpt-1": {"report_id": "rpt-1", "views_28d": 3, "unique_viewers_28d": 2, "days_since_last_view": 1, "trend_ratio": 0.6667}},
+        )
+        self.assertNotIn("bank.com", json.dumps(usage))
         self.assertTrue(compare_numeric_value(100.00, 100.009, "currency")[0])
         self.assertFalse(compare_numeric_value(100.00, 100.05, "currency")[0])
         self.assertTrue(compare_numeric_value(None, None, "currency")[0])
         self.assertFalse(compare_numeric_value(None, 0.0, "currency")[0])
+
+        self.assertEqual(select_parity_measure("total liquidity", ["Other KPI", "Total Liquidity"]), "Total Liquidity")
+        self.assertIsNone(select_parity_measure("Total Liquidity", ["Other KPI"]))
+        self.assertIsNone(select_parity_measure("", ["Other KPI"]))
+
+        status, _, diffs = classify_live_parity("Total Liquidity", 100.00, 100.004)
+        self.assertEqual(status, CheckStatus.PASS)
+        self.assertEqual(diffs[0]["status"], "pass")
+        status, _, diffs = classify_live_parity("Total Liquidity", 100.00, 250.00)
+        self.assertEqual(status, CheckStatus.FAIL)
+        self.assertEqual(diffs[0]["status"], "fail")
+        status, summary, diffs = classify_live_parity("Total Liquidity", None, 250.00, "no Power BI measure named 'x'")
+        self.assertEqual(status, CheckStatus.REVIEW)
+        self.assertIn("Not compared", summary)
+        self.assertIsNone(diffs[0]["pbi"])
+        self.assertEqual(classify_live_parity("Total Liquidity", 100.00, None)[0], CheckStatus.REVIEW)
+
+        throttle = MinIntervalThrottle(0.05)
+        self.assertEqual(throttle.wait(), 0)
+        self.assertGreater(throttle.wait(), 0.03)
 
     def test_end_to_end_real_pbip_git_mirror_two_wave_and_pbit_packaging(self) -> None:
         # 1. Save real Fabric Git Mirror account into Fernet Vault
@@ -145,6 +188,18 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(pf["summary"]["total_reports"], 1)
         self.assertEqual(pf["reports"][0]["readiness"], ReadinessState.READY.value)
         self.assertTrue(any(f["code"] == "AUTO_DATE_STRIPPED" for f in pf["reports"][0]["findings"]))
+
+        with self.assertRaises(GovernanceError) as usage_err:
+            self.svc.sync_usage(proj.project_id, "engineer@bank.com", "req_usage_1")
+        self.assertEqual(usage_err.exception.code, "USAGE_NEEDS_LIVE_FABRIC")
+        self.svc.repo.save_usage(proj.project_id, {"synced_at": "2026-12-16T00:00:00Z", "window_days": 28, "reports": {}})
+        unused = self.svc.evaluate_preflight(proj.project_id)["reports"][0]
+        self.assertEqual((unused["readiness"], unused["usage"]["views_28d"]), (ReadinessState.RETIRE_CANDIDATE.value, 0))
+        self.assertTrue(any(f["code"] == "ZERO_USAGE_RETIRE_CANDIDATE" for f in unused["findings"]))
+        viewed = {"report_id": "liquidity_report", "views_28d": 40, "unique_viewers_28d": 9, "days_since_last_view": 1, "trend_ratio": 0.5}
+        self.svc.repo.save_usage(proj.project_id, {"synced_at": "2026-12-16T00:00:00Z", "window_days": 28, "reports": {"liquidity_report": viewed}})
+        used = self.svc.evaluate_preflight(proj.project_id)["reports"][0]
+        self.assertEqual((used["readiness"], used["usage"]["views_28d"], used["usage"]["confidence"]), (ReadinessState.READY.value, 40, "High"))
 
         # 5. Freeze manifest + enforce separation of duties
         mf = self.svc.freeze_manifest(proj.project_id, ["Liquidity_Report"], "engineer@bank.com", "req_4")
@@ -220,6 +275,8 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
                 json.dumps({"datasetReference": {"byPath": {"path": "../Enterprise_Sales.SemanticModel"}}}),
                 encoding="utf-8",
             )
+            if rname == "Sales_Report_5":
+                continue
             (rdir / "report.json").write_text(
                 json.dumps(
                     {
@@ -231,6 +288,44 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+
+        pbir_def = ws / "Sales_Report_5.Report" / "definition"
+        pbir_files = {
+            "report.json": {"themeCollection": {"baseTheme": {"name": "CY24SU06"}}},
+            "pages/pages.json": {"pageOrder": ["p_overview", "p_hidden"], "activePageName": "p_overview"},
+            "pages/p_overview/page.json": {"name": "p_overview", "displayName": "Regional Overview", "width": 1280, "height": 720},
+            "pages/p_hidden/page.json": {"name": "p_hidden", "displayName": "Helper", "visibility": "HiddenInViewMode"},
+            "pages/p_overview/visuals/v_bar/visual.json": {
+                "name": "v_bar",
+                "position": {"x": 40, "y": 60, "z": 0, "width": 600, "height": 320},
+                "visual": {
+                    "visualType": "clusteredBarChart",
+                    "query": {
+                        "queryState": {
+                            "Category": {
+                                "projections": [
+                                    {
+                                        "field": {"Column": {"Expression": {"SourceRef": {"Entity": "SalesFact"}}, "Property": "Region"}},
+                                        "queryRef": "SalesFact.Region",
+                                    }
+                                ]
+                            },
+                            "Y": {
+                                "projections": [
+                                    {
+                                        "field": {"Measure": {"Expression": {"SourceRef": {"Entity": "SalesFact"}}, "Property": "Total Sales"}},
+                                        "queryRef": "SalesFact.Total Sales",
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                },
+            },
+        }
+        for rel, doc in pbir_files.items():
+            (pbir_def / rel).parent.mkdir(parents=True, exist_ok=True)
+            (pbir_def / rel).write_text(json.dumps(doc), encoding="utf-8")
 
         git_acc = self.svc.save_account(
             account_id="",
@@ -267,6 +362,27 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(len(wave2_batches), 3)
         self.assertEqual([len(b.artifact_files) for b in wave2_batches], [2, 2, 1])
 
+        pbir_item = next(i for i in run.items if i.display_name == "Sales_Report_5")
+        self.assertEqual(pbir_item.state, "handed_off")
+        with zipfile.ZipFile(pbir_item.artifact_path, "r") as zf:
+            converted = json.loads(zf.read("Report/Layout").decode("utf-16-le"))
+        self.assertEqual([s["displayName"] for s in converted["sections"]], ["Regional Overview", "Helper"])
+        self.assertEqual(json.loads(converted["sections"][1]["config"])["visibility"], 1)
+        bar = converted["sections"][0]["visualContainers"][0]
+        bar_visual = json.loads(bar["config"])["singleVisual"]
+        self.assertEqual((bar["x"], bar["width"], bar_visual["visualType"]), (40, 600, "clusteredBarChart"))
+        self.assertEqual(bar_visual["prototypeQuery"]["From"], [{"Name": "s", "Entity": "SalesFact", "Type": 0}])
+        self.assertEqual(
+            bar_visual["prototypeQuery"]["Select"],
+            [
+                {"Column": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Region"}, "Name": "SalesFact.Region"},
+                {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total Sales"}, "Name": "SalesFact.Total Sales"},
+            ],
+        )
+        self.assertEqual(bar_visual["projections"]["Y"], [{"queryRef": "SalesFact.Total Sales"}])
+        self.assertIn("clusteredBarChart", wave2_batches[2].generated_prompt)
+        self.assertNotIn("Helper", wave2_batches[2].generated_prompt)
+
         # Verify Tooltip page is filtered out of generated /importBI prompt
         self.assertNotIn("Page 'Tooltip'", wave2_batches[0].generated_prompt)
         self.assertIn("Step B", wave2_batches[0].generated_prompt)
@@ -278,8 +394,36 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertTrue(prog["has_shared_model"])
         self.assertEqual(prog["batches_ready"], 4)
 
-        reconciled = self.svc.reconcile_all_batches(run.run_id, "engineer@bank.com", "all verified", "req_bulk_6")
+        from unittest.mock import MagicMock
+
+        self.assertEqual(self.settings.default_batch_size, 50)
+        tampered = next(i for i in run.items if i.display_name == "Sales_Report_1")
+        with open(tampered.artifact_path, "ab") as fh:
+            fh.write(b"tampered")
+        fake_dbx = MagicMock()
+        fake_dbx.list_tables.return_value = []
+        fake_dbx.list_lakeview_dashboards.return_value = [
+            {"dashboard_id": "d2", "display_name": "Sales_Report_2", "update_time": "2026-12-16T00:00:00Z"},
+            {"dashboard_id": "d3", "display_name": "Sales_Report_3 old copy", "update_time": "2026-12-15T00:00:00Z"},
+        ]
+        orig_dbx = self.svc._databricks_client
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        try:
+            reconciled = self.svc.reconcile_all_batches(run.run_id, "engineer@bank.com", "all verified", "req_bulk_6")
+        finally:
+            self.svc._databricks_client = orig_dbx  # type: ignore[method-assign]
         self.assertTrue(all(b.state == "validated" for b in reconciled.batches))
+
+        items_by_name = {i.display_name: i for i in reconciled.items if i.asset_type == "report"}
+        self.assertEqual((items_by_name["Sales_Report_2"].state, items_by_name["Sales_Report_2"].target_object_id), ("validated", "d2"))
+        self.assertEqual((items_by_name["Sales_Report_3"].state, items_by_name["Sales_Report_3"].target_object_id), ("validation_review", None))
+        evidence = self.svc.repo.list_validation_results(run.run_id)
+        by_item_check = {(e.item_id, e.check_code): e for e in evidence}
+        self.assertIn("Similar: Sales_Report_3 old copy", by_item_check[(items_by_name["Sales_Report_3"].item_id, "V2")].summary)
+        self.assertEqual(by_item_check[(tampered.item_id, "V1")].status, CheckStatus.FAIL)
+        self.assertEqual(by_item_check[(items_by_name["Sales_Report_2"].item_id, "V1")].status, CheckStatus.PASS)
+        self.assertTrue(all(e.status == CheckStatus.PASS for e in evidence if e.check_code == "V1" and e.item_id != tampered.item_id))
+        self.assertEqual(reconciled.state.value, "completed_with_exceptions")
 
     def test_direct_automated_mode_skips_wave1_manual_step_and_completes_in_one_shot(self) -> None:
         git_acc = self.svc.save_account(
@@ -316,6 +460,20 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(len(run.batches), 1)
         self.assertEqual(run.batches[0].wave, 2)
         self.assertGreaterEqual(len(self.svc.repo.list_validation_results(run.run_id)), 2)
+
+        from unittest.mock import MagicMock, patch
+
+        from migration_factory.live.databricks_client import LiveDatabricksClient
+
+        self.assertFalse(self.settings.publish_embed_credentials)
+        created = MagicMock(status_code=201)
+        created.json.return_value = {"dashboard_id": "dash_1", "display_name": "Liquidity"}
+        with patch("migration_factory.live.databricks_client.httpx.post", return_value=created) as posted:
+            LiveDatabricksClient({"host": "adb-1.azuredatabricks.net"}, {"access_token": "t"}).deploy_lakeview_dashboard(
+                "Liquidity", "{}", "/sql/1.0/warehouses/wh1"
+            )
+        publish_call = next(c for c in posted.call_args_list if c.args[0].endswith("/published"))
+        self.assertEqual(publish_call.kwargs["json"], {"embed_credentials": False, "warehouse_id": "wh1"})
 
     def test_pdf_attachment_visual_spec_and_lakeview_colors(self) -> None:
         from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
@@ -415,6 +573,8 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             actor="engineer@bank.com",
             correlation_id="req_clr_2",
         )
+        for page_no in (1, 2):
+            (ws / f"Sales_Exec_p{page_no}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([page_no]))
         mf = self.svc.freeze_manifest(proj.project_id, ["Sales_Exec"], "engineer@bank.com", "req_clr_3")
         self.svc.approve_manifest(mf.manifest_id, mf.sha256, mf.target_catalog, mf.target_schema, "approver@bank.com", "ok", "req_clr_4")
 
@@ -422,6 +582,12 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         wave2_batch = next(b for b in run.batches if b.wave == 2)
         wave2_item = next(i for i in run.items if i.batch_id == wave2_batch.batch_id)
         self.assertIsNotNone(wave2_item.artifact_path)
+
+        staged_shots = wave2_batch.artifact_files[0]["screenshot_paths"]
+        self.assertEqual([p.rsplit("/", 2)[-2:] for p in staged_shots], [["screenshots", "sales_exec_page01.png"], ["screenshots", "sales_exec_page02.png"]])
+        for shot in staged_shots:
+            self.assertIn(shot, wave2_batch.generated_prompt)
+        self.assertIn("Validate each dashboard's layout and numbers", wave2_batch.generated_prompt)
 
         # Verify visual_spec extraction & Lakeview color palette injection
         vspec = extract_visual_spec_from_pbit(wave2_item.artifact_path, report_name="Sales_Exec")
@@ -449,6 +615,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         w2_after = next(b for b in run.batches if b.wave == 2)
         self.assertIn("sales_exec.pdf", w2_after.generated_prompt)
         self.assertIn("#D9593D", w2_after.generated_prompt)
+        self.assertIn(staged_shots[1], w2_after.generated_prompt)
 
         zpath = self.svc.build_batch_zip(run.run_id, w2_after.batch_id)
         with zipfile.ZipFile(zpath, "r") as zf:
@@ -456,9 +623,10 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("sales_exec.pbit", names)
         self.assertIn("sales_exec.pdf", names)
         self.assertIn("sales_exec_visual_spec.json", names)
+        self.assertIn("screenshots/sales_exec_page02.png", names)
 
     def test_direct_automated_compiles_metric_view_and_binds_dashboard(self) -> None:
-        from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit
+        from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, card_measures_by_title
         from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit
 
         pbip_root = Path(self.tmp.name) / "pbip_direct_mv"
@@ -538,6 +706,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
                                                         {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total Revenue"}, "Name": "SalesFact.Total Revenue"}
                                                     ],
                                                 },
+                                                "vcObjects": {"title": [{"properties": {"text": {"expr": {"Literal": {"Value": "'Revenue (All Channels)'"}}}}}]},
                                             }
                                         }
                                     ),
@@ -630,6 +799,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         )
         self.assertIsNotNone(mv_spec)
         assert mv_spec is not None
+        self.assertEqual(card_measures_by_title(rep_items[0].artifact_path or ""), {"revenue (all channels)": "Total Revenue"})
         lvdash = json.loads(
             build_lvdash_from_pbit(
                 pbit_path=rep_items[0].artifact_path or "",
@@ -645,8 +815,41 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("MEASURE(`Avg Price`)", all_sql)
 
         # Verify DABs release export picks up the compiled Metric View DDL
+        from unittest.mock import MagicMock
+
+        from migration_factory.live.fabric_client import LiveFabricClient
+
+        parity_dbx = MagicMock()
+        parity_dbx.execute_sql.return_value = [{"kpi": 500.0}]
+        live_fabric = LiveFabricClient({}, {})
+        live_fabric.list_reports = MagicMock(return_value=[{"report_id": rep_items[0].source_id, "model_id": "ds_1"}])  # type: ignore[method-assign]
+        live_fabric.execute_dax = MagicMock(side_effect=[[{"[val]": 500.0}], [{"[val]": 900.0}]])  # type: ignore[method-assign]
+        originals = (self.svc._databricks_client, self.svc._source_client, self.svc._resolve_report_data_schema)
+        self.svc._databricks_client = lambda _p: parity_dbx  # type: ignore[method-assign]
+        self.svc._resolve_report_data_schema = lambda *_a, **_k: ("sales_migrated", [], {}, "")  # type: ignore[method-assign]
+        try:
+            not_compared = [e for e in self.svc.run_live_parity_check(run.run_id, "engineer@bank.com", "req_par_1") if e.check_code == "V4"]
+            self.assertEqual([(e.status, e.diffs[0]["pbi"]) for e in not_compared], [(CheckStatus.REVIEW, None)])
+            self.assertIn("Not compared", not_compared[0].summary)
+
+            self.svc._source_client = lambda _p: ("fabric", live_fabric, {})  # type: ignore[method-assign]
+            self.svc.run_live_parity_check(run.run_id, "engineer@bank.com", "req_par_2")
+            self.svc.run_live_parity_check(run.run_id, "engineer@bank.com", "req_par_3")
+        finally:
+            self.svc._databricks_client, self.svc._source_client, self.svc._resolve_report_data_schema = originals  # type: ignore[method-assign]
+        self.assertEqual(
+            [c.args[2] for c in live_fabric.execute_dax.call_args_list],
+            ['EVALUATE ROW("val", [Total Revenue])', 'EVALUATE ROW("val", [Total Revenue])'],
+        )
+        compared = [e for e in self.svc.repo.list_validation_results(run.run_id) if e.check_code == "V4" and e.pbi_query]
+        self.assertEqual(sorted(e.status for e in compared), [CheckStatus.FAIL, CheckStatus.PASS])
+
         promo = self.svc.promote_run(run.run_id, "engineer@bank.com", "req_mv_6")
         exported_mv_files = [f for f in promo["exported_files"] if "/metric_views/" in f and f.endswith(".sql")]
+        bundle_yaml = Path(next(f for f in promo["exported_files"] if f.endswith("databricks.yml"))).read_text(encoding="utf-8")
+        self.assertIn(f"name: bi-migration-release-{run.run_id}", bundle_yaml)
+        self.assertIn("file_path: ./dashboards/sales_exec.lvdash.json", bundle_yaml)
+        self.assertIn(f"path: ./metric_views/{Path(exported_mv_files[0]).name}", bundle_yaml)
         self.assertTrue(exported_mv_files)
         self.assertIn("WITH METRICS", Path(exported_mv_files[0]).read_text(encoding="utf-8"))
 
@@ -656,7 +859,21 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         pbip_root = Path(self.tmp.name) / "pbip_avail"
         ws = pbip_root / "Avail_Workspace"
         for mname, tables in [
-            ("Model_Ready", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "Revenue", "dataType": "double"}]}]),
+            (
+                "Model_Ready",
+                [
+                    {
+                        "name": "SalesFact",
+                        "columns": [
+                            {"name": "ProductID", "dataType": "int64"},
+                            {"name": "Revenue", "dataType": "double"},
+                            {"name": "Date", "dataType": "dateTime"},
+                            {"name": "Margin %", "dataType": "double"},
+                        ],
+                    },
+                    {"name": "Measures Only", "columns": [], "measures": [{"name": "Total", "expression": "SUM(SalesFact[Revenue])"}]},
+                ],
+            ),
             ("Model_Cols", [{"name": "SalesFact", "columns": [{"name": "ProductID", "dataType": "int64"}, {"name": "MissingCol", "dataType": "double"}]}]),
             ("Model_Tbls", [{"name": "MissingTable", "columns": [{"name": "Id", "dataType": "int64"}]}]),
         ]:
@@ -664,12 +881,17 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             rdir = ws / f"Rep_{mname}.Report"
             mdir.mkdir(parents=True)
             rdir.mkdir(parents=True)
-            (mdir / "model.bim").write_text(json.dumps({"model": {"tables": tables}}), encoding="utf-8")
+            roles = [{"name": "RegionManager"}] if mname == "Model_Ready" else []
+            page_total = 16 if mname == "Model_Ready" else 1
+            (mdir / "model.bim").write_text(json.dumps({"model": {"tables": tables, "roles": roles}}), encoding="utf-8")
             (rdir / "definition.pbir").write_text(
                 json.dumps({"datasetReference": {"byPath": {"path": f"../{mname}.SemanticModel"}}}),
                 encoding="utf-8",
             )
-            (rdir / "report.json").write_text(json.dumps({"sections": [{"displayName": "P1", "visualContainers": []}]}), encoding="utf-8")
+            (rdir / "report.json").write_text(
+                json.dumps({"sections": [{"displayName": f"P{n}", "visualContainers": []} for n in range(1, page_total + 1)]}),
+                encoding="utf-8",
+            )
 
         git_acc = self.svc.save_account(
             account_id="",
@@ -697,13 +919,13 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         )
 
         fake_dbx = MagicMock()
-        fake_dbx.list_schema_table_columns.return_value = {
-            "sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE")],
+        gold_schema = {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE"), ("COL_DATE", "TIMESTAMP"), ("MARGIN_PCT", "DOUBLE")]}
+        catalogs = {
+            "prod_gold": {"sales_analytics": gold_schema, "other_schema": {"missing_table": [("Id", "BIGINT")]}},
+            "prod_bronze": {"raw": {"sales_fact": [("ProductID", "BIGINT"), ("MissingCol", "DOUBLE")]}},
         }
-        fake_dbx.list_catalog_table_columns.return_value = {
-            "sales_analytics": {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE")]},
-            "other_schema": {"missing_table": [("Id", "BIGINT")]},
-        }
+        fake_dbx.list_schema_table_columns.side_effect = lambda catalog, schema: gold_schema if catalog == "prod_gold" else {}
+        fake_dbx.list_catalog_table_columns.side_effect = lambda catalog: catalogs[catalog]
         orig_fn = self.svc._databricks_client
         self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
         try:
@@ -723,6 +945,128 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(by_name["Rep_Model_Tbls"]["status"], "missing_tables")
         self.assertFalse(by_name["Rep_Model_Tbls"]["can_proceed"])
         self.assertEqual(by_name["Rep_Model_Tbls"]["missing_tables"], 1)
+
+        self.assertEqual(by_name["Rep_Model_Ready"]["page_count"], 16)
+        self.assertEqual(
+            [f["code"] for f in by_name["Rep_Model_Ready"]["migration_flags"]],
+            ["DASHBOARD_PAGE_LIMIT_EXCEEDED", "RLS_ROLES_NOT_MIGRATED"],
+        )
+        self.assertEqual(by_name["Rep_Model_Cols"]["migration_flags"], [])
+        self.assertEqual(res["sensitivity_label_scan"], "unavailable")
+        self.assertEqual(
+            [f["code"] for f in build_migration_flags(page_count=51, premium_per_user=True, sensitivity_label_id="lbl-1", rls_roles=[])],
+            ["DASHBOARD_PAGE_LIMIT_EXCEEDED", "PDF_EXPORT_PAGE_LIMIT_EXCEEDED", "PREMIUM_PER_USER_NO_AUTO_EXPORT", "SENSITIVITY_LABEL_PRESENT"],
+        )
+        self.assertEqual(build_migration_flags(page_count=None, premium_per_user=False, sensitivity_label_id=None, rls_roles=[]), [])
+
+        self.assertFalse(res["medallion_configured"])
+        self.assertEqual({n: r["verdict"] for n, r in by_name.items()}, {"Rep_Model_Ready": "green", "Rep_Model_Cols": "unknown", "Rep_Model_Tbls": "unknown"})
+
+        self.svc.update_project_configuration(
+            proj.project_id,
+            {"silver_locations": "prod_silver.sales", "bronze_locations": ["prod_bronze"]},
+            "engineer@bank.com",
+            "req_av_layers",
+        )
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        try:
+            triaged = self.svc.check_data_availability(proj.project_id, scope="schema")
+        finally:
+            self.svc._databricks_client = orig_fn  # type: ignore[method-assign]
+        triaged_by_name = {r["report_name"]: r for r in triaged["reports"]}
+        self.assertEqual(
+            {n: (r["verdict"], r["path"], r["wave"]) for n, r in triaged_by_name.items()},
+            {"Rep_Model_Ready": ("green", 1, 1), "Rep_Model_Cols": ("amber", 2, 2), "Rep_Model_Tbls": ("red", 3, 3)},
+        )
+        self.assertEqual((triaged["summary"]["green"], triaged["summary"]["amber"], triaged["summary"]["red"]), (1, 1, 1))
+        partial_table = triaged_by_name["Rep_Model_Cols"]["tables"][0]
+        self.assertEqual((partial_table["base_layer"], partial_table["base_table"]), ("bronze", "prod_bronze.raw.sales_fact"))
+        self.assertEqual([c.get("base_column") for c in partial_table["columns"] if not c["available"]], ["MissingCol"])
+        self.assertEqual(triaged["etl_checklist"], [{"pbi_table": "MissingTable", "columns": ["Id"], "reports": ["Rep_Model_Tbls"]}])
+        self.assertEqual(
+            triaged["amber_groups"],
+            [{"pbi_table": "SalesFact", "base_layer": "bronze", "base_table": "prod_bronze.raw.sales_fact", "reports": ["Rep_Model_Cols"]}],
+        )
+        self.assertFalse(triaged_by_name["Rep_Model_Cols"]["can_proceed"])
+
+        def _deploy_view(ddl: str, _warehouse: str = "") -> tuple[bool, str]:
+            gold_schema["sales_fact_rpt"] = [("product_id", "BIGINT"), ("missing_col", "DOUBLE")]
+            return True, "created"
+
+        def _drop_view(_fqn: str) -> tuple[bool, str]:
+            gold_schema.pop("sales_fact_rpt")
+            return True, "dropped"
+
+        fake_dbx.describe_query.return_value = ["product_id", "missing_col"]
+        fake_dbx.show_create_object.return_value = None
+        fake_dbx.deploy_metric_view.side_effect = _deploy_view
+        fake_dbx.drop_view.side_effect = _drop_view
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        try:
+            plans = self.svc.agent.propose(proj.project_id, "engineer@bank.com", "req_gld_1")
+            self.assertEqual(len(plans), 1)
+            plan = plans[0]
+            self.assertEqual((plan["state"], plan["target_fqn"], plan["needs_mapping"]), ("proposed", "prod_gold.sales_analytics.sales_fact_rpt", True))
+            self.assertEqual(
+                plan["ddl_sql"],
+                "CREATE OR REPLACE VIEW prod_gold.sales_analytics.sales_fact_rpt AS\n"
+                "SELECT\n  b.ProductID AS product_id,\n  b.MissingCol AS missing_col\nFROM prod_bronze.raw.sales_fact AS b",
+            )
+            self.assertEqual(plan["reports"], ["Rep_Model_Cols"])
+
+            with self.assertRaises(GovernanceError) as not_approved:
+                self.svc.agent.apply(plan["plan_id"], "engineer@bank.com", "req_gld_2")
+            self.assertEqual(not_approved.exception.code, "GOLD_BUILD_NOT_APPROVED")
+            with self.assertRaises(GovernanceError) as self_approval:
+                self.svc.agent.approve(plan["plan_id"], "engineer@bank.com", "req_gld_3")
+            self.assertEqual(self_approval.exception.code, "SELF_APPROVAL_FORBIDDEN")
+            self.svc.agent.approve(plan["plan_id"], "approver@bank.com", "req_gld_4")
+
+            applied = self.svc.agent.apply(plan["plan_id"], "engineer@bank.com", "req_gld_5")
+            self.assertEqual((applied["plan"]["state"], applied["verdicts"]), ("applied", {"Rep_Model_Cols": "green"}))
+            after_build = self.svc.check_data_availability(proj.project_id, scope="schema")
+            self.assertEqual(
+                {r["report_name"]: r["verdict"] for r in after_build["reports"]},
+                {"Rep_Model_Ready": "green", "Rep_Model_Cols": "green", "Rep_Model_Tbls": "red"},
+            )
+
+            rolled_back = self.svc.agent.rollback(plan["plan_id"], "engineer@bank.com", "req_gld_6")
+            self.assertEqual((rolled_back["plan"]["state"], rolled_back["verdicts"]), ("rolled_back", {"Rep_Model_Cols": "amber"}))
+        finally:
+            self.svc._databricks_client = orig_fn  # type: ignore[method-assign]
+
+        margin_table = {"columns": [{"name": "Amount", "dataType": "double"}, {"name": "Margin", "dataType": "double", "expression": "[Amount] - [Cost]"}]}
+        margin_args = {
+            "pbi_table": "SalesFact",
+            "model_table": margin_table,
+            "required_columns": ["Amount", "Margin"],
+            "base_table": "prod_bronze.raw.sales_fact",
+            "base_layer": "bronze",
+            "base_columns": [("amount", "STRING"), ("cost", "DOUBLE")],
+            "gold_catalog": "prod_gold",
+            "gold_schema": "sales_analytics",
+            "existing_gold_table": None,
+        }
+        without_model = plan_gold_build(**margin_args, chat_model=None)
+        self.assertEqual(without_model.target_fqn, "prod_gold.sales_analytics.sales_fact")
+        self.assertEqual([(c.alias, c.expression, c.origin) for c in without_model.columns], [("amount", "CAST(b.amount AS DOUBLE)", "cast")])
+        self.assertEqual([u["name"] for u in without_model.unresolved], ["Margin"])
+
+        asked: list[str] = []
+
+        def _fake_model(_system: str, user: str) -> str:
+            asked.append(user)
+            return 'Here you go: {"columns": [{"name": "Margin", "expression": "b.amount - b.cost", "explanation": "Amount minus cost"}], "unresolved": []}'
+
+        with_model = plan_gold_build(**margin_args, chat_model=_fake_model)
+        self.assertEqual([(c.alias, c.expression, c.origin) for c in with_model.columns][1], ("margin", "b.amount - b.cost", "model"))
+        self.assertEqual(with_model.unresolved, [])
+        self.assertIn('"dax_expression": "[Amount] - [Cost]"', asked[0])
+        unsafe = plan_gold_build(
+            **margin_args,
+            chat_model=lambda _s, _u: '{"columns": [{"name": "Margin", "expression": "1; DROP TABLE x"}], "unresolved": []}',
+        )
+        self.assertEqual([u["name"] for u in unsafe.unresolved], ["Margin"])
 
         # Verify freeze_manifest strictly enforces Ready-only migration
         with self.assertRaises(GovernanceError) as ctx:
@@ -761,6 +1105,39 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         w2_b = next(b for b in run_cat.batches if b.wave == 2)
         self.assertIn("prod_gold.other_schema", w2_b.generated_prompt)
 
+        self.assertEqual(
+            [(m["layer"], m["location"], m["ok"]) for m in self.svc.check_project_readiness(proj.project_id)["medallion"]],
+            [("gold", "prod_gold.sales_analytics", False), ("silver", "prod_silver.sales", False), ("bronze", "prod_bronze", False)],
+        )
+        connector = self.svc.check_project_readiness(proj.project_id)["genie_powerbi_connector"]
+        self.assertEqual((connector["applicable"], connector["verified"]), (False, False))
+        self.assertNotIn("Power BI connector", w2_b.generated_prompt)
+
+        engine = TwoWaveGenieEngine(self.settings.staging_root)
+        self.assertIn(
+            "\n5. If the Power BI connector is connected, check every measure against the live semantic model in Power BI workspace `Finance WS`",
+            engine.generate_wave1_prompt("/Volumes/c/s/v", "c", "s", "c.s.dim_date", [], ["Model"], source_workspace="Finance WS"),
+        )
+        live_prompt = engine.generate_single_pass_prompt(
+            "/Volumes/c/s/v", "c", "s", "c.s.dim_date", [], ["Report"],
+            screenshot_paths=["/Volumes/c/s/v/screenshots/report_page01.png"],
+            source_workspace="Finance WS",
+        )
+        self.assertIn("\n6. If the Power BI connector is connected", live_prompt)
+        self.assertIn("\n7. Validate each dashboard's layout and numbers", live_prompt)
+
+        portfolio = self.svc.get_portfolio(proj.project_id)
+        self.assertEqual(
+            {k: portfolio["summary"][k] for k in ("total", "green", "amber", "red", "migrated", "verified")},
+            {"total": 3, "green": 2, "amber": 1, "red": 0, "migrated": 0, "verified": 0},
+        )
+        wave_one = next(w for w in portfolio["waves"] if w["wave"] == 1)
+        self.assertEqual(
+            [(r["report_name"], r["migration_status"]) for r in wave_one["reports"]],
+            [("Rep_Model_Ready", "not_started"), ("Rep_Model_Tbls", "staged")],
+        )
+        self.assertEqual([(b["pbi_table"], b["state"]) for b in portfolio["gold_builds"]], [("SalesFact", "rolled_back")])
+
         # Verify Databricks App runtime detection disables local CLI cleanly
         import os
         from migration_factory.genie.cli_runner import detect_genie_cli
@@ -788,6 +1165,21 @@ class TestRestApiLiveStartup(unittest.TestCase):
         self.assertEqual(r.json()["status"], "ok")
         self.assertIn("genie_cli", r.json())
         self.assertEqual(client.get("/api/v1/migration-factory/settings/accounts").status_code, 200)
+
+        prefix = "/api/v1/migration-factory"
+        self.assertEqual(client.get(f"{prefix}/projects/prj_missing/portfolio").status_code, 404)
+        self.assertEqual(client.get(f"{prefix}/projects/prj_missing/gold-builds").status_code, 404)
+        self.assertEqual(client.post(f"{prefix}/gold-builds/gld_missing/apply").status_code, 404)
+
+        import os
+        from unittest.mock import patch
+
+        approval_body = {"manifest_sha256": "x", "target_catalog": "c", "target_schema": "s", "approver": "typed.name@bank.com"}
+        with patch.dict(os.environ, {"DATABRICKS_APP_NAME": "bi-migration-factory-prod"}):
+            unsigned = client.post(f"{prefix}/manifests/mf_missing/approve", json=approval_body)
+            self.assertEqual((unsigned.status_code, unsigned.json()["error"]["code"]), (401, "IDENTITY_REQUIRED"))
+            signed = client.post(f"{prefix}/manifests/mf_missing/approve", json=approval_body, headers={"X-Forwarded-Email": "real.user@bank.com"})
+            self.assertNotEqual(signed.status_code, 401)
 
 
 if __name__ == "__main__":

@@ -31,9 +31,71 @@ export interface MigrationProject {
   target_warehouse_path: string;
   staging_volume_path: string;
   dim_date_table: string;
+  silver_locations: string[];
+  bronze_locations: string[];
+  agent_model_endpoint: string;
   created_by: string;
   version: number;
   created_at: string;
+}
+
+export type Verdict = 'green' | 'amber' | 'red' | 'unknown';
+
+export interface EtlChecklistRow {
+  pbi_table: string;
+  columns: string[];
+  reports: string[];
+}
+
+export interface AmberGroup {
+  pbi_table: string;
+  base_layer: string | null;
+  base_table: string | null;
+  reports: string[];
+}
+
+export interface PortfolioReport {
+  report_id: string;
+  report_name: string;
+  verdict: Verdict;
+  path: number | null;
+  wave: number | null;
+  missing_tables: number;
+  missing_columns: number;
+  flag_count: number;
+  migration_status: string;
+}
+
+export interface GoldBuildSummary {
+  plan_id: string;
+  pbi_table: string;
+  target_fqn: string;
+  state: string;
+  reports: string[];
+  validation_message: string;
+}
+
+export interface Portfolio {
+  project_id: string;
+  scanned_at: string | null;
+  medallion_configured: boolean;
+  summary: { total: number; green: number; amber: number; red: number; unknown: number; migrated: number; verified: number };
+  waves: { wave: number | null; label: string; reports: PortfolioReport[] }[];
+  etl_checklist: EtlChecklistRow[];
+  amber_groups: AmberGroup[];
+  gold_builds: GoldBuildSummary[];
+}
+
+export interface GoldBuildPlan extends GoldBuildSummary {
+  base_table: string;
+  base_layer: string;
+  ddl_sql: string;
+  columns: { pbi_column: string; alias: string; expression: string; origin: string; note: string }[];
+  unresolved: { name: string; reason: string }[];
+  compiles: boolean | null;
+  created_by: string;
+  approved_by: string | null;
+  error: string | null;
 }
 
 export interface UsageMetrics {
@@ -141,6 +203,17 @@ export interface ReportAvailability {
   missing_columns: number;
   error: string | null;
   tables: TableAvailability[];
+  page_count?: number | null;
+  migration_flags?: MigrationFlag[];
+  verdict?: Verdict;
+  path?: number | null;
+  wave?: number | null;
+}
+
+export interface MigrationFlag {
+  code: string;
+  severity: string;
+  message: string;
 }
 
 export interface DataAvailabilityResponse {
@@ -153,6 +226,7 @@ export interface DataAvailabilityResponse {
   checked_at: string;
   schema_table_count: number;
   dbx_error: string | null;
+  sensitivity_label_scan?: 'checked' | 'unavailable';
   summary: {
     total_checked: number;
     ready: number;
@@ -233,6 +307,8 @@ export interface BatchRecord {
     pdf_byte_size?: number;
     pdf_uploaded_to_uc?: boolean;
     pdf_status?: string;
+    screenshot_paths?: string[];
+    screenshot_status?: string;
     visual_spec_filename?: string;
     color_palette?: string[];
     visual_type_counts?: Record<string, number>;
@@ -283,7 +359,7 @@ export interface ValidationResultRecord {
   diffs: {
     measure: string;
     grain: string;
-    pbi: number;
+    pbi: number | null;
     dbx: number;
     status: string;
     detail: string;
@@ -340,6 +416,12 @@ export interface ProjectReadiness {
     dashboards_url: string;
   };
   genie_cli: GenieCliInfo;
+  medallion?: { layer: string; location: string; ok: boolean; message: string }[];
+  genie_powerbi_connector?: {
+    applicable: boolean;
+    verified: boolean;
+    message: string;
+  };
 }
 
 export interface RunProgress {

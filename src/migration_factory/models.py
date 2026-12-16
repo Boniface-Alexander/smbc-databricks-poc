@@ -159,6 +159,7 @@ class TableMappingRule(BaseModel):
     uc_verified: bool = True
     has_uc_comments: bool = True
     has_pk_fk: bool = True
+    model_scoped: bool = False
 
 
 class PlatformAccount(BaseModel):
@@ -189,6 +190,9 @@ class MigrationProject(BaseModel):
     target_warehouse_path: str = "/sql/1.0/warehouses/smbc_serverless_s"
     staging_volume_path: str = "/Volumes/semabridge_dev/migration_factory/staging"
     dim_date_table: str = "prod_gold.common.dim_date"
+    silver_locations: list[str] = Field(default_factory=list)
+    bronze_locations: list[str] = Field(default_factory=list)
+    agent_model_endpoint: str = ""
     created_by: str
     version: int = 1
     created_at: datetime
