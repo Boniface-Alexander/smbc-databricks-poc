@@ -1455,6 +1455,423 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
             fake_proc.stdin.write.assert_called_once_with("Polish dashboard")
             fake_proc.stdin.close.assert_called_once()
 
+    def test_render_pdf_to_pngs_pymupdf_fallback(self) -> None:
+        from unittest.mock import patch
+        try:
+            import pymupdf  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+        from migration_factory.packager.visual_spec import render_pdf_to_pngs
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = Path(td) / "sample_report.pdf"
+            out_dir = Path(td) / "shots"
+            doc = pymupdf.open()
+            for page_no in (1, 2, 3):
+                pg = doc.new_page(width=400, height=250)
+                pg.insert_text((40, 80), f"Power BI Page {page_no}")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            with patch("migration_factory.packager.visual_spec.shutil.which", return_value=None):
+                pngs = render_pdf_to_pngs(pdf_path, out_dir=out_dir, max_pages=2)
+            self.assertEqual(len(pngs), 2)
+            for p in pngs:
+                data = Path(p).read_bytes()
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_genie_cli_runner_uses_utf8_stdin_and_valid_path(self) -> None:
+        import os
+        import sys
+        from unittest.mock import MagicMock, patch
+        from migration_factory.genie.cli_runner import GenieCliRunner
+
+        prompt = "Single-Pass BI Migration — 1 Report(s): Regional Sales → Databricks ✓"
+        runner = GenieCliRunner(max_concurrent=1)
+        fake_proc = MagicMock()
+        fake_proc.stdin = MagicMock()
+        fake_proc.stdout = iter(["Applied theme ✓\n"])
+        fake_proc.wait.return_value = 0
+        captured_kwargs: list[dict[str, object]] = []
+
+        def _fake_popen(_cmd: list[str], **kw: object) -> MagicMock:
+            captured_kwargs.append(dict(kw))
+            return fake_proc
+
+        with (
+            patch.dict(os.environ, {"PATH": f"C:{os.sep}Windows{os.sep}System32" if os.name == "nt" else "/usr/bin"}),
+            patch("migration_factory.genie.cli_runner.subprocess.Popen", side_effect=_fake_popen),
+        ):
+            runner._execute_one("genie", "bat_utf8", prompt, None, [])
+
+        self.assertEqual(len(captured_kwargs), 1)
+        kw = captured_kwargs[0]
+        self.assertTrue(kw.get("text"))
+        self.assertEqual(kw.get("encoding"), "utf-8")
+        self.assertEqual(kw.get("errors"), "replace")
+        env = kw.get("env")
+        assert isinstance(env, dict)
+        self.assertEqual(env.get("PYTHONUTF8"), "1")
+        self.assertEqual(env.get("PYTHONIOENCODING"), "utf-8")
+        if os.name == "nt":
+            # Ensure PATH entries were never joined with POSIX ':' or polluted with macOS/Linux paths on Windows
+            self.assertNotIn("/opt/homebrew/bin", env.get("PATH", ""))
+            self.assertNotIn(":/", env.get("PATH", ""))
+
+        # Real subprocess pipe verification: child reads raw stdin bytes and decodes strictly as UTF-8
+        script = (
+            "import sys; data = sys.stdin.buffer.read(); "
+            "text = data.decode('utf-8'); print('OK:' + str(len(text)))"
+        )
+        # Strip 'exec ...' args by invoking GenieCliRunner-style Popen directly with sys.executable
+        import subprocess
+        clean_env = dict(os.environ)
+        clean_env.pop("PYTHONUTF8", None)
+        clean_env.pop("PYTHONIOENCODING", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=clean_env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+        out = proc.stdout.read()
+        proc.stdout.close()
+        rc = proc.wait(timeout=15)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"OK:{len(prompt)}", out)
+
+    def test_stage_screenshots_pdf_fallback_uploads_to_uc_volume_and_resolves_locally(self) -> None:
+        from unittest.mock import MagicMock, patch
+        try:
+            import pymupdf  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+        from migration_factory.models import BatchRecord, MigrationItemRecord, MigrationRunRecord, RunState
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            local_dir = td_path / "batch_001"
+            local_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = local_dir / "sales_sample.pdf"
+            doc = pymupdf.open()
+            for pg_no in (1, 2):
+                pg = doc.new_page(width=300, height=200)
+                pg.insert_text((30, 60), f"Sales Page {pg_no}")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            client = MagicMock()
+            client.export_report_screenshots.return_value = (
+                [],
+                'PNG export skipped (HTTP 403): {"error":{"code":"InvalidRequest","message":"Export report to image is disabled on tenant level"}}',
+            )
+            uploaded_targets: list[tuple[str, str]] = []
+            dbx = MagicMock()
+
+            def _fake_upload(local_file: Path, volume_dest: str) -> tuple[bool, str]:
+                uploaded_targets.append((str(local_file), volume_dest))
+                return True, "ok"
+
+            dbx.upload_file_to_volume.side_effect = _fake_upload
+            display_vol = "/Volumes/databricks_poc/default/staging/runs/run_1/wave2_reports/batch_001"
+            with patch("migration_factory.packager.visual_spec.shutil.which", return_value=None):
+                staged, status = MigrationFactoryService._stage_screenshots(
+                    client, "ws_1", "rep_1", "sales_sample", local_dir, dbx, display_vol, pdf_path=pdf_path
+                )
+
+            self.assertEqual(len(staged), 2)
+            self.assertEqual(staged[0], f"{display_vol}/screenshots/sales_sample_page01.png")
+            self.assertEqual(staged[1], f"{display_vol}/screenshots/sales_sample_page02.png")
+            self.assertEqual(len(uploaded_targets), 2)
+            self.assertIn("Rendered 2 PNG page(s) from PDF", status)
+            self.assertIn("uploaded to UC Volume", status)
+            self.assertIn("PNG export skipped (HTTP 403)", status)
+
+            # Verify _collect_item_image_paths resolves /Volumes/... paths back to local_dir/screenshots/*.png
+            pbit_path = local_dir / "sales_sample.pbit"
+            pbit_path.write_bytes(b"PK")
+            run = MigrationRunRecord(
+                run_id="run_1",
+                project_id="proj_1",
+                manifest_id="man_1",
+                state=RunState.WAVE2_AWAITING_OPERATOR,
+                current_wave=2,
+                items=[
+                    MigrationItemRecord(
+                        item_id="itm_1",
+                        run_id="run_1",
+                        batch_id="bat_1",
+                        asset_type="report",
+                        source_id="rep_1",
+                        display_name="Sales Sample",
+                        readiness_state=ReadinessState.READY,
+                        artifact_path=str(pbit_path),
+                        state="handed_off",
+                        updated_at="2026-01-01T00:00:00Z",
+                    )
+                ],
+                batches=[
+                    BatchRecord(
+                        batch_id="bat_1",
+                        run_id="run_1",
+                        wave=2,
+                        batch_no=1,
+                        volume_path=display_vol,
+                        generated_prompt="prompt",
+                        state="awaiting_operator",
+                        item_ids=["itm_1"],
+                        artifact_files=[{"item_id": "itm_1", "screenshot_paths": staged}],
+                    )
+                ],
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+            svc = MigrationFactoryService(FactorySettings(sqlite_path=str(td_path / "f.db"), staging_root=str(td_path / "stage")))
+            local_imgs = svc._collect_item_image_paths(run, "itm_1", max_source_images=2)
+            self.assertEqual(len(local_imgs), 2)
+            self.assertTrue(all(Path(p).exists() for p in local_imgs))
+
+    def test_attach_screenshots_to_item_uploads_to_uc_and_updates_prompt(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from migration_factory.models import BatchRecord, MigrationItemRecord, MigrationProject, MigrationRunRecord, RunState
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            svc = MigrationFactoryService(FactorySettings(sqlite_path=str(td_path / "f.db"), staging_root=str(td_path / "stage")))
+            proj = MigrationProject(
+                project_id="proj_png",
+                name="PNG Test",
+                execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+                source_mode=SourceMode.FABRIC_API,
+                selection_mode=SelectionMode.SINGLE,
+                target_catalog="databricks_poc",
+                target_schema="sales",
+                staging_volume_path="/Volumes/databricks_poc/default/staging",
+                created_by="tester",
+                created_at="2026-01-01T00:00:00Z",
+            )
+            svc.repo.create_project(proj)
+
+            batch_dir = td_path / "stage" / "runs" / "run_png" / "wave2_reports" / "batch_001"
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            pbit_path = batch_dir / "demo_rep.pbit"
+            PurePythonPbitPackager().build_pbit({"model": {"tables": []}}, {"sections": []}, str(pbit_path))
+            vol_dir = "/Volumes/databricks_poc/default/staging/runs/run_png/wave2_reports/batch_001"
+
+            item = MigrationItemRecord(
+                item_id="itm_png",
+                run_id="run_png",
+                batch_id="bat_png",
+                asset_type="report",
+                source_id="rep_png",
+                display_name="Demo Rep",
+                readiness_state=ReadinessState.READY,
+                artifact_path=str(pbit_path),
+                state="handed_off",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+            batch = BatchRecord(
+                batch_id="bat_png",
+                run_id="run_png",
+                wave=2,
+                batch_no=1,
+                volume_path=vol_dir,
+                generated_prompt="old prompt",
+                state="awaiting_operator",
+                item_ids=["itm_png"],
+                artifact_files=[{"item_id": "itm_png", "filename": "demo_rep.pbit", "screenshot_paths": []}],
+            )
+            run = MigrationRunRecord(
+                run_id="run_png",
+                project_id="proj_png",
+                manifest_id="man_png",
+                state=RunState.WAVE2_AWAITING_OPERATOR,
+                current_wave=2,
+                items=[item],
+                batches=[batch],
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+            svc.repo.save_run(run)
+            svc.repo.save_batch(batch)
+            svc.repo.save_item(item)
+
+            with self.assertRaises(GovernanceError):
+                svc.attach_screenshots_to_item("run_png", "itm_png", [b"not-a-png"], "tester", "corr_bad")
+
+            fake_dbx = MagicMock()
+            fake_dbx.upload_file_to_volume.return_value = (True, "ok")
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            with patch.object(svc, "_databricks_client", return_value=fake_dbx):
+                updated = svc.attach_screenshots_to_item("run_png", "itm_png", [png_bytes, png_bytes], "tester", "corr_ok")
+
+            self.assertEqual(fake_dbx.upload_file_to_volume.call_count, 2)
+            art = updated.batches[0].artifact_files[0]
+            self.assertEqual(
+                art["screenshot_paths"],
+                [f"{vol_dir}/screenshots/demo_rep_page01.png", f"{vol_dir}/screenshots/demo_rep_page02.png"],
+            )
+            self.assertIn("Attached manually (2 PNG page(s) → uploaded to UC Volume)", art["screenshot_status"])
+            self.assertIn("demo_rep_page01.png", updated.batches[0].generated_prompt)
+
+    def test_autonomous_prompt_fallbacks_dim_date_resolution_and_blocked_cli_detection(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from migration_factory.genie.cli_runner import GenieCliRunner
+        from migration_factory.models import MigrationProject
+
+        # 1. Generalized fallback & autonomous execution instructions in Single-Pass and Wave 1/2 prompts
+        eng = TwoWaveGenieEngine("/tmp/stage")
+        sp_prompt = eng.generate_single_pass_prompt(
+            "/Volumes/cat/sch/vol", "cat", "target_sch", "missing_cat.common.dim_date", [], ["AnyReport"], source_workspace="WS"
+        )
+        self.assertIn("automatically fall back to a date/calendar table in `cat.target_sch`", sp_prompt)
+        self.assertIn("Autonomous headless execution", sp_prompt)
+        self.assertIn("proceed without blocking", sp_prompt)
+
+        # 2. _resolve_effective_dim_date falls back cleanly when configured catalog doesn't exist
+        proj = MigrationProject(
+            project_id="prj_dim",
+            name="Dim Test",
+            execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+            source_mode=SourceMode.FABRIC_API,
+            selection_mode=SelectionMode.SINGLE,
+            target_catalog="my_cat",
+            target_schema="my_sch",
+            dim_date_table="missing_cat.common.dim_date",
+            created_by="t",
+            created_at="2026-01-01T00:00:00Z",
+        )
+        fake_dbx = MagicMock()
+
+        def _fake_list_tables(cat: str, sch: str) -> list[dict[str, str]]:
+            if cat == "missing_cat":
+                raise RuntimeError("CATALOG_NOT_FOUND")
+            if (cat, sch) == ("my_cat", "my_sch"):
+                return [{"name": "orders"}, {"name": "sales_calendar"}]
+            return [{"name": "v_dim_date"}]
+
+        fake_dbx.list_tables.side_effect = _fake_list_tables
+        self.assertEqual(
+            MigrationFactoryService._resolve_effective_dim_date(fake_dbx, proj),
+            "my_cat.my_sch.sales_calendar",
+        )
+
+        # 3. GenieCliRunner flags blocked exit-0 outputs as failed instead of falsely marking succeeded
+        runner = GenieCliRunner(max_concurrent=1)
+        runner._jobs["bat_blk"] = {
+            "run_id": "r1",
+            "batch_id": "bat_blk",
+            "status": "queued",
+            "logs": [],
+            "exit_code": None,
+            "started_at": "t",
+            "finished_at": None,
+        }
+        blocked_proc = MagicMock()
+        blocked_proc.stdin = MagicMock()
+        blocked_proc.stdout = iter([
+            "Migration is blocked: missing_cat.common.dim_date is unavailable.\n",
+            "- No resources were changed.\n",
+            "Should I use my_cat.default.v_dim_date instead, or wait?\n",
+        ])
+        blocked_proc.wait.return_value = 0
+        with patch("migration_factory.genie.cli_runner.subprocess.Popen", return_value=blocked_proc):
+            runner._execute_one("genie", "bat_blk", "prompt", None, [])
+        job = runner.get_batch_job("bat_blk")
+        assert job is not None
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(any("Flagged:" in ln for ln in job["logs"]))
+
+    def test_visual_spec_preserves_navigated_hidden_pages_normalizes_rows_and_flags_pdf_gap(self) -> None:
+        from migration_factory.packager.visual_spec import extract_visual_spec, format_visual_spec_for_prompt
+        try:
+            import pymupdf  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+
+        def _mk_vis(vt: str, x: float, y: float, w: float, h: float, title: str, hidden: bool = False) -> dict:
+            cfg = {
+                "singleVisual": {
+                    "visualType": vt,
+                    "vcObjects": {"title": [{"properties": {"text": {"expr": {"Literal": {"Value": f"'{title}'"}}}}}]},
+                    "projections": {"Y": [{"queryRef": "Fact.Sales"}]},
+                    "prototypeQuery": {"From": [{"Name": "f", "Entity": "Fact"}], "Select": []},
+                }
+            }
+            if hidden:
+                cfg["singleVisual"]["display"] = {"mode": "hidden"}
+            return {"x": x, "y": y, "width": w, "height": h, "config": json.dumps(cfg)}
+
+        report_json = {
+            "sections": [
+                {
+                    "displayName": "Overview",
+                    "width": 1920,
+                    "height": 1080,
+                    "config": json.dumps({"visibility": 0, "pageBinding": {"type": "Default"}}),
+                    "visualContainers": [
+                        {"x": 0, "y": 0, "width": 500, "height": 40, "config": json.dumps({"singleVisual": {"visualType": "pageNavigator"}})},
+                        {"x": 510, "y": 0, "width": 300, "height": 40, "config": json.dumps({"singleVisual": {"visualType": "bookmarkNavigator"}})},
+                        # Bottom row where round() individually produces 2 + 2 + 3 = 7 -> must normalize to <= 6
+                        _mk_vis("pivotTable", 30, 570, 463, 400, "By Territory"),
+                        _mk_vis("shapeMap", 519, 570, 519, 400, "By State"),
+                        _mk_vis("pivotTable", 1064, 570, 824, 400, "By Product"),
+                        _mk_vis("lineStackedColumnComboChart", 1064, 570, 824, 370, "By Manager Toggle", hidden=True),
+                    ],
+                },
+                {
+                    "displayName": "Trend Analytics",
+                    "width": 1920,
+                    "height": 1080,
+                    "config": json.dumps({"visibility": 1, "pageBinding": {"type": "Default"}}),
+                    "visualContainers": [_mk_vis("lineChart", 40, 100, 900, 400, "Monthly Trend")],
+                },
+                {
+                    "displayName": "Won Key Influencers",
+                    "width": 1920,
+                    "height": 1080,
+                    "config": json.dumps({"visibility": 1, "pageBinding": {"type": "Drillthrough"}}),
+                    "visualContainers": [_mk_vis("keyDriversVisual", 40, 100, 900, 400, "Influencers")],
+                },
+                {
+                    "displayName": "Tooltip",
+                    "width": 400,
+                    "height": 300,
+                    "config": json.dumps({"visibility": 1, "pageBinding": {"type": "Tooltip"}}),
+                    "visualContainers": [_mk_vis("card", 0, 0, 200, 100, "Tip")],
+                },
+            ]
+        }
+        spec = extract_visual_spec(report_json, report_name="MultiPage")
+        page_names = [pg["page_name"] for pg in spec["pages"]]
+        self.assertEqual(page_names, ["Overview", "Trend Analytics"])
+        self.assertFalse(spec["pages"][0]["navigated_hidden"])
+        self.assertTrue(spec["pages"][1]["navigated_hidden"])
+
+        ov_vis = spec["pages"][0]["visuals"]
+        self.assertEqual(sum(v["grid_w"] for v in ov_vis if not v.get("bookmark_hidden")), 6)
+        self.assertTrue(any(v.get("bookmark_hidden") and v["title"] == "By Manager Toggle" for v in ov_vis))
+
+        brief = format_visual_spec_for_prompt(spec, pdf_filename="multipage.pdf")
+        self.assertIn("Page 'Trend Analytics' [navigated tab — create as Lakeview page]", brief)
+        self.assertIn("bookmark toggle", brief)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = Path(td) / "one_page.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=300, height=200)
+            doc.save(str(pdf_p))
+            doc.close()
+            note = MigrationFactoryService._annotate_pdf_coverage(pdf_p, spec, "Exported rendered PDF (10.0 KB)")
+            self.assertIn("covers 1/2 content page(s)", note)
+
 
 if __name__ == "__main__":
     unittest.main()

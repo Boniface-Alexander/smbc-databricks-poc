@@ -12,12 +12,28 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
 
 
-def extra_rules(first_rule_no: int, source_workspace: str = "", screenshot_paths: list[str] | None = None) -> str:
+def date_dim_instruction(dim_date_table: str, target_catalog: str, target_schema: str) -> str:
+    return (
+        f"bind date logic to `{dim_date_table}` if it exists; if it does not exist in this metastore, "
+        f"automatically fall back to a date/calendar table in `{target_catalog}.{target_schema}`, an accessible "
+        f"date dimension view in `{target_catalog}`, or the fact table's date/timestamp columns directly "
+        f"(using `CAST(... AS DATE)` where joining TIMESTAMP to DATE) and document the substitution."
+    )
+
+
+def extra_rules(
+    first_rule_no: int,
+    source_workspace: str = "",
+    screenshot_paths: list[str] | None = None,
+    target_catalog: str = "",
+    target_schema: str = "",
+) -> str:
     texts: list[str] = []
     if source_workspace:
         texts.append(
             f"If the Power BI connector is connected, check every measure against the live semantic model in "
-            f"Power BI workspace `{source_workspace}` with read-only DAX, and report any measure whose value differs."
+            f"Power BI workspace `{source_workspace}` with read-only DAX, and report any measure whose value differs; "
+            f"if no Power BI connector tool is available in this session, skip live DAX checks and proceed without blocking."
         )
     if screenshot_paths:
         listed = "\n".join(f"   - {path}" for path in screenshot_paths)
@@ -25,6 +41,14 @@ def extra_rules(first_rule_no: int, source_workspace: str = "", screenshot_paths
             "Validate each dashboard's layout and numbers against its Power BI page screenshot(s) "
             f"before finishing, and report any difference you cannot resolve:\n{listed}"
         )
+    target_fqn = f"`{target_catalog}.{target_schema}`" if (target_catalog and target_schema) else "the target Unity Catalog schema"
+    texts.append(
+        f"Autonomous headless execution: Complete the full migration end-to-end without pausing to ask confirmation questions "
+        f"or stopping with no resources created. Inspect the staged migration files (`.pbit`/`.tmdl.zip`, `*_visual_spec.json`, "
+        f"`.pdf`, `screenshots/`) rather than unrelated local repository code. Always create or update target assets inside "
+        f"{target_fqn} using 3-part UC names, validate all SQL queries on the SQL warehouse, and document any fallback "
+        f"substitutions or unsupported Power BI visuals/what-if parameters in your final summary."
+    )
     return "".join(f"\n{first_rule_no + offset}. {text}" for offset, text in enumerate(texts))
 
 
@@ -86,12 +110,12 @@ class TwoWaveGenieEngine:
             f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
             f"{visual_section}"
             f"Rules:\n"
-            f"1. Create governed Unity Catalog Metric View(s) (`mv_<slug>`) and bind date logic to `{dim_date_table}`.\n"
-            f"2. Build each AI/BI Dashboard matching its `.pbit` report name and preserving all visible page tabs, slicers, and filters.\n"
+            f"1. Create governed Unity Catalog Metric View(s) (`mv_<slug>`) inside `{target_catalog}.{target_schema}` joining all related semantic-model dimension tables from `DataModelSchema` (not only Page 1 tables), and {date_dim_instruction(dim_date_table, target_catalog, target_schema)}\n"
+            f"2. Build each AI/BI Dashboard matching its `.pbit` report name using 3-part UC names (`{target_catalog}.{target_schema}.<table>`), creating Lakeview canvas tabs for all visible pages AND all button-navigated `Default` content pages listed in `*_visual_spec.json`, preserving slicers, filters, chronological month/date sorting, exact filtered DAX/percentage formatting, data labels, and 6-column Lakeview proportions.\n"
             f"{pdf_rule}"
-            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
-            f"5. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
-            f"{extra_rules(6, source_workspace, screenshot_paths)}"
+            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors` and match the canvas/card background colors.\n"
+            f"5. Skip hidden Power BI tooltip pages, and document any unsupported drillthrough/AI visuals or what-if parameter gaps."
+            f"{extra_rules(6, source_workspace, screenshot_paths, target_catalog, target_schema)}"
         )
 
     def generate_wave1_prompt(
@@ -120,11 +144,11 @@ class TwoWaveGenieEngine:
             f"Target Unity Catalog schema: `{target_catalog}.{target_schema}`\n"
             f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
             f"Rules:\n"
-            f"1. Create governed Unity Catalog Metric Views ONLY (dashboards are built in Step B).\n"
-            f"2. Bind all date/time-intelligence relationships to `{dim_date_table}`.\n"
+            f"1. Create governed Unity Catalog Metric Views ONLY inside `{target_catalog}.{target_schema}` (dashboards are built in Step B), joining all related semantic-model dimension tables from the model relationships.\n"
+            f"2. Date/time-intelligence: {date_dim_instruction(dim_date_table, target_catalog, target_schema)}\n"
             f"3. Prefix each Metric View with `mv_` followed by the model slug.\n"
             f"4. Report any DAX measures that could not be translated cleanly."
-            f"{extra_rules(5, source_workspace)}"
+            f"{extra_rules(5, source_workspace, target_catalog=target_catalog, target_schema=target_schema)}"
         )
 
     def generate_wave2_prompt(
@@ -159,14 +183,14 @@ class TwoWaveGenieEngine:
             f"{visual_section}"
             f"Rules:\n"
             f"1. Name each AI/BI Dashboard cleanly matching its `.pbit` report slug, and ALWAYS use 3-part fully-qualified Unity Catalog names (`{target_catalog}.{target_schema}.<table>`) in every dataset SQL query (NEVER unqualified table names like `FROM employee`, because the warehouse default catalog may differ).\n"
-            f"2. Preserve all visible page tabs, slicers, and cross-filter bindings from Report/Layout.\n"
+            f"2. Create Lakeview canvas tabs for all visible pages AND all button-navigated `Default` content pages listed in `*_visual_spec.json`, preserving slicers and cross-filter bindings from Report/Layout.\n"
             f"{pdf_rule}"
             f"4. Apply exact Power BI series hex colors to `uiSettings.theme.visualizationColors` AND match the canvas/card background (`canvasBackgroundColor`, `widgetBackgroundColor`) from the reference screenshot/PDF and `*_visual_spec.json` — do NOT leave Databricks default blue/light theme when Power BI uses a custom palette or dark canvas.\n"
             f"5. Chronological date/month sorting: NEVER sort Month/Quarter/Weekday axes alphabetically (e.g. Apr, Aug, Dec). Always order chronologically by `MonthNumber` / `MONTH(date)` / date key.\n"
             f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and enable data labels on bar/column charts.\n"
             f"7. Preserve 6-column Lakeview grid proportions (`w=2/6` beside `w=4/6` as indicated above) so side-by-side charts and matrix/pivot tables stay on the same row instead of stretching full width, and keep donut/pie legends untruncated.\n"
             f"8. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
-            f"{extra_rules(9, source_workspace, screenshot_paths)}"
+            f"{extra_rules(9, source_workspace, screenshot_paths, target_catalog, target_schema)}"
         )
 
     def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:

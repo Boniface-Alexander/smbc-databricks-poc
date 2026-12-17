@@ -154,11 +154,33 @@ def _extract_textbox_text(sv: dict[str, Any]) -> str:
             for para in ((gen.get("properties") or {}).get("paragraphs")) or []:
                 for run in (para.get("textRuns") or []):
                     val = str((run or {}).get("value") or "").strip()
-                    if val:
+                    if val and not (val.startswith("{") and "propertyIdentifier" in val):
                         chunks.append(val)
     except Exception:
         pass
     return " ".join(chunks).strip()[:160]
+
+
+def _normalize_row_grid_widths(visuals: list[dict[str, Any]]) -> None:
+    """Ensures visuals sharing a horizontal row never exceed 6 logical columns."""
+    visible = [v for v in visuals if not v.get("bookmark_hidden")]
+    rows: list[list[dict[str, Any]]] = []
+    for v in sorted(visible, key=lambda x: (x["y"], x["x"])):
+        placed = False
+        for row in rows:
+            ref_y = sum(r["y"] for r in row) / len(row)
+            if abs(v["y"] - ref_y) <= 60:
+                row.append(v)
+                placed = True
+                break
+        if not placed:
+            rows.append([v])
+    for row in rows:
+        while sum(v["grid_w"] for v in row) > 6:
+            widest = max(row, key=lambda v: v["grid_w"])
+            if widest["grid_w"] <= 1:
+                break
+            widest["grid_w"] -= 1
 
 
 def extract_visual_spec(
@@ -248,12 +270,31 @@ def extract_visual_spec(
     all_explicit_colors: list[str] = []
     pages_out: list[dict[str, Any]] = []
 
+    # Detect whether the report uses pageNavigator / bookmarkNavigator buttons to expose hidden Default pages
+    has_page_nav = False
+    for sec in report_json.get("sections") or []:
+        for vc in sec.get("visualContainers") or []:
+            try:
+                vcfg = json.loads(vc.get("config") or "{}") if isinstance(vc.get("config"), str) else (vc.get("config") or {})
+            except Exception:
+                continue
+            vt_nav = str(((vcfg.get("singleVisual") or {}).get("visualType")) or "")
+            if vt_nav in ("pageNavigator", "actionButton"):
+                has_page_nav = True
+                break
+        if has_page_nav:
+            break
+
     for s_idx, sec in enumerate(report_json.get("sections") or []):
         page_name = str(sec.get("displayName") or f"Page {s_idx + 1}")
-        # Skip hidden tooltip / drillthrough-only helper pages so Genie Code doesn't create junk tabs
         sec_cfg_raw = sec.get("config")
         sec_cfg = json.loads(sec_cfg_raw) if isinstance(sec_cfg_raw, str) else (sec_cfg_raw or {})
-        if page_name.strip().lower() in ("tooltip", "tooltips") or int(sec_cfg.get("visibility", 0)) == 1:
+        pb_type = str(((sec_cfg.get("pageBinding") or {}).get("type")) or "Default").strip().lower()
+        is_hidden_tab = int(sec_cfg.get("visibility", 0)) == 1
+        # Skip Tooltip & Drillthrough helper pages; only keep hidden Default pages when report uses page navigation
+        if page_name.strip().lower() in ("tooltip", "tooltips") or pb_type in ("tooltip", "drillthrough"):
+            continue
+        if is_hidden_tab and not has_page_nav:
             continue
         page_w = int(sec.get("width") or 1280)
         page_h = int(sec.get("height") or 720)
@@ -269,6 +310,21 @@ def extract_visual_spec(
         page_visuals: list[dict[str, Any]] = []
         page_slicers: list[dict[str, Any]] = []
         page_headers: list[str] = []
+        has_bookmark_nav = any(
+            str(
+                (
+                    (
+                        json.loads(vc.get("config") or "{}")
+                        if isinstance(vc.get("config"), str)
+                        else (vc.get("config") or {})
+                    ).get("singleVisual")
+                    or {}
+                ).get("visualType")
+                or ""
+            )
+            == "bookmarkNavigator"
+            for vc in (sec.get("visualContainers") or [])
+        )
 
         for vc in sec.get("visualContainers") or []:
             try:
@@ -279,8 +335,8 @@ def extract_visual_spec(
             vt = str(sv.get("visualType") or "")
             if not vt:
                 continue
-            # Skip hidden bookmark visuals so hidden layers never pollute charts or palette
-            if str((sv.get("display") or {}).get("mode") or "").lower() == "hidden":
+            is_bm_hidden = str((sv.get("display") or {}).get("mode") or "").lower() == "hidden"
+            if is_bm_hidden and (not has_bookmark_nav or vt in _DECORATIVE_VISUALS):
                 continue
             visual_type_counts[vt] = visual_type_counts.get(vt, 0) + 1
 
@@ -421,12 +477,17 @@ def extract_visual_spec(
                     "fields": proj_fields[:8],
                     "filters": _parse_pbi_filters(vc.get("filters")),
                     "colors": [h for h in dp_colors if not _is_low_saturation_grey(h)][:6],
+                    "bookmark_hidden": is_bm_hidden,
                 }
             )
 
+        if is_hidden_tab and not page_visuals:
+            continue
+        _normalize_row_grid_widths(page_visuals)
         pages_out.append(
             {
                 "page_name": page_name,
+                "navigated_hidden": is_hidden_tab,
                 "width": page_w,
                 "height": page_h,
                 "header_texts": page_headers[:6],
@@ -517,6 +578,26 @@ def render_pdf_to_pngs(pdf_path: str | Path, out_dir: str | Path | None = None, 
         except Exception:
             pass
 
+    # 3. PyMuPDF fallback — cross-platform (Windows/Linux/macOS without poppler)
+    try:
+        try:
+            import pymupdf  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+
+        rendered_fitz: list[str] = []
+        with pymupdf.open(str(p)) as doc:
+            for idx in range(min(max(0, max_pages), len(doc))):
+                pix = doc[idx].get_pixmap(dpi=150)
+                out_png = target_dir / f"{stem}_page{idx + 1:02d}.png"
+                pix.save(str(out_png))
+                if out_png.exists() and out_png.stat().st_size > 0:
+                    rendered_fitz.append(str(out_png))
+        if rendered_fitz:
+            return rendered_fitz
+    except Exception:
+        pass
+
     return []
 
 
@@ -566,7 +647,7 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
     rep_filters = spec.get("report_filters") or []
     if rep_filters:
         lines.append(f"      Report Filters: {'; '.join(rep_filters[:5])}")
-    for pg in pages[:5]:
+    for pg in pages[:12]:
         v_parts: list[str] = []
         for v in (pg.get("visuals") or [])[:8]:
             gw = v.get("grid_w")
@@ -577,6 +658,8 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
                 tags.append("% format + labels")
             if v.get("needs_chronological_sort"):
                 tags.append("sort chronologically by MonthNumber")
+            if v.get("bookmark_hidden"):
+                tags.append("bookmark toggle")
             if v.get("colors"):
                 tags.append(f"colors: {'/'.join(v['colors'][:3])}")
             tag_str = f" [{', '.join(tags)}]" if tags else ""
@@ -590,7 +673,8 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
         if pg_flts:
             extras.append(f"Filters: {'; '.join(pg_flts[:3])}")
         extra_txt = f" | {' | '.join(extras)}" if extras else ""
+        pg_tag = " [navigated tab — create as Lakeview page]" if pg.get("navigated_hidden") else ""
         if v_brief or extras:
-            lines.append(f"      Page '{pg['page_name']}': {v_brief}{extra_txt}")
+            lines.append(f"      Page '{pg['page_name']}'{pg_tag}: {v_brief}{extra_txt}")
     return "\n".join(lines)
 

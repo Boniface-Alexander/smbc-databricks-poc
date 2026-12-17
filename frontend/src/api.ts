@@ -338,6 +338,20 @@ export const api = {
     return data as MigrationRunRecord;
   },
 
+  attachItemScreenshots: async (runId: string, itemId: string, files: File[]): Promise<MigrationRunRecord> => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    const resp = await fetch(`${BASE}/runs/${runId}/items/${itemId}/attach-screenshots`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data?.error?.message || `PNG screenshot upload failed (${resp.status})`);
+    }
+    return data as MigrationRunRecord;
+  },
+
   batchZipDownloadUrl: (runId: string, batchId: string) => `${BASE}/runs/${runId}/batches/${batchId}/download-zip`,
 
   listAudit: () => request<{ events: AuditEventRecord[] }>('/audit'),

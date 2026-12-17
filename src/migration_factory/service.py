@@ -1451,6 +1451,52 @@ class MigrationFactoryService:
         return CheckStatus.PASS, f"{label} re-hashed and matches the recorded SHA-256 ({recorded[:12]}...)."
 
     @staticmethod
+    def _annotate_pdf_coverage(pdf_path: Path | None, vspec: dict[str, Any], pdf_status: str) -> str:
+        """Flags when Power BI ExportTo PDF only rendered visible pages vs total navigated content pages."""
+        pages = vspec.get("pages") or []
+        if not pdf_path or not pdf_path.exists() or len(pages) <= 1:
+            return pdf_status
+        try:
+            try:
+                import pymupdf  # type: ignore[import-untyped]
+            except ImportError:
+                import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+            with pymupdf.open(str(pdf_path)) as doc:
+                pdf_pages = len(doc)
+            if 0 < pdf_pages < len(pages):
+                return f"{pdf_status} · covers {pdf_pages}/{len(pages)} content page(s); remaining navigated pages extracted via .pbit"
+        except Exception:
+            pass
+        return pdf_status
+
+    @staticmethod
+    def _upload_screenshot_files(
+        local_paths: list[Path],
+        dbx: LiveDatabricksClient | None,
+        display_vol: str,
+    ) -> tuple[list[str], int, int]:
+        """Uploads local screenshot PNGs to `<display_vol>/screenshots/` when UC Volume is configured."""
+        to_volume = bool(dbx) and display_vol.startswith("/Volumes/")
+        staged: list[str] = []
+        uploaded_count = 0
+        failed_uploads = 0
+        for lp in local_paths:
+            if not lp.exists() or lp.stat().st_size == 0:
+                continue
+            volume_path = f"{display_vol}/screenshots/{lp.name}"
+            if to_volume and dbx is not None:
+                try:
+                    uploaded, _ = dbx.upload_file_to_volume(lp, volume_path)
+                except Exception:
+                    uploaded = False
+                if not uploaded:
+                    failed_uploads += 1
+                    continue
+                uploaded_count += 1
+            staged.append(volume_path)
+        return staged, uploaded_count, failed_uploads
+
+    @staticmethod
     def _stage_screenshots(
         client: LiveFabricClient | LocalFabricGitClient,
         workspace_id: str,
@@ -1459,28 +1505,38 @@ class MigrationFactoryService:
         local_dir: Path,
         dbx: LiveDatabricksClient | None,
         display_vol: str,
+        pdf_path: Path | None = None,
     ) -> tuple[list[str], str]:
         try:
             pages, status = client.export_report_screenshots(workspace_id, report_id)
         except Exception as exc:
-            return [], f"Screenshot export failed: {str(exc)[:160]}"
-        to_volume = bool(dbx) and display_vol.startswith("/Volumes/")
-        staged: list[str] = []
-        for page_no, png in enumerate(pages, start=1):
-            shots_dir = local_dir / "screenshots"
+            pages, status = [], f"PNG export failed: {str(exc)[:160]}"
+
+        shots_dir = local_dir / "screenshots"
+        if pages:
             shots_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{slug}_page{page_no:02d}.png"
-            (shots_dir / name).write_bytes(png)
-            volume_path = f"{display_vol}/screenshots/{name}"
-            if to_volume and dbx is not None:
-                try:
-                    uploaded, _ = dbx.upload_file_to_volume(shots_dir / name, volume_path)
-                except Exception:
-                    uploaded = False
-                if not uploaded:
-                    continue
-            staged.append(volume_path)
-        return staged, status
+            local_files: list[Path] = []
+            for page_no, png in enumerate(pages, start=1):
+                fpath = shots_dir / f"{slug}_page{page_no:02d}.png"
+                fpath.write_bytes(png)
+                local_files.append(fpath)
+            staged, _, failed = MigrationFactoryService._upload_screenshot_files(local_files, dbx, display_vol)
+            if failed and not staged:
+                return [], f"{status} (UC Volume upload failed for {failed} PNG file(s))"
+            return staged, status
+
+        # Fallback: when Fabric PNG export fails/is disabled but a PDF exists, render PNG pages and upload them
+        if pdf_path and pdf_path.exists() and pdf_path.stat().st_size > 0:
+            rendered = [Path(p) for p in render_pdf_to_pngs(pdf_path, out_dir=shots_dir, max_pages=10)]
+            if rendered:
+                staged, uploaded_cnt, failed = MigrationFactoryService._upload_screenshot_files(rendered, dbx, display_vol)
+                reason = status.split(":", 1)[0].strip() if status else "Power BI PNG export unavailable"
+                if staged:
+                    dest = "uploaded to UC Volume" if uploaded_cnt else "staged locally"
+                    return staged, f"Rendered {len(staged)} PNG page(s) from PDF → {dest} ({reason})"
+                return [], f"Rendered {len(rendered)} PNG page(s) from PDF locally, but UC Volume upload failed ({failed} file(s); {reason})"
+
+        return [], status
 
     @staticmethod
     def _attach_migration_flags(
@@ -1927,12 +1983,13 @@ class MigrationFactoryService:
                         )
                     )
 
+                wave1_dim_date = self._resolve_effective_dim_date(dbx, proj)
                 wave1_prompt = genie.generate_wave1_prompt(
                     source_workspace=self._live_source_workspace(proj),
                     volume_path=display_w1_vol,
                     target_catalog=proj.target_catalog,
                     target_schema=proj.target_schema,
-                    dim_date_table=proj.dim_date_table,
+                    dim_date_table=wave1_dim_date,
                     mappings=[m for m in mappings if m.source_model_id in shared_model_ids],
                     model_names=model_names,
                 )
@@ -1991,9 +2048,6 @@ class MigrationFactoryService:
                         m_bundle, l_bundle = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
                         with pdf_semaphore:
                             pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
-                            screenshot_paths, screenshot_status = self._stage_screenshots(
-                                client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol
-                            )
 
                         san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
                         if san.clean_report_json is None:
@@ -2030,10 +2084,18 @@ class MigrationFactoryService:
                         pdf_filename = ""
                         pdf_byte_size = 0
                         pdf_uploaded_uc = False
+                        pdf_file_path: Path | None = None
                         if pdf_bytes:
                             pdf_filename = f"{slug}.pdf"
-                            (local_dir / pdf_filename).write_bytes(pdf_bytes)
+                            pdf_file_path = local_dir / pdf_filename
+                            pdf_file_path.write_bytes(pdf_bytes)
                             pdf_byte_size = len(pdf_bytes)
+                            pdf_status = self._annotate_pdf_coverage(pdf_file_path, vspec, pdf_status)
+
+                        with pdf_semaphore:
+                            screenshot_paths, screenshot_status = self._stage_screenshots(
+                                client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_path=pdf_file_path
+                            )
 
                         uploaded_uc = False
                         upload_error = ""
@@ -2200,12 +2262,13 @@ class MigrationFactoryService:
                         screenshot_paths=batch_screenshot_paths,
                     )
                 else:
+                    eff_dim_date = self._resolve_effective_dim_date(dbx, proj, target_schema=eff_schema)
                     prompt = genie.generate_single_pass_prompt(
                         source_workspace=self._live_source_workspace(proj),
                         volume_path=display_vol,
                         target_catalog=proj.target_catalog,
                         target_schema=eff_schema,
-                        dim_date_table=proj.dim_date_table,
+                        dim_date_table=eff_dim_date,
                         mappings=eff_mappings,
                         report_names=batch_report_names,
                         visual_briefs=batch_visual_briefs,
@@ -2964,16 +3027,18 @@ class MigrationFactoryService:
                 pdf_filename = ""
                 pdf_byte_size = 0
                 pdf_uploaded_uc = False
+                pdf_file_path: Path | None = None
                 if pdf_bytes:
                     pdf_filename = f"{slug}.pdf"
-                    pdf_path = local_dir / pdf_filename
-                    pdf_path.write_bytes(pdf_bytes)
+                    pdf_file_path = local_dir / pdf_filename
+                    pdf_file_path.write_bytes(pdf_bytes)
                     pdf_byte_size = len(pdf_bytes)
                     pdf_filenames.append(pdf_filename)
+                    pdf_status = self._annotate_pdf_coverage(pdf_file_path, vspec, pdf_status)
 
                 visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None))
                 report_screenshots, screenshot_status = self._stage_screenshots(
-                    client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol
+                    client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_path=pdf_file_path
                 )
                 screenshot_paths.extend(report_screenshots)
 
@@ -3169,6 +3234,24 @@ class MigrationFactoryService:
             run = self.complete_batch_and_advance(run_id, b.batch_id, actor, notes, correlation_id)
         return run
 
+    @staticmethod
+    def _resolve_local_screenshot_paths(item: MigrationItemRecord | None, af: dict[str, Any]) -> list[str]:
+        """Resolves staged screenshot entries (UC Volume path or local path) to existing local files."""
+        resolved: list[str] = []
+        shots_dir = Path(item.artifact_path).parent / "screenshots" if (item and item.artifact_path) else None
+        for sp in af.get("screenshot_paths") or []:
+            if not sp:
+                continue
+            cand = Path(sp)
+            if cand.exists() and str(cand) not in resolved:
+                resolved.append(str(cand))
+                continue
+            if shots_dir is not None:
+                local_cand = shots_dir / cand.name
+                if local_cand.exists() and str(local_cand) not in resolved:
+                    resolved.append(str(local_cand))
+        return resolved
+
     def _collect_item_image_paths(
         self,
         run: MigrationRunRecord,
@@ -3184,9 +3267,9 @@ class MigrationFactoryService:
             for af in b.artifact_files:
                 if af.get("item_id") != item_id:
                     continue
-                for sp in af.get("screenshot_paths") or []:
-                    if sp and Path(sp).exists() and sp not in imgs:
-                        imgs.append(sp)
+                for local_sp in self._resolve_local_screenshot_paths(item, af):
+                    if local_sp not in imgs:
+                        imgs.append(local_sp)
                     if len(imgs) >= max_source_images:
                         break
         # If no pre-extracted PNG screenshots exist, render pages from attached PDF reference
@@ -3795,12 +3878,11 @@ class MigrationFactoryService:
             # Prefer a staged source PNG screenshot if available; otherwise pass target screenshot alone for single-screen QA
             src_png_path = next(
                 (
-                    Path(p)
+                    Path(lp)
                     for b in run.batches
                     for af in b.artifact_files
                     if af.get("item_id") == item_id
-                    for p in (af.get("screenshot_paths") or [])
-                    if Path(p).exists()
+                    for lp in self._resolve_local_screenshot_paths(item, af)
                 ),
                 None,
             )
@@ -3876,6 +3958,108 @@ class MigrationFactoryService:
                     added.add(handoff.name)
         return zip_path
 
+    @staticmethod
+    def _resolve_effective_dim_date(
+        dbx: LiveDatabricksClient | None,
+        proj: MigrationProject,
+        target_schema: str | None = None,
+    ) -> str:
+        """Verifies configured `dim_date_table`; falls back to a real UC date/calendar table when missing."""
+        configured = (proj.dim_date_table or "").strip()
+        if dbx is None or not configured or configured.count(".") != 2:
+            return configured
+        d_cat, d_sch, d_tbl = [part.strip("` ") for part in configured.split(".", 2)]
+        try:
+            existing = dbx.list_tables(d_cat, d_sch)
+            if isinstance(existing, list) and any(
+                isinstance(t, dict) and str(t.get("name") or "").lower() == d_tbl.lower()
+                for t in existing
+            ):
+                return configured
+        except Exception:
+            pass
+
+        eff_sch = (target_schema or proj.target_schema or "").strip()
+        candidate_schemas = [s for s in (eff_sch, "default") if s]
+        for sch in candidate_schemas:
+            try:
+                tbls = dbx.list_tables(proj.target_catalog, sch)
+            except Exception:
+                continue
+            if not isinstance(tbls, list):
+                continue
+            names = [str(t.get("name") or "") for t in tbls if isinstance(t, dict) and t.get("name")]
+            for exact in ("dim_date", "v_dim_date", "date"):
+                hit = next((n for n in names if n.lower() == exact), None)
+                if hit:
+                    return f"{proj.target_catalog}.{sch}.{hit}"
+            cal_hit = next((n for n in names if "dim_date" in n.lower() or "calendar" in n.lower()), None)
+            if cal_hit:
+                return f"{proj.target_catalog}.{sch}.{cal_hit}"
+        return configured
+
+    def _refresh_batch_prompt_and_save(
+        self,
+        run: MigrationRunRecord,
+        batch: BatchRecord,
+        proj: MigrationProject,
+        updated_artifacts: list[dict[str, Any]],
+        fallback_display_name: str,
+    ) -> None:
+        """Rebuilds the batch's /importBI prompt after visual reference changes and persists batch artifacts."""
+        pdf_filenames: list[str] = []
+        screenshot_paths: list[str] = []
+        visual_briefs: list[str] = []
+        report_names: list[str] = []
+
+        for entry in updated_artifacts:
+            if entry.get("pdf_filename"):
+                pdf_filenames.append(str(entry["pdf_filename"]))
+            screenshot_paths.extend(entry.get("screenshot_paths") or [])
+            it_obj = next((x for x in run.items if x.item_id == entry.get("item_id")), None)
+            if it_obj and it_obj.artifact_path and Path(it_obj.artifact_path).exists():
+                report_names.append(it_obj.display_name)
+                vspec = extract_visual_spec_from_pbit(it_obj.artifact_path, report_name=it_obj.display_name)
+                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None))
+
+        if batch.wave == 2:
+            genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path)
+            validated_mvs = [
+                i.target_object_id
+                for i in run.items
+                if i.asset_type == "semantic_model" and i.target_object_id
+            ]
+            if validated_mvs:
+                batch.generated_prompt = genie.generate_wave2_prompt(
+                    source_workspace=self._live_source_workspace(proj),
+                    volume_path=batch.volume_path,
+                    target_catalog=proj.target_catalog,
+                    target_schema=proj.target_schema,
+                    validated_metric_views=validated_mvs,
+                    report_names=report_names or [fallback_display_name],
+                    visual_briefs=visual_briefs,
+                    pdf_filenames=pdf_filenames,
+                    screenshot_paths=screenshot_paths,
+                )
+            else:
+                dbx = self._databricks_client(proj)
+                eff_dim_date = self._resolve_effective_dim_date(dbx, proj)
+                batch.generated_prompt = genie.generate_single_pass_prompt(
+                    source_workspace=self._live_source_workspace(proj),
+                    volume_path=batch.volume_path,
+                    target_catalog=proj.target_catalog,
+                    target_schema=proj.target_schema,
+                    dim_date_table=eff_dim_date,
+                    mappings=self.repo.get_mappings(proj.project_id),
+                    report_names=report_names or [fallback_display_name],
+                    visual_briefs=visual_briefs,
+                    pdf_filenames=pdf_filenames,
+                    screenshot_paths=screenshot_paths,
+                )
+
+        batch.artifact_files = updated_artifacts
+        self.repo.save_batch(batch)
+
     def attach_pdf_to_item(
         self,
         run_id: str,
@@ -3911,13 +4095,39 @@ class MigrationFactoryService:
             except Exception:
                 pdf_uploaded = False
 
-        # Update batch artifact metadata and regenerate /importBI prompt referencing the new PDF
-        updated_artifacts: list[dict[str, Any]] = []
-        pdf_filenames: list[str] = []
-        screenshot_paths: list[str] = []
-        visual_briefs: list[str] = []
-        report_names: list[str] = []
+        # Render PNG page screenshots from the attached PDF if none are staged (or if replacing previous PDF-rendered PNGs)
+        existing_art = next((a for a in batch.artifact_files if a.get("item_id") == item_id), {})
+        existing_shots = list(existing_art.get("screenshot_paths") or [])
+        existing_shot_status = str(existing_art.get("screenshot_status") or "")
+        should_render_from_pdf = (not existing_shots) or existing_shot_status.startswith("Rendered ")
+        rendered_shots: list[str] = []
+        rendered_status = ""
+        if should_render_from_pdf:
+            shots_dir = pbit_path.parent / "screenshots"
+            tmp_shots_dir = pbit_path.parent / "_tmp_pdf_shots"
+            for f in tmp_shots_dir.glob("*") if tmp_shots_dir.exists() else []:
+                f.unlink(missing_ok=True)
+            tmp_rendered = [Path(p) for p in render_pdf_to_pngs(pdf_path, out_dir=tmp_shots_dir, max_pages=10)]
+            if tmp_rendered:
+                shots_dir.mkdir(parents=True, exist_ok=True)
+                for stale in shots_dir.glob(f"{pbit_path.stem}_page*.png"):
+                    stale.unlink(missing_ok=True)
+                final_files: list[Path] = []
+                for tp in tmp_rendered:
+                    dest_p = shots_dir / tp.name
+                    dest_p.write_bytes(tp.read_bytes())
+                    tp.unlink(missing_ok=True)
+                    final_files.append(dest_p)
+                rendered_shots, uploaded_cnt, _ = self._upload_screenshot_files(final_files, dbx, batch.volume_path)
+                if rendered_shots:
+                    dest = "uploaded to UC Volume" if uploaded_cnt else "staged locally"
+                    rendered_status = f"Rendered {len(rendered_shots)} PNG page(s) from attached PDF → {dest}"
+            if tmp_shots_dir.exists():
+                for f in tmp_shots_dir.glob("*"):
+                    f.unlink(missing_ok=True)
+                tmp_shots_dir.rmdir()
 
+        updated_artifacts: list[dict[str, Any]] = []
         for art in batch.artifact_files:
             entry = dict(art)
             if entry.get("item_id") == item_id:
@@ -3925,51 +4135,12 @@ class MigrationFactoryService:
                 entry["pdf_byte_size"] = len(pdf_bytes)
                 entry["pdf_uploaded_to_uc"] = pdf_uploaded
                 entry["pdf_status"] = f"Attached manually ({len(pdf_bytes) / 1024:.1f} KB)"
+                if should_render_from_pdf and rendered_shots:
+                    entry["screenshot_paths"] = rendered_shots
+                    entry["screenshot_status"] = rendered_status
             updated_artifacts.append(entry)
-            if entry.get("pdf_filename"):
-                pdf_filenames.append(str(entry["pdf_filename"]))
-            screenshot_paths.extend(entry.get("screenshot_paths") or [])
-            it_obj = next((x for x in run.items if x.item_id == entry.get("item_id")), None)
-            if it_obj and it_obj.artifact_path and Path(it_obj.artifact_path).exists():
-                report_names.append(it_obj.display_name)
-                vspec = extract_visual_spec_from_pbit(it_obj.artifact_path, report_name=it_obj.display_name)
-                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None))
 
-        if batch.wave == 2:
-            genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path)
-            validated_mvs = [
-                i.target_object_id
-                for i in run.items
-                if i.asset_type == "semantic_model" and i.target_object_id
-            ]
-            if validated_mvs:
-                batch.generated_prompt = genie.generate_wave2_prompt(
-                    source_workspace=self._live_source_workspace(proj),
-                    volume_path=batch.volume_path,
-                    target_catalog=proj.target_catalog,
-                    target_schema=proj.target_schema,
-                    validated_metric_views=validated_mvs,
-                    report_names=report_names or [item.display_name],
-                    visual_briefs=visual_briefs,
-                    pdf_filenames=pdf_filenames,
-                    screenshot_paths=screenshot_paths,
-                )
-            else:
-                batch.generated_prompt = genie.generate_single_pass_prompt(
-                    source_workspace=self._live_source_workspace(proj),
-                    volume_path=batch.volume_path,
-                    target_catalog=proj.target_catalog,
-                    target_schema=proj.target_schema,
-                    dim_date_table=proj.dim_date_table,
-                    mappings=self.repo.get_mappings(proj.project_id),
-                    report_names=report_names or [item.display_name],
-                    visual_briefs=visual_briefs,
-                    pdf_filenames=pdf_filenames,
-                    screenshot_paths=screenshot_paths,
-                )
-
-        batch.artifact_files = updated_artifacts
-        self.repo.save_batch(batch)
+        self._refresh_batch_prompt_and_save(run, batch, proj, updated_artifacts, item.display_name)
         self.repo.append_audit(
             actor,
             "REPORT_PDF_ATTACHED",
@@ -3977,6 +4148,72 @@ class MigrationFactoryService:
             item_id,
             correlation_id,
             {"run_id": run_id, "pdf_filename": pdf_path.name, "bytes": len(pdf_bytes), "uploaded_to_uc": pdf_uploaded},
+        )
+        refreshed = self.repo.get_run(run_id)
+        assert refreshed is not None
+        return refreshed
+
+    def attach_screenshots_to_item(
+        self,
+        run_id: str,
+        item_id: str,
+        png_files: list[bytes],
+        actor: str,
+        correlation_id: str,
+    ) -> MigrationRunRecord:
+        """Attaches manually captured PNG page screenshot(s) to a staged report item and uploads them to UC Volume."""
+        valid_files = [b for b in png_files if b and b.startswith(b"\x89PNG\r\n\x1a\n")]
+        if not valid_files:
+            raise GovernanceError("INVALID_PNG", "Upload one or more valid PNG screenshot files.", 400)
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item or not item.artifact_path:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Staged report item '{item_id}' not found.", 404)
+        batch = next((b for b in run.batches if b.batch_id == item.batch_id), None)
+        if not batch:
+            raise GovernanceError("BATCH_NOT_FOUND", "Parent batch not found for item.", 404)
+
+        pbit_path = Path(item.artifact_path)
+        shots_dir = pbit_path.parent / "screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        for stale in shots_dir.glob(f"{pbit_path.stem}_page*.png"):
+            stale.unlink(missing_ok=True)
+
+        local_files: list[Path] = []
+        for idx, data in enumerate(valid_files[:10], start=1):
+            fpath = shots_dir / f"{pbit_path.stem}_page{idx:02d}.png"
+            fpath.write_bytes(data)
+            local_files.append(fpath)
+
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+        staged, uploaded_cnt, failed_uploads = self._upload_screenshot_files(local_files, dbx, batch.volume_path)
+        if staged:
+            dest = "uploaded to UC Volume" if uploaded_cnt else "staged locally"
+            shot_status = f"Attached manually ({len(staged)} PNG page(s) → {dest})"
+        else:
+            shot_status = f"Saved {len(local_files)} PNG page(s) locally, but UC Volume upload failed ({failed_uploads} file(s))"
+            staged = [str(p) for p in local_files]
+
+        updated_artifacts = []
+        for art in batch.artifact_files:
+            entry = dict(art)
+            if entry.get("item_id") == item_id:
+                entry["screenshot_paths"] = staged
+                entry["screenshot_status"] = shot_status
+            updated_artifacts.append(entry)
+
+        self._refresh_batch_prompt_and_save(run, batch, proj, updated_artifacts, item.display_name)
+        self.repo.append_audit(
+            actor,
+            "REPORT_SCREENSHOTS_ATTACHED",
+            "item",
+            item_id,
+            correlation_id,
+            {"run_id": run_id, "pages": len(local_files), "uploaded_to_uc": uploaded_cnt},
         )
         refreshed = self.repo.get_run(run_id)
         assert refreshed is not None

@@ -127,6 +127,7 @@ export const WizardView: React.FC<WizardProps> = ({
   const [deployingItemId, setDeployingItemId] = useState<string | null>(null);
   const [rollingBackItemId, setRollingBackItemId] = useState<string | null>(null);
   const [uploadingPdfItemId, setUploadingPdfItemId] = useState<string | null>(null);
+  const [uploadingPngItemId, setUploadingPngItemId] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ProjectReadiness | null>(null);
   const [checkingReadiness, setCheckingReadiness] = useState(false);
   const [runProgress, setRunProgress] = useState<RunProgress | null>(null);
@@ -768,11 +769,28 @@ export const WizardView: React.FC<WizardProps> = ({
       const updated = await api.attachItemPdf(run.run_id, itemId, file);
       setRun(updated);
       onRunUpdated(updated);
-      setNotice(`Attached visual PDF "${file.name}" — updated /importBI command and batch ZIP automatically.`);
+      setNotice(`Attached visual PDF "${file.name}" — rendered page PNGs, uploaded to UC Volume, and updated /importBI command.`);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'PDF attachment failed');
     } finally {
       setUploadingPdfItemId(null);
+    }
+  }
+
+  async function handleAttachScreenshots(itemId: string, files: File[]) {
+    if (!run || files.length === 0) return;
+    setUploadingPngItemId(itemId);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.attachItemScreenshots(run.run_id, itemId, files);
+      setRun(updated);
+      onRunUpdated(updated);
+      setNotice(`Attached ${files.length} PNG screenshot(s) — uploaded to UC Volume and updated /importBI command.`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'PNG screenshot attachment failed');
+    } finally {
+      setUploadingPngItemId(null);
     }
   }
 
@@ -1845,6 +1863,30 @@ export const WizardView: React.FC<WizardProps> = ({
                                 onClick={() => setReportFilter('excluded')}
                               >
                                 Excluded ({preflight.summary.retired_or_unused})
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                              <button
+                                type="button"
+                                className="sb-btn-secondary"
+                                style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                                disabled={selectableVisible.length === 0 || allVisibleChecked}
+                                onClick={() =>
+                                  setSelectedReportIds((prev) =>
+                                    Array.from(new Set([...prev, ...selectableVisible.map((r) => r.report_id)]))
+                                  )
+                                }
+                              >
+                                Select All ({selectableVisible.length})
+                              </button>
+                              <button
+                                type="button"
+                                className="sb-btn-secondary"
+                                style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                                disabled={selectedReportIds.length === 0}
+                                onClick={() => setSelectedReportIds([])}
+                              >
+                                Unselect All
                               </button>
                             </div>
                           </div>
@@ -2979,6 +3021,29 @@ export const WizardView: React.FC<WizardProps> = ({
                                           />
                                         </label>
                                       )}
+                                      <label
+                                        className="sb-btn-secondary"
+                                        style={{ height: 24, padding: '0 8px', fontSize: 11, cursor: 'pointer' }}
+                                        title="Upload one or more PNG page screenshots from Power BI Desktop/Service to UC Volume & Genie CLI"
+                                      >
+                                        <Upload size={11} />{' '}
+                                        {uploadingPngItemId === f.item_id
+                                          ? 'Uploading…'
+                                          : (f.screenshot_paths?.length ?? 0) > 0
+                                          ? 'Replace PNGs'
+                                          : 'Attach PNGs'}
+                                        <input
+                                          type="file"
+                                          accept="image/png"
+                                          multiple
+                                          style={{ display: 'none' }}
+                                          onChange={(e) => {
+                                            const files = Array.from(e.target.files || []);
+                                            if (files.length > 0) handleAttachScreenshots(f.item_id, files);
+                                            e.target.value = '';
+                                          }}
+                                        />
+                                      </label>
                                     </div>
                                     {f.color_palette && f.color_palette.length > 0 && (
                                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} title={`Extracted Power BI palette: ${f.color_palette.join(', ')}`}>

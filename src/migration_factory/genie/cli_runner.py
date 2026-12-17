@@ -56,6 +56,31 @@ def detect_genie_cli() -> dict[str, Any]:
     }
 
 
+def _detect_blocked_cli_output(logs: list[str]) -> str | None:
+    """Detects headless `genie exec` outputs that stopped on a blocking question without creating objects."""
+    # Ignore the runner's own header lines so prompt echoes/setup notes aren't misread
+    body_lines = [
+        ln.strip()
+        for ln in logs[-50:]
+        if ln.strip()
+        and not ln.startswith("[")
+        and not ln.startswith("Attaching ")
+        and not ln.startswith("Starting:")
+    ]
+    if not body_lines:
+        return None
+    tail_lower = "\n".join(body_lines).lower()
+    for marker in ("migration is blocked", "no resources were changed", "no resources were created", "no changes were made"):
+        if marker in tail_lower:
+            return f"Genie CLI halted without modifying resources ('{marker}')."
+    last_non_empty = body_lines[-1].lower()
+    if last_non_empty.endswith("?") and any(
+        q in tail_lower for q in ("should i ", "would you like me to", "wait for access", "please confirm")
+    ):
+        return "Genie CLI paused with a question instead of completing deployment."
+    return None
+
+
 class GenieCliRunner:
     """Thread-safe background job runner for `genie exec` across single or parallel bulk batches."""
 
@@ -162,11 +187,21 @@ class GenieCliRunner:
         )
         try:
             env = dict(os.environ)
-            extra_bins = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+            env.setdefault("PYTHONUTF8", "1")
+            env.setdefault("PYTHONIOENCODING", "utf-8")
+            extra_bins = [str(Path.home() / ".local" / "bin")]
+            if os.name == "nt":
+                extra_bins.extend([
+                    str(Path.home() / "AppData" / "Local" / "Programs" / "Genie" / "bin"),
+                    str(Path.home() / ".genie" / "packages" / "standalone" / "current" / "bin"),
+                ])
+            else:
+                extra_bins.extend(["/opt/homebrew/bin", "/usr/local/bin"])
             cur_path = env.get("PATH", "")
-            missing = [b for b in extra_bins if b not in cur_path.split(":")]
+            path_parts = cur_path.split(os.pathsep) if cur_path else []
+            missing = [b for b in extra_bins if b not in path_parts and _safe_exists(b)]
             if missing:
-                env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
+                env["PATH"] = os.pathsep.join(missing + path_parts)
             cmd = [
                 binary,
                 "exec",
@@ -185,6 +220,8 @@ class GenieCliRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=cwd,
                 env=env,
             )
@@ -196,11 +233,16 @@ class GenieCliRunner:
                 self._append_log(batch_id, line)
             rc = proc.wait(timeout=600)
             finished = datetime.now(timezone.utc).isoformat()
+            blocked_reason: str | None = None
             with self._lock:
                 if batch_id in self._jobs:
+                    if rc == 0:
+                        blocked_reason = _detect_blocked_cli_output(self._jobs[batch_id]["logs"])
                     self._jobs[batch_id]["exit_code"] = rc
-                    self._jobs[batch_id]["status"] = "succeeded" if rc == 0 else "failed"
+                    self._jobs[batch_id]["status"] = "failed" if (rc != 0 or blocked_reason) else "succeeded"
                     self._jobs[batch_id]["finished_at"] = finished
+            if blocked_reason:
+                self._append_log(batch_id, f"Flagged: {blocked_reason}")
             self._append_log(batch_id, f"Completed with exit code {rc}.")
         except Exception as exc:
             finished = datetime.now(timezone.utc).isoformat()

@@ -758,6 +758,31 @@ async def attach_item_pdf(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def attach_item_screenshots(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    ctype = (request.headers.get("content-type") or "").lower()
+    png_files: list[bytes] = []
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        uploads = list(form.getlist("files")) or list(form.getlist("file"))
+        for uploaded in uploads:
+            if uploaded is not None and hasattr(uploaded, "read"):
+                data = await uploaded.read()
+                if data:
+                    png_files.append(data)
+    else:
+        body = await request.body()
+        if body:
+            png_files.append(body)
+    try:
+        updated = service.attach_screenshots_to_item(run_id, item_id, png_files, _actor(request), rid)
+        return _json(updated.model_dump(mode="json"), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
 async def list_audit(request: Request) -> Response:
     rid = _req_id(request)
     limit = int(request.query_params.get("limit", "100"))
@@ -811,6 +836,7 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/artifact", download_artifact, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/pdf", download_item_pdf, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/attach-pdf", attach_item_pdf, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/attach-screenshots", attach_item_screenshots, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/validation-report", get_item_validation_report, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/visual-qa", submit_item_visual_qa, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/target-screenshot", download_target_screenshot, methods=["GET"]),
