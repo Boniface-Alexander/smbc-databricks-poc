@@ -1872,6 +1872,214 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
             note = MigrationFactoryService._annotate_pdf_coverage(pdf_p, spec, "Exported rendered PDF (10.0 KB)")
             self.assertIn("covers 1/2 content page(s)", note)
 
+    def test_export_report_screenshots_orders_by_page_names_and_falls_back_on_400(self) -> None:
+        from io import BytesIO
+        from unittest.mock import MagicMock, patch
+        from migration_factory.live.fabric_client import LiveFabricClient
+
+        client = LiveFabricClient({}, {})
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("ReportSectionB.png", b"PNG_B")
+            zf.writestr("ReportSectionA.png", b"PNG_A")
+        zip_bytes = buf.getvalue()
+
+        post_payloads: list[dict] = []
+
+        def _fake_post(url: str, headers: dict, json: dict, timeout: float) -> MagicMock:
+            post_payloads.append(json)
+            resp = MagicMock()
+            if len(post_payloads) == 1:
+                resp.status_code = 400
+                resp.text = "Invalid page"
+            else:
+                resp.status_code = 202
+                resp.json.return_value = {"id": "exp_1"}
+            return resp
+
+        poll_resp = MagicMock()
+        poll_resp.status_code = 200
+        poll_resp.json.return_value = {"status": "Succeeded"}
+        file_resp = MagicMock()
+        file_resp.status_code = 200
+        file_resp.content = zip_bytes
+
+        with (
+            patch.object(client, "_get_token", return_value="tok"),
+            patch("migration_factory.live.fabric_client.httpx.post", side_effect=_fake_post),
+            patch("migration_factory.live.fabric_client.httpx.get", side_effect=[poll_resp, file_resp]),
+            patch("migration_factory.live.fabric_client.time.sleep"),
+        ):
+            pages, status = client.export_report_screenshots(
+                "ws_1", "rep_1", page_names=["ReportSectionA", "ReportSectionB"]
+            )
+        self.assertEqual(post_payloads[0]["powerBIReportConfiguration"]["pages"], [{"pageName": "ReportSectionA"}, {"pageName": "ReportSectionB"}])
+        self.assertNotIn("powerBIReportConfiguration", post_payloads[1])
+        self.assertEqual(pages, [b"PNG_A", b"PNG_B"])
+        self.assertIn("Exported 2 page screenshot(s)", status)
+
+    def test_increased_png_upload_and_cli_attachment_limits(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from migration_factory.config import MAX_CLI_ATTACHED_IMAGES, MAX_SCREENSHOTS_PER_REPORT
+        from migration_factory.genie.cli_runner import GenieCliRunner
+
+        self.assertGreaterEqual(MAX_SCREENSHOTS_PER_REPORT, 20)
+        self.assertGreaterEqual(MAX_CLI_ATTACHED_IMAGES, 10)
+        with tempfile.TemporaryDirectory() as td:
+            imgs: list[str] = []
+            for idx in range(1, 8):
+                p = Path(td) / f"page_{idx:02d}.png"
+                p.write_bytes(b"\x89PNG\r\n\x1a\n")
+                imgs.append(str(p))
+            runner = GenieCliRunner(max_concurrent=1)
+            with (
+                patch("migration_factory.genie.cli_runner.detect_genie_cli", return_value={"installed": True, "binary_path": "/fake/genie"}),
+                patch.object(runner._pool, "submit") as mock_submit,
+            ):
+                job = runner.start_batch("r1", "bat_7", "prompt", image_paths=imgs)
+            self.assertEqual(len(job["attached_images"]), 7)
+            self.assertEqual(len(mock_submit.call_args.args[5]), 7)
+
+    def test_genie_overwrite_guard_not_filters_select_resolution_and_mv_naming(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from migration_factory.models import BatchRecord, MigrationItemRecord, MigrationProject, MigrationRunRecord, RunState
+        from migration_factory.packager.visual_spec import extract_visual_spec
+
+        # 1. visual_spec: Not filter (Month NOT IN Dec), selectN queryRef resolution, non-overlapping grid_x
+        report_json = {
+            "sections": [
+                {
+                    "displayName": "Bad Hires",
+                    "width": 960,
+                    "height": 720,
+                    "config": json.dumps({"visibility": 0, "pageBinding": {"type": "Default"}}),
+                    "filters": json.dumps([
+                        {
+                            "filter": {
+                                "From": [{"Name": "d", "Entity": "Date"}],
+                                "Where": [
+                                    {
+                                        "Condition": {
+                                            "Not": {
+                                                "Expression": {
+                                                    "In": {
+                                                        "Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "d"}}, "Property": "Month"}}],
+                                                        "Values": [[{"Literal": {"Value": "'Dec'"}}]],
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]),
+                    "visualContainers": [
+                        {
+                            "x": 20,
+                            "y": 200,
+                            "width": 520,
+                            "height": 220,
+                            "config": json.dumps({
+                                "singleVisual": {
+                                    "visualType": "columnChart",
+                                    "projections": {"Category": [{"queryRef": "select"}], "Y": [{"queryRef": "select1"}]},
+                                    "prototypeQuery": {
+                                        "From": [{"Name": "d", "Entity": "Date"}, {"Name": "e", "Entity": "Employee"}],
+                                        "Select": [
+                                            {"Name": "select", "Column": {"Expression": {"SourceRef": {"Source": "d"}}, "Property": "Month"}},
+                                            {"Name": "select1", "Measure": {"Expression": {"SourceRef": {"Source": "e"}}, "Property": "Bad Hires"}},
+                                        ],
+                                    },
+                                }
+                            }),
+                        },
+                        {
+                            "x": 500,
+                            "y": 200,
+                            "width": 440,
+                            "height": 220,
+                            "config": json.dumps({
+                                "singleVisual": {
+                                    "visualType": "pieChart",
+                                    "projections": {"Y": [{"queryRef": "Employee.Actives"}]},
+                                }
+                            }),
+                        },
+                    ],
+                }
+            ]
+        }
+        spec = extract_visual_spec(report_json, report_name="HR Sample")
+        pg = spec["pages"][0]
+        self.assertEqual(pg["page_filters"], ["Date[Month] NOT IN ('Dec')"])
+        self.assertEqual(pg["visuals"][0]["fields"], ["Category:Date.Month", "Y:Employee.Bad Hires"])
+        self.assertLessEqual(pg["visuals"][0]["grid_x"] + pg["visuals"][0]["grid_w"], pg["visuals"][1]["grid_x"])
+
+        # 2. Deterministic mv_<slug> in Single-Pass prompt
+        prompt = TwoWaveGenieEngine("/tmp/s").generate_single_pass_prompt(
+            "/Volumes/c/s/v", "cat", "sch", "cat.sch.date", [], ["Human Resources Sample PBIX"]
+        )
+        self.assertIn("`mv_human_resources_sample_pbix`", prompt)
+        self.assertIn("do NOT append run IDs", prompt)
+
+        # 3. deploy_item_to_databricks refuses to overwrite an already-live Genie dashboard
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            svc = MigrationFactoryService(FactorySettings(sqlite_path=str(td_path / "f.db"), staging_root=str(td_path / "st")))
+            proj = MigrationProject(
+                project_id="prj_guard",
+                name="Guard Test",
+                execution_mode=ExecutionMode.GENIE_TWO_WAVE,
+                source_mode=SourceMode.FABRIC_API,
+                selection_mode=SelectionMode.SINGLE,
+                target_catalog="databricks_poc",
+                target_schema="human_resources_sample",
+                created_by="tester",
+                created_at="2026-01-01T00:00:00Z",
+            )
+            svc.repo.create_project(proj)
+            pbit_p = td_path / "hr.pbit"
+            PurePythonPbitPackager().build_pbit({"model": {"tables": []}}, {"sections": []}, str(pbit_p))
+            item = MigrationItemRecord(
+                item_id="itm_g",
+                run_id="run_g",
+                batch_id="bat_g",
+                asset_type="report",
+                source_id="rep_g",
+                display_name="Human Resources Sample PBIX",
+                readiness_state=ReadinessState.READY,
+                artifact_path=str(pbit_p),
+                state="validated",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+            batch = BatchRecord(
+                batch_id="bat_g", run_id="run_g", wave=2, batch_no=1,
+                volume_path="/Volumes/c/s/v", generated_prompt="p", state="validated", item_ids=["itm_g"],
+            )
+            run = MigrationRunRecord(
+                run_id="run_g", project_id="prj_guard", manifest_id="man_g",
+                state=RunState.COMPLETED, current_wave=2, items=[item], batches=[batch],
+                created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+            )
+            svc.repo.save_run(run)
+            svc.repo.save_batch(batch)
+            svc.repo.save_item(item)
+
+            fake_dbx = MagicMock()
+            fake_dbx.list_tables.return_value = []
+            fake_dbx.list_lakeview_dashboards.return_value = [{"dashboard_id": "01f1_genie_live", "display_name": "Human Resources Sample PBIX"}]
+            fake_dbx.get_lakeview_dashboard.return_value = {"serialized_dashboard": '{"pages":[]}'}
+            with (
+                patch.object(svc, "_databricks_client", return_value=fake_dbx),
+                patch.object(svc, "_resolve_report_data_schema", return_value=("human_resources_sample", ["employee"], {"employee": ["COL_DATE"]}, "")),
+                patch.object(svc, "_compile_and_deploy_metric_view", return_value=(None, False, "skip", None)),
+            ):
+                with self.assertRaises(GovernanceError) as ctx:
+                    svc.deploy_item_to_databricks("run_g", "itm_g", "tester", "corr_g")
+            self.assertEqual(ctx.exception.code, "GENIE_DASHBOARD_ALREADY_LIVE")
+            fake_dbx.restore_lakeview_dashboard.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

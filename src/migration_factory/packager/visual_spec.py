@@ -95,6 +95,55 @@ def _extract_hex_colors(obj: Any) -> list[str]:
     return out
 
 
+def _format_filter_condition(cond: dict[str, Any], f_from: dict[str, str], cmp_ops: dict[int, str], negated: bool = False) -> list[str]:
+    """Formats a Power BI filter condition node including In, Comparison, Not, And, Or."""
+    if not isinstance(cond, dict):
+        return []
+    if "Not" in cond:
+        inner = (cond.get("Not") or {}).get("Expression") or {}
+        return _format_filter_condition(inner, f_from, cmp_ops, negated=not negated)
+    if "And" in cond or "Or" in cond:
+        op_node = cond.get("And") or cond.get("Or") or {}
+        return (
+            _format_filter_condition(op_node.get("Left") or {}, f_from, cmp_ops, negated=negated)
+            + _format_filter_condition(op_node.get("Right") or {}, f_from, cmp_ops, negated=negated)
+        )
+    if "In" in cond:
+        in_n = cond["In"]
+        exprs = in_n.get("Expressions") or []
+        vals = in_n.get("Values") or []
+        if not exprs or not vals:
+            return []
+        col_n = (exprs[0] or {}).get("Column") or {}
+        src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+        ent = f_from.get(src, src)
+        prop = str(col_n.get("Property") or "")
+        rendered_vals = [
+            str((vrow[0] or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
+            for vrow in vals[:6]
+            if isinstance(vrow, list) and vrow
+        ]
+        if ent and prop and rendered_vals:
+            suffix = ", …" if len(vals) > 6 else ""
+            op_kw = "NOT IN" if negated else "IN"
+            return [f"{ent}[{prop}] {op_kw} ({', '.join(rendered_vals)}{suffix})"]
+    if "Comparison" in cond:
+        cmp_n = cond["Comparison"]
+        ck = int(cmp_n.get("ComparisonKind", -1))
+        op = cmp_ops.get(ck)
+        if negated and op:
+            inv_ops = {"=": "!=", ">": "<=", ">=": "<", "<": ">=", "<=": ">"}
+            op = inv_ops.get(op, f"NOT {op}")
+        col_n = (cmp_n.get("Left") or {}).get("Column") or {}
+        src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
+        ent = f_from.get(src, src)
+        prop = str(col_n.get("Property") or "")
+        lit = str((cmp_n.get("Right") or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
+        if ent and prop and op and lit:
+            return [f"{ent}[{prop}] {op} {lit}"]
+    return []
+
+
 def _parse_pbi_filters(raw_filters: Any) -> list[str]:
     """Parses Power BI report/page/visual filters JSON into concise human-readable predicates."""
     if not raw_filters:
@@ -114,35 +163,7 @@ def _parse_pbi_filters(raw_filters: Any) -> list[str]:
         fnode = f.get("filter") or {}
         f_from = {str(x.get("Name")): str(x.get("Entity")) for x in (fnode.get("From") or []) if x.get("Name") and x.get("Entity")}
         for w in fnode.get("Where") or []:
-            cond = (w or {}).get("Condition") or {}
-            if "In" in cond:
-                in_n = cond["In"]
-                exprs = in_n.get("Expressions") or []
-                vals = in_n.get("Values") or []
-                if not exprs or not vals:
-                    continue
-                col_n = (exprs[0] or {}).get("Column") or {}
-                src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
-                ent = f_from.get(src, src)
-                prop = str(col_n.get("Property") or "")
-                rendered_vals = [
-                    str((vrow[0] or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
-                    for vrow in vals[:6]
-                    if isinstance(vrow, list) and vrow
-                ]
-                if ent and prop and rendered_vals:
-                    suffix = ", …" if len(vals) > 6 else ""
-                    out.append(f"{ent}[{prop}] IN ({', '.join(rendered_vals)}{suffix})")
-            elif "Comparison" in cond:
-                cmp = cond["Comparison"]
-                op = cmp_ops.get(int(cmp.get("ComparisonKind", -1)))
-                col_n = (cmp.get("Left") or {}).get("Column") or {}
-                src = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
-                ent = f_from.get(src, src)
-                prop = str(col_n.get("Property") or "")
-                lit = str((cmp.get("Right") or {}).get("Literal", {}).get("Value", "")).rstrip("LDM")
-                if ent and prop and op and lit:
-                    out.append(f"{ent}[{prop}] {op} {lit}")
+            out.extend(_format_filter_condition((w or {}).get("Condition") or {}, f_from, cmp_ops))
     return list(dict.fromkeys(out))
 
 
@@ -176,11 +197,19 @@ def _normalize_row_grid_widths(visuals: list[dict[str, Any]]) -> None:
         if not placed:
             rows.append([v])
     for row in rows:
+        shrunk = False
         while sum(v["grid_w"] for v in row) > 6:
             widest = max(row, key=lambda v: v["grid_w"])
             if widest["grid_w"] <= 1:
                 break
             widest["grid_w"] -= 1
+            shrunk = True
+        has_overlap = any(row[i]["grid_x"] + row[i]["grid_w"] > row[i + 1]["grid_x"] for i in range(len(row) - 1))
+        if shrunk or (len(row) > 1 and sum(v["grid_w"] for v in row) <= 6 and has_overlap):
+            cursor = 0
+            for v in row:
+                v["grid_x"] = min(cursor, 6 - v["grid_w"])
+                cursor += v["grid_w"]
 
 
 def extract_visual_spec(
@@ -378,14 +407,19 @@ def extract_visual_spec(
             src_map = {str(f.get("Name")): str(f.get("Entity")) for f in (pq.get("From") or []) if f.get("Name") and f.get("Entity")}
             bound_cols: set[tuple[str, str]] = set()
             bound_select_names: set[str] = set()
+            select_name_map: dict[str, str] = {}
             for sel in pq.get("Select") or []:
-                if sel.get("Name"):
-                    bound_select_names.add(str(sel["Name"]))
-                col_n = sel.get("Column") or {}
+                sel_name = str(sel.get("Name") or "")
+                if sel_name:
+                    bound_select_names.add(sel_name)
+                col_n = sel.get("Column") or sel.get("Measure") or ((sel.get("Aggregation") or {}).get("Expression") or {}).get("Column") or {}
                 src_a = (((col_n.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
                 prop_n = str(col_n.get("Property") or "")
                 if src_a in src_map and prop_n:
-                    bound_cols.add((src_map[src_a], prop_n))
+                    if sel.get("Column"):
+                        bound_cols.add((src_map[src_a], prop_n))
+                    if sel_name:
+                        select_name_map[sel_name] = f"{src_map[src_a]}.{prop_n}"
 
             active_dp_entries: list[Any] = []
             for dp_entry in ((sv.get("objects") or {}).get("dataPoint") or []):
@@ -444,6 +478,8 @@ def extract_visual_spec(
                 for it in items:
                     qref = str((it or {}).get("queryRef") or "")
                     if qref:
+                        if qref in select_name_map and ("." not in qref or qref.startswith("select")):
+                            qref = select_name_map[qref]
                         proj_fields.append(f"{role}:{qref}")
 
             vx = round(float(vc.get("x") or 0), 1)
@@ -486,6 +522,7 @@ def extract_visual_spec(
         _normalize_row_grid_widths(page_visuals)
         pages_out.append(
             {
+                "section_name": str(sec.get("name") or ""),
                 "page_name": page_name,
                 "navigated_hidden": is_hidden_tab,
                 "width": page_w,

@@ -3253,22 +3253,32 @@ export const WizardView: React.FC<WizardProps> = ({
                       const hasPdf = run.batches.some((b) =>
                         b.artifact_files.some((af) => af.item_id === item.item_id && Boolean(af.pdf_filename))
                       );
+                      const isGenieLive = activeProject?.execution_mode !== 'direct_automated' && Boolean(liveUrl);
                       return (
                         <tr key={item.item_id}>
                           <td style={{ fontWeight: 600 }}>{item.display_name}</td>
                           <td><span className={`sb-badge ${item.state}`}>{item.state}</span></td>
                           <td className="sb-mono" style={{ fontSize: 11.5 }}>{liveId || 'Not yet in Databricks'}</td>
                           <td>
-                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                              <button
-                                className="sb-btn-primary"
-                                style={{ height: 30, fontSize: 12, padding: '0 12px' }}
-                                disabled={deployingItemId === item.item_id}
-                                onClick={() => handleDeployItem(item.item_id)}
-                              >
-                                <Rocket size={13} />
-                                {deployingItemId === item.item_id ? 'Deploying...' : 'Deploy to Databricks'}
-                              </button>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                              {isGenieLive ? (
+                                <span
+                                  className="sb-badge pass"
+                                  title="Already built and published by Genie Code; Direct Deploy is disabled to avoid overwriting it."
+                                >
+                                  Deployed via Genie Code ✓
+                                </span>
+                              ) : (
+                                <button
+                                  className="sb-btn-primary"
+                                  style={{ height: 30, fontSize: 12, padding: '0 12px' }}
+                                  disabled={deployingItemId === item.item_id}
+                                  onClick={() => handleDeployItem(item.item_id)}
+                                >
+                                  <Rocket size={13} />
+                                  {deployingItemId === item.item_id ? 'Deploying...' : 'Deploy to Databricks'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="sb-btn-secondary"

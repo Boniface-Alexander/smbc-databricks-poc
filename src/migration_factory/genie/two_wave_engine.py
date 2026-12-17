@@ -46,8 +46,9 @@ def extra_rules(
         f"Autonomous headless execution: Complete the full migration end-to-end without pausing to ask confirmation questions "
         f"or stopping with no resources created. Inspect the staged migration files (`.pbit`/`.tmdl.zip`, `*_visual_spec.json`, "
         f"`.pdf`, `screenshots/`) rather than unrelated local repository code. Always create or update target assets inside "
-        f"{target_fqn} using 3-part UC names, validate all SQL queries on the SQL warehouse, and document any fallback "
-        f"substitutions or unsupported Power BI visuals/what-if parameters in your final summary."
+        f"{target_fqn} using 3-part UC names, batch SQL warehouse validations in one script instead of per-widget CLI calls, "
+        f"avoid mid-run `pip install`, pass `--profile` on CLI calls, and document any fallback substitutions or unsupported "
+        f"Power BI visuals/what-if parameters in your final summary."
     )
     return "".join(f"\n{first_rule_no + offset}. {text}" for offset, text in enumerate(texts))
 
@@ -103,6 +104,7 @@ class TwoWaveGenieEngine:
             else "3. Match exact chart types, page layout, and Power BI hex colors specified in `*_visual_spec.json` and above.\n"
         )
         reports_csv = ", ".join(report_names)
+        mv_hints = ", ".join(f"`mv_{slugify(rn)}`" for rn in report_names[:5]) or "`mv_<slug>`"
         return (
             f"/importBI @{volume_path}/\n\n"
             f"Single-Pass BI Migration — {len(report_names)} Report(s): {reports_csv}\n"
@@ -110,8 +112,8 @@ class TwoWaveGenieEngine:
             f"Table mappings:\n{mapping_lines or '  - (Use exact table names in target catalog)'}\n"
             f"{visual_section}"
             f"Rules:\n"
-            f"1. Create governed Unity Catalog Metric View(s) (`mv_<slug>`) inside `{target_catalog}.{target_schema}` joining all related semantic-model dimension tables from `DataModelSchema` (not only Page 1 tables), and {date_dim_instruction(dim_date_table, target_catalog, target_schema)}\n"
-            f"2. Build each AI/BI Dashboard matching its `.pbit` report name using 3-part UC names (`{target_catalog}.{target_schema}.<table>`), creating Lakeview canvas tabs for all visible pages AND all button-navigated `Default` content pages listed in `*_visual_spec.json`, preserving slicers, filters, chronological month/date sorting, exact filtered DAX/percentage formatting, data labels, and 6-column Lakeview proportions.\n"
+            f"1. Create/replace governed Unity Catalog Metric View(s) using exact deterministic name(s) {mv_hints} inside `{target_catalog}.{target_schema}` (do NOT append run IDs or timestamps), joining all related semantic-model dimension tables from `DataModelSchema` (not only Page 1 tables), and {date_dim_instruction(dim_date_table, target_catalog, target_schema)}\n"
+            f"2. Build each AI/BI Dashboard matching its `.pbit` report name using 3-part UC names (`{target_catalog}.{target_schema}.<table>`), creating Lakeview canvas tabs for all visible pages AND all button-navigated `Default` content pages listed in `*_visual_spec.json`, preserving slicers, filters, chronological month/date sorting, exact filtered DAX/percentage formatting, 6-column Lakeview proportions, and data labels ONLY where enabled in the Power BI source/PDF.\n"
             f"{pdf_rule}"
             f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors` and match the canvas/card background colors.\n"
             f"5. Skip hidden Power BI tooltip pages, and document any unsupported drillthrough/AI visuals or what-if parameter gaps."
@@ -187,7 +189,7 @@ class TwoWaveGenieEngine:
             f"{pdf_rule}"
             f"4. Apply exact Power BI series hex colors to `uiSettings.theme.visualizationColors` AND match the canvas/card background (`canvasBackgroundColor`, `widgetBackgroundColor`) from the reference screenshot/PDF and `*_visual_spec.json` — do NOT leave Databricks default blue/light theme when Power BI uses a custom palette or dark canvas.\n"
             f"5. Chronological date/month sorting: NEVER sort Month/Quarter/Weekday axes alphabetically (e.g. Apr, Aug, Dec). Always order chronologically by `MonthNumber` / `MONTH(date)` / date key.\n"
-            f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and enable data labels on bar/column charts.\n"
+            f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and preserve data labels only where enabled in the Power BI source/PDF.\n"
             f"7. Preserve 6-column Lakeview grid proportions (`w=2/6` beside `w=4/6` as indicated above) so side-by-side charts and matrix/pivot tables stay on the same row instead of stretching full width, and keep donut/pie legends untruncated.\n"
             f"8. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
             f"{extra_rules(9, source_workspace, screenshot_paths, target_catalog, target_schema)}"

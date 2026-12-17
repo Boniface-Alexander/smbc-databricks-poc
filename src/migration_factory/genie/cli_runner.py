@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from migration_factory.config import MAX_CLI_ATTACHED_IMAGES
+
 
 def _safe_exists(path: str | None) -> bool:
     if not path:
@@ -122,7 +124,7 @@ class GenieCliRunner:
         for p in image_paths or []:
             if p and _safe_exists(p) and p not in valid_imgs:
                 valid_imgs.append(p)
-            if len(valid_imgs) >= 4:
+            if len(valid_imgs) >= MAX_CLI_ATTACHED_IMAGES:
                 break
 
         now = datetime.now(timezone.utc).isoformat()

@@ -8,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Genie Code /importBI accepts between 2 and 100 files in one bulk run.
 GENIE_BULK_MAX_FILES = 100
+# Max PNG pages staged from PDF fallback or manual PNG upload per report, and passed via `genie exec -i`
+MAX_SCREENSHOTS_PER_REPORT = 20
+MAX_CLI_ATTACHED_IMAGES = 10
 
 
 class FactorySettings(BaseSettings):

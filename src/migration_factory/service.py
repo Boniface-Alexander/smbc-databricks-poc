@@ -21,7 +21,12 @@ def _is_lakeview_id(val: str | None) -> bool:
     return bool(val and _LAKEVIEW_ID_RE.match(val.strip()))
 
 from migration_factory.agent.orchestrator import AgentMigratorIQ
-from migration_factory.config import GENIE_BULK_MAX_FILES, FactorySettings
+from migration_factory.config import (
+    GENIE_BULK_MAX_FILES,
+    MAX_CLI_ATTACHED_IMAGES,
+    MAX_SCREENSHOTS_PER_REPORT,
+    FactorySettings,
+)
 from migration_factory.extractors.fabric_extractors import FabricGitExtractor
 from migration_factory.genie.cli_runner import GenieCliRunner, detect_genie_cli
 from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine, slugify
@@ -67,6 +72,7 @@ from migration_factory.packager.metric_view_builder import MetricViewSpec, build
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager, sha256_file
 from migration_factory.packager.release_bundle import build_release_bundle_yaml
 from migration_factory.packager.visual_spec import (
+    extract_visual_spec,
     extract_visual_spec_from_pbit,
     format_visual_spec_for_prompt,
     render_pdf_to_pngs,
@@ -1506,9 +1512,10 @@ class MigrationFactoryService:
         dbx: LiveDatabricksClient | None,
         display_vol: str,
         pdf_path: Path | None = None,
+        page_names: list[str] | None = None,
     ) -> tuple[list[str], str]:
         try:
-            pages, status = client.export_report_screenshots(workspace_id, report_id)
+            pages, status = client.export_report_screenshots(workspace_id, report_id, page_names=page_names)
         except Exception as exc:
             pages, status = [], f"PNG export failed: {str(exc)[:160]}"
 
@@ -1527,7 +1534,9 @@ class MigrationFactoryService:
 
         # Fallback: when Fabric PNG export fails/is disabled but a PDF exists, render PNG pages and upload them
         if pdf_path and pdf_path.exists() and pdf_path.stat().st_size > 0:
-            rendered = [Path(p) for p in render_pdf_to_pngs(pdf_path, out_dir=shots_dir, max_pages=10)]
+            rendered = [
+                Path(p) for p in render_pdf_to_pngs(pdf_path, out_dir=shots_dir, max_pages=MAX_SCREENSHOTS_PER_REPORT)
+            ]
             if rendered:
                 staged, uploaded_cnt, failed = MigrationFactoryService._upload_screenshot_files(rendered, dbx, display_vol)
                 reason = status.split(":", 1)[0].strip() if status else "Power BI PNG export unavailable"
@@ -1865,7 +1874,8 @@ class MigrationFactoryService:
         """
         now = datetime.now(timezone.utc)
         mappings = self.repo.get_mappings(proj.project_id)
-        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+        eff_dim_date = self._resolve_effective_dim_date(dbx, proj)
+        sanitizer = CleanDataSanitizer(dim_date_table=eff_dim_date)
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
         genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
 
@@ -2046,9 +2056,6 @@ class MigrationFactoryService:
                     slug = slugify(rmeta["name"])
                     try:
                         m_bundle, l_bundle = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
-                        with pdf_semaphore:
-                            pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
-
                         san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
                         if san.clean_report_json is None:
                             with progress_counter_lock:
@@ -2081,6 +2088,14 @@ class MigrationFactoryService:
                         vspec_path = local_dir / vspec_filename
                         vspec_path.write_text(json.dumps(vspec, indent=2), encoding="utf-8")
 
+                        target_page_names = [
+                            str(pg["section_name"]) for pg in (vspec.get("pages") or []) if pg.get("section_name")
+                        ] or None
+                        with pdf_semaphore:
+                            pdf_bytes, pdf_status = client.export_report_pdf(
+                                proj.source_workspace_id, rid, page_names=target_page_names
+                            )
+
                         pdf_filename = ""
                         pdf_byte_size = 0
                         pdf_uploaded_uc = False
@@ -2094,7 +2109,15 @@ class MigrationFactoryService:
 
                         with pdf_semaphore:
                             screenshot_paths, screenshot_status = self._stage_screenshots(
-                                client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_path=pdf_file_path
+                                client,
+                                proj.source_workspace_id,
+                                rid,
+                                slug,
+                                local_dir,
+                                dbx,
+                                display_vol,
+                                pdf_path=pdf_file_path,
+                                page_names=target_page_names,
                             )
 
                         uploaded_uc = False
@@ -2565,7 +2588,8 @@ class MigrationFactoryService:
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
         genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
         local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=1)
-        sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+        eff_dim_date = self._resolve_effective_dim_date(dbx, proj)
+        sanitizer = CleanDataSanitizer(dim_date_table=eff_dim_date)
 
         _, client, _ = self._source_client(proj)
         reps_meta = {r["report_id"]: r for r in client.list_reports(proj.source_workspace_id)}
@@ -2950,7 +2974,8 @@ class MigrationFactoryService:
             wave2_item_ids: list[str] = []
             wave2_artifacts: list[dict[str, Any]] = []
             report_names: list[str] = []
-            sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
+            eff_dim_date = self._resolve_effective_dim_date(dbx, proj)
+            sanitizer = CleanDataSanitizer(dim_date_table=eff_dim_date)
 
             kind, client, _ = self._source_client(proj)
             reps_meta = {r["report_id"]: r for r in client.list_reports(proj.source_workspace_id)}
@@ -2961,7 +2986,15 @@ class MigrationFactoryService:
                 mid = rmeta.get("model_id") or (manifest.model_ids[0] if manifest.model_ids else "")
                 m_name = models_meta.get(mid, mid)
                 m_bundle, l_bundle = self._fetch_live_model_and_layout(proj, mid, m_name, rid, rmeta["name"])
-                pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
+                pre_spec = extract_visual_spec(
+                    l_bundle.report_json or {}, l_bundle.static_resources, report_name=rmeta["name"]
+                )
+                target_page_names = [
+                    str(pg["section_name"]) for pg in (pre_spec.get("pages") or []) if pg.get("section_name")
+                ] or None
+                pdf_bytes, pdf_status = client.export_report_pdf(
+                    proj.source_workspace_id, rid, page_names=target_page_names
+                )
                 return {
                     "rid": rid,
                     "rmeta": rmeta,
@@ -2969,6 +3002,7 @@ class MigrationFactoryService:
                     "l_bundle": l_bundle,
                     "pdf_bytes": pdf_bytes,
                     "pdf_status": pdf_status,
+                    "page_names": target_page_names,
                 }
 
             if len(manifest.report_ids) > 1:
@@ -3037,8 +3071,19 @@ class MigrationFactoryService:
                     pdf_status = self._annotate_pdf_coverage(pdf_file_path, vspec, pdf_status)
 
                 visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None))
+                target_page_names = [
+                    str(pg["section_name"]) for pg in (vspec.get("pages") or []) if pg.get("section_name")
+                ] or fr.get("page_names")
                 report_screenshots, screenshot_status = self._stage_screenshots(
-                    client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_path=pdf_file_path
+                    client,
+                    proj.source_workspace_id,
+                    rid,
+                    slug,
+                    local_dir,
+                    dbx,
+                    display_vol,
+                    pdf_path=pdf_file_path,
+                    page_names=target_page_names,
                 )
                 screenshot_paths.extend(report_screenshots)
 
@@ -3287,16 +3332,21 @@ class MigrationFactoryService:
         return imgs
 
     def _collect_batch_image_paths(self, run: MigrationRunRecord, batch: BatchRecord) -> list[str]:
-        """Collects up to 4 source visual reference PNGs across the reports in a Wave 2 batch."""
+        """Collects up to `MAX_CLI_ATTACHED_IMAGES` source visual reference PNGs across the reports in a Wave 2 batch."""
         imgs: list[str] = []
+        per_item_cap = (
+            MAX_CLI_ATTACHED_IMAGES
+            if len(batch.artifact_files) <= 1
+            else max(2, MAX_CLI_ATTACHED_IMAGES // len(batch.artifact_files))
+        )
         for af in batch.artifact_files:
             iid = str(af.get("item_id") or "")
             if not iid:
                 continue
-            for p in self._collect_item_image_paths(run, iid, include_target=False, max_source_images=2):
+            for p in self._collect_item_image_paths(run, iid, include_target=False, max_source_images=per_item_cap):
                 if p not in imgs:
                     imgs.append(p)
-                if len(imgs) >= 4:
+                if len(imgs) >= MAX_CLI_ATTACHED_IMAGES:
                     return imgs
         return imgs
 
@@ -4107,7 +4157,10 @@ class MigrationFactoryService:
             tmp_shots_dir = pbit_path.parent / "_tmp_pdf_shots"
             for f in tmp_shots_dir.glob("*") if tmp_shots_dir.exists() else []:
                 f.unlink(missing_ok=True)
-            tmp_rendered = [Path(p) for p in render_pdf_to_pngs(pdf_path, out_dir=tmp_shots_dir, max_pages=10)]
+            tmp_rendered = [
+                Path(p)
+                for p in render_pdf_to_pngs(pdf_path, out_dir=tmp_shots_dir, max_pages=MAX_SCREENSHOTS_PER_REPORT)
+            ]
             if tmp_rendered:
                 shots_dir.mkdir(parents=True, exist_ok=True)
                 for stale in shots_dir.glob(f"{pbit_path.stem}_page*.png"):
@@ -4182,7 +4235,7 @@ class MigrationFactoryService:
             stale.unlink(missing_ok=True)
 
         local_files: list[Path] = []
-        for idx, data in enumerate(valid_files[:10], start=1):
+        for idx, data in enumerate(valid_files[:MAX_SCREENSHOTS_PER_REPORT], start=1):
             fpath = shots_dir / f"{pbit_path.stem}_page{idx:02d}.png"
             fpath.write_bytes(data)
             local_files.append(fpath)
@@ -4286,6 +4339,14 @@ class MigrationFactoryService:
                         existing_id = str(d["dashboard_id"])
                         previous_json = str(cand["serialized_dashboard"])
                     break
+
+        if proj.execution_mode == ExecutionMode.GENIE_TWO_WAVE and existing_id and previous_json:
+            raise GovernanceError(
+                "GENIE_DASHBOARD_ALREADY_LIVE",
+                f"'{item.display_name}' is already deployed by Genie Code ({existing_id}). "
+                "Use Open in Databricks or Rollback instead — Direct Automated deploy will not overwrite a live Genie dashboard.",
+                409,
+            )
 
         try:
             if existing_id and previous_json:

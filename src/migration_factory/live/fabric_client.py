@@ -551,24 +551,29 @@ class LiveFabricClient:
         workspace_id: str,
         report_id: str,
         timeout_s: float = 75.0,
+        page_names: list[str] | None = None,
     ) -> tuple[bytes | None, str]:
-        return self._export_report_file(workspace_id, report_id, "PDF", timeout_s)
+        return self._export_report_file(workspace_id, report_id, "PDF", timeout_s, page_names=page_names)
 
     def export_report_screenshots(
         self,
         workspace_id: str,
         report_id: str,
         timeout_s: float = 75.0,
+        page_names: list[str] | None = None,
     ) -> tuple[list[bytes], str]:
         """One PNG per report page. Power BI returns a single .png for one page and a .zip of them for several."""
-        content, status = self._export_report_file(workspace_id, report_id, "PNG", timeout_s)
+        content, status = self._export_report_file(workspace_id, report_id, "PNG", timeout_s, page_names=page_names)
         if not content:
             return [], status
         if not content.startswith(b"PK"):
             return [content], "Exported 1 page screenshot"
         try:
+            order_map = {n: i for i, n in enumerate(page_names or [])}
             with zipfile.ZipFile(BytesIO(content), "r") as zf:
-                pages = [zf.read(n) for n in sorted(zf.namelist()) if n.lower().endswith(".png")]
+                png_names = [n for n in zf.namelist() if n.lower().endswith(".png")]
+                png_names.sort(key=lambda n: (0, order_map[Path(n).stem]) if Path(n).stem in order_map else (1, n))
+                pages = [zf.read(n) for n in png_names]
         except zipfile.BadZipFile:
             return [], "PNG export returned an unreadable archive."
         return pages, f"Exported {len(pages)} page screenshot(s)"
@@ -579,6 +584,7 @@ class LiveFabricClient:
         report_id: str,
         export_format: str,
         timeout_s: float,
+        page_names: list[str] | None = None,
     ) -> tuple[bytes | None, str]:
         """
         Exports a rendered visual reference of a Power BI report via the Power BI REST ExportTo API.
@@ -593,14 +599,22 @@ class LiveFabricClient:
 
         headers = {"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"}
         base_url = f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}"
+        clean_pages = [p for p in (page_names or []) if p]
+        payload: dict[str, Any] = {"format": export_format}
+        if clean_pages:
+            payload["powerBIReportConfiguration"] = {"pages": [{"pageName": p} for p in clean_pages]}
         resp: httpx.Response | None = None
         for attempt in range(4):
             try:
-                resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
+                resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json=payload, timeout=30.0)
                 # Personal workspace ("My workspace") requires /myorg/reports/{id}/ExportTo without /groups/{ws_id}
                 if resp.status_code == 401 and "GroupNotAccessible" in resp.text:
                     base_url = f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}"
-                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
+                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json=payload, timeout=30.0)
+                # Fall back to default visible-pages export if a report rejects explicit pageNames
+                if resp.status_code == 400 and "powerBIReportConfiguration" in payload:
+                    payload = {"format": export_format}
+                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json=payload, timeout=30.0)
                 if resp.status_code == 429 and attempt < 3:
                     retry_after = float(resp.headers.get("Retry-After") or (2 ** (attempt + 1)))
                     time.sleep(min(retry_after, 15.0))
@@ -843,7 +857,9 @@ class LocalFabricGitClient:
             out.append({"report_id": d.stem, "name": d.stem, "model_id": model_id, "report_type": "PowerBIReport"})
         return out
 
-    def export_report_pdf(self, workspace_id: str, report_id: str, timeout_s: float = 10.0) -> tuple[bytes | None, str]:
+    def export_report_pdf(
+        self, workspace_id: str, report_id: str, timeout_s: float = 10.0, page_names: list[str] | None = None
+    ) -> tuple[bytes | None, str]:
         ws_dir = self._ws_dir(workspace_id)
         for cand in [ws_dir / f"{report_id}.pdf", ws_dir / f"{report_id}.Report" / f"{report_id}.pdf"]:
             if cand.exists():
@@ -851,7 +867,9 @@ class LocalFabricGitClient:
                 return data, f"Loaded sibling PDF from Git mirror ({len(data) / 1024:.1f} KB)"
         return None, "Local Git mirror has no sibling PDF (visual & color spec extracted from .pbit automatically)."
 
-    def export_report_screenshots(self, workspace_id: str, report_id: str, timeout_s: float = 10.0) -> tuple[list[bytes], str]:
+    def export_report_screenshots(
+        self, workspace_id: str, report_id: str, timeout_s: float = 10.0, page_names: list[str] | None = None
+    ) -> tuple[list[bytes], str]:
         ws_dir = self._ws_dir(workspace_id)
         found = sorted({*ws_dir.glob(f"{report_id}*.png"), *(ws_dir / f"{report_id}.Report").glob("*.png")})
         if not found:
