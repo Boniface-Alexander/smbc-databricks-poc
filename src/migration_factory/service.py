@@ -3175,21 +3175,33 @@ class MigrationFactoryService:
         item_id: str,
         *,
         include_target: bool = False,
-        max_source_images: int = 2,
+        max_source_images: int = 4,
     ) -> list[str]:
-        """Collects local PNG visual references for a report item (converting attached PDF pages if needed)."""
+        """Collects local PNG visual references for a report item (exported Fabric PNGs first, then PDF render fallback)."""
         imgs: list[str] = []
         item = next((i for i in run.items if i.item_id == item_id), None)
-        for b in run.batches:
-            for af in b.artifact_files:
-                if af.get("item_id") != item_id:
-                    continue
-                for sp in af.get("screenshot_paths") or []:
-                    if sp and Path(sp).exists() and sp not in imgs:
-                        imgs.append(sp)
+        # 1. Directly read locally saved Fabric PNG screenshots in <staging_dir>/screenshots/<slug>_page*.png
+        if item and item.artifact_path:
+            shots_dir = Path(item.artifact_path).parent / "screenshots"
+            stem = Path(item.artifact_path).stem
+            if shots_dir.exists():
+                for shot in sorted(shots_dir.glob(f"{stem}_page*.png")):
+                    if shot.is_file() and shot.stat().st_size > 0 and str(shot) not in imgs:
+                        imgs.append(str(shot))
                     if len(imgs) >= max_source_images:
                         break
-        # If no pre-extracted PNG screenshots exist, render pages from attached PDF reference
+        # 2. Also check any local paths listed in artifact_files
+        if len(imgs) < max_source_images:
+            for b in run.batches:
+                for af in b.artifact_files:
+                    if af.get("item_id") != item_id:
+                        continue
+                    for sp in af.get("screenshot_paths") or []:
+                        if sp and Path(sp).exists() and sp not in imgs:
+                            imgs.append(sp)
+                        if len(imgs) >= max_source_images:
+                            break
+        # 3. If no pre-extracted PNG screenshots exist, render pages from attached PDF reference
         if not imgs and item and item.artifact_path:
             pdf_p = Path(item.artifact_path).with_suffix(".pdf")
             if pdf_p.exists():
@@ -3206,16 +3218,92 @@ class MigrationFactoryService:
     def _collect_batch_image_paths(self, run: MigrationRunRecord, batch: BatchRecord) -> list[str]:
         """Collects up to 4 source visual reference PNGs across the reports in a Wave 2 batch."""
         imgs: list[str] = []
+        per_report = 4 if len(batch.artifact_files) <= 1 else 2
         for af in batch.artifact_files:
             iid = str(af.get("item_id") or "")
             if not iid:
                 continue
-            for p in self._collect_item_image_paths(run, iid, include_target=False, max_source_images=2):
+            for p in self._collect_item_image_paths(run, iid, include_target=False, max_source_images=per_report):
                 if p not in imgs:
                     imgs.append(p)
                 if len(imgs) >= 4:
                     return imgs
         return imgs
+
+    def _build_genie_post_verify(
+        self,
+        run: MigrationRunRecord,
+        batch: BatchRecord,
+    ) -> Any:
+        """Returns a lightweight post-run SQL check (`DESCRIBE QUERY`) callback for a Wave 2 Genie CLI batch."""
+        if batch.wave != 2:
+            return None
+        proj = self.repo.get_project(run.project_id)
+        if not proj:
+            return None
+        batch_items = [i for i in run.items if i.item_id in set(batch.item_ids) and i.asset_type == "report"]
+        if not batch_items:
+            return None
+
+        def _verify() -> str | None:
+            dbx = self._databricks_client(proj)
+            if not dbx:
+                return None
+            dashboards = dbx.list_lakeview_dashboards() or []
+            if not dashboards:
+                return None
+            issues: list[str] = []
+            checked_dash_ids: list[str] = []
+            uc_prefix = f"{proj.target_catalog}.{proj.target_schema}" if (proj.target_catalog and proj.target_schema) else proj.target_catalog
+
+            for it in batch_items:
+                want_slug = slugify(it.display_name)
+                matched = next(
+                    (
+                        d
+                        for d in dashboards
+                        if (it.target_object_id and d.get("dashboard_id") == it.target_object_id)
+                        or slugify(str(d.get("display_name") or "")).startswith(want_slug)
+                    ),
+                    None,
+                )
+                if not matched or not matched.get("dashboard_id"):
+                    continue
+                did = str(matched["dashboard_id"])
+                checked_dash_ids.append(did)
+                live_dash = dbx.get_lakeview_dashboard(did)
+                if not live_dash or not live_dash.get("serialized_dashboard"):
+                    continue
+                try:
+                    doc = json.loads(str(live_dash["serialized_dashboard"]))
+                except Exception:
+                    continue
+                for ds in doc.get("datasets") or []:
+                    if not isinstance(ds, dict):
+                        continue
+                    qlines = ds.get("queryLines")
+                    sql = ("".join(str(x) for x in qlines) if isinstance(qlines, list) else str(ds.get("query") or "")).strip().rstrip(";")
+                    if not sql or ":" in sql:
+                        continue
+                    try:
+                        dbx.describe_query(sql)
+                    except Exception as exc:
+                        ds_label = str(ds.get("displayName") or ds.get("name") or "dataset")
+                        err_short = " ".join(str(exc).split())[:300]
+                        issues.append(f"Dashboard `{did}` (`{it.display_name}`), dataset `{ds_label}`: {err_short}")
+
+            if not issues:
+                return None
+
+            return (
+                f"Post-run SQL verification (`DESCRIBE QUERY`) detected {len(issues)} dataset compile error(s) in the deployed Databricks AI/BI Dashboard(s) "
+                f"({', '.join(f'`{d}`' for d in checked_dash_ids)}).\n"
+                f"Fix EVERY error in place (update the existing dashboard without creating duplicates) using 3-part fully-qualified Unity Catalog table names (`{uc_prefix}.<table>`) "
+                "and re-verify every query before publishing:\n"
+                + "\n".join(f"- {iss}" for iss in issues[:12])
+            )
+
+        return _verify
 
     def run_batch_via_genie_cli(
         self,
@@ -3231,8 +3319,15 @@ class MigrationFactoryService:
         if not batch:
             raise GovernanceError("BATCH_NOT_FOUND", f"Batch '{batch_id}' not found.", 404)
         img_paths = self._collect_batch_image_paths(run, batch) if batch.wave == 2 else []
+        post_verify_fn = self._build_genie_post_verify(run, batch)
         try:
-            job = self.cli_runner.start_batch(run_id, batch_id, batch.generated_prompt, image_paths=img_paths)
+            job = self.cli_runner.start_batch(
+                run_id,
+                batch_id,
+                batch.generated_prompt,
+                image_paths=img_paths,
+                post_verify_fn=post_verify_fn,
+            )
         except RuntimeError as exc:
             raise GovernanceError("GENIE_CLI_UNAVAILABLE", str(exc), 400) from exc
         self.repo.append_audit(
@@ -3263,7 +3358,12 @@ class MigrationFactoryService:
         targets = w1 if w1 else pending
         try:
             batch_specs = [
-                (b.batch_id, b.generated_prompt, self._collect_batch_image_paths(run, b) if b.wave == 2 else [])
+                (
+                    b.batch_id,
+                    b.generated_prompt,
+                    self._collect_batch_image_paths(run, b) if b.wave == 2 else [],
+                    self._build_genie_post_verify(run, b),
+                )
                 for b in targets
             ]
             jobs = self.cli_runner.start_batches_parallel(run_id, batch_specs)
@@ -3792,18 +3892,9 @@ class MigrationFactoryService:
         chosen_ep = endpoint.strip() or proj.agent_model_endpoint.strip()
         dbx = self._databricks_client(proj)
         if dbx and chosen_ep:
-            # Prefer a staged source PNG screenshot if available; otherwise pass target screenshot alone for single-screen QA
-            src_png_path = next(
-                (
-                    Path(p)
-                    for b in run.batches
-                    for af in b.artifact_files
-                    if af.get("item_id") == item_id
-                    for p in (af.get("screenshot_paths") or [])
-                    if Path(p).exists()
-                ),
-                None,
-            )
+            # Prefer a locally staged source PNG screenshot (exported from Fabric or rendered from PDF)
+            local_srcs = self._collect_item_image_paths(run, item_id, include_target=False, max_source_images=1)
+            src_png_path = Path(local_srcs[0]) if local_srcs else None
             tgt_b64 = "data:image/png;base64," + base64.b64encode(target_image_bytes).decode("ascii")
             src_b64 = (
                 "data:image/png;base64," + base64.b64encode(src_png_path.read_bytes()).decode("ascii")

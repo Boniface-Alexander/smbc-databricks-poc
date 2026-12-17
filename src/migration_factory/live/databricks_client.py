@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from migration_factory.live.http import HttpSession, TokenCache
+
 
 def _quote_id(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
@@ -22,6 +24,8 @@ class LiveDatabricksClient:
         self.host = str(config.get("host") or "").strip().replace("https://", "").rstrip("/")
         if not self.host:
             raise ValueError("Databricks Workspace Host is required in the saved account.")
+        self._http = HttpSession()
+        self._tokens = TokenCache(skew_s=60.0)
 
     def _get_token(self) -> str:
         if self.secrets.get("access_token"):
@@ -29,14 +33,18 @@ class LiveDatabricksClient:
         client_id = str(self.config.get("client_id") or "").strip()
         client_secret = str(self.secrets.get("client_secret") or "").strip()
         if client_id and client_secret:
-            resp = httpx.post(
-                f"https://{self.host}/oidc/v1/token",
-                auth=(client_id, client_secret),
-                data={"grant_type": "client_credentials", "scope": "all-apis"},
-                timeout=20.0,
-            )
-            resp.raise_for_status()
-            return str(resp.json()["access_token"])
+            def _fetch() -> tuple[str, float | int | str | None]:
+                resp = self._http.post(
+                    f"https://{self.host}/oidc/v1/token",
+                    auth=(client_id, client_secret),
+                    data={"grant_type": "client_credentials", "scope": "all-apis"},
+                    timeout=20.0,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                return str(body["access_token"]), body.get("expires_in", 3600)
+
+            return self._tokens.get_or_fetch(f"m2m:{client_id}", _fetch)
         raise PermissionError("Databricks account requires a Personal Access Token (dapi...) or OAuth M2M Client ID + Secret.")
 
     def _headers(self) -> dict[str, str]:
@@ -52,13 +60,13 @@ class LiveDatabricksClient:
         raise RuntimeError("No SQL Warehouse configured or accessible for SQL statement fallback.")
 
     def get_current_user(self) -> str:
-        resp = httpx.get(f"https://{self.host}/api/2.0/preview/scim/v2/Me", headers=self._headers(), timeout=15.0)
+        resp = self._http.get(f"https://{self.host}/api/2.0/preview/scim/v2/Me", headers=self._headers(), timeout=15.0)
         resp.raise_for_status()
         data = resp.json()
         return str(data.get("userName") or data.get("displayName") or "databricks_user")
 
     def list_sql_warehouses(self) -> list[dict[str, str]]:
-        resp = httpx.get(f"https://{self.host}/api/2.0/sql/warehouses", headers=self._headers(), timeout=20.0)
+        resp = self._http.get(f"https://{self.host}/api/2.0/sql/warehouses", headers=self._headers(), timeout=20.0)
         resp.raise_for_status()
         out = []
         for w in resp.json().get("warehouses") or []:
@@ -81,7 +89,7 @@ class LiveDatabricksClient:
             payload["catalog"] = catalog
         if schema:
             payload["schema"] = schema
-        resp = httpx.post(
+        resp = self._http.post(
             f"https://{self.host}/api/2.0/sql/statements",
             headers={**self._headers(), "Content-Type": "application/json"},
             json=payload,
@@ -98,7 +106,7 @@ class LiveDatabricksClient:
         return [dict(zip(cols, row)) for row in rows]
 
     def list_catalogs(self) -> list[dict[str, str]]:
-        resp = httpx.get(f"https://{self.host}/api/2.1/unity-catalog/catalogs", headers=self._headers(), timeout=20.0)
+        resp = self._http.get(f"https://{self.host}/api/2.1/unity-catalog/catalogs", headers=self._headers(), timeout=20.0)
         if resp.status_code == 200:
             return [
                 {"value": c["name"], "label": c["name"]}
@@ -119,7 +127,7 @@ class LiveDatabricksClient:
         return []
 
     def list_schemas(self, catalog: str) -> list[dict[str, str]]:
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://{self.host}/api/2.1/unity-catalog/schemas",
             params={"catalog_name": catalog},
             headers=self._headers(),
@@ -144,7 +152,7 @@ class LiveDatabricksClient:
         return []
 
     def list_volumes(self, catalog: str, schema: str) -> list[dict[str, str]]:
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://{self.host}/api/2.1/unity-catalog/volumes",
             params={"catalog_name": catalog, "schema_name": schema},
             headers=self._headers(),
@@ -211,7 +219,7 @@ class LiveDatabricksClient:
         return out
 
     def list_tables(self, catalog: str, schema: str) -> list[dict[str, Any]]:
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://{self.host}/api/2.1/unity-catalog/tables",
             params={"catalog_name": catalog, "schema_name": schema},
             headers=self._headers(),
@@ -245,7 +253,7 @@ class LiveDatabricksClient:
         url = f"https://{self.host}/api/2.0/fs/files{clean_path}"
         headers = {**self._headers(), "Content-Type": "application/octet-stream"}
         try:
-            resp = httpx.put(
+            resp = self._http.put(
                 url,
                 params={"overwrite": "true"},
                 headers=headers,
@@ -269,7 +277,7 @@ class LiveDatabricksClient:
             params: dict[str, Any] = {"page_size": 100}
             if token:
                 params["page_token"] = token
-            resp = httpx.get(
+            resp = self._http.get(
                 f"https://{self.host}/api/2.0/lakeview/dashboards",
                 headers=self._headers(),
                 params=params,
@@ -285,7 +293,7 @@ class LiveDatabricksClient:
         return out
 
     def get_lakeview_dashboard(self, dashboard_id: str) -> dict[str, Any] | None:
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://{self.host}/api/2.0/lakeview/dashboards/{dashboard_id}",
             headers=self._headers(),
             timeout=20.0,
@@ -311,7 +319,7 @@ class LiveDatabricksClient:
         }
         if parent_path:
             payload["parent_path"] = parent_path
-        resp = httpx.post(
+        resp = self._http.post(
             f"https://{self.host}/api/2.0/lakeview/dashboards",
             headers={**self._headers(), "Content-Type": "application/json"},
             json=payload,
@@ -328,7 +336,7 @@ class LiveDatabricksClient:
         # Best-effort publish so users can open the published view immediately
         if dash_id:
             try:
-                httpx.post(
+                self._http.post(
                     f"https://{self.host}/api/2.0/lakeview/dashboards/{dash_id}/published",
                     headers={**self._headers(), "Content-Type": "application/json"},
                     json={"embed_credentials": self.embed_credentials, "warehouse_id": warehouse_id},
@@ -474,7 +482,7 @@ class LiveDatabricksClient:
         return [str(r.get("col_name") or "") for r in rows if r.get("col_name")]
 
     def list_serving_endpoints(self) -> list[dict[str, str]]:
-        resp = httpx.get(f"https://{self.host}/api/2.0/serving-endpoints", headers=self._headers(), timeout=20.0)
+        resp = self._http.get(f"https://{self.host}/api/2.0/serving-endpoints", headers=self._headers(), timeout=20.0)
         resp.raise_for_status()
         return [
             {"value": str(e["name"]), "label": f"{e['name']} ({(e.get('state') or {}).get('ready', 'UNKNOWN')})"}
@@ -483,7 +491,7 @@ class LiveDatabricksClient:
         ]
 
     def invoke_chat_model(self, endpoint: str, system_prompt: str, user_prompt: str) -> str:
-        resp = httpx.post(
+        resp = self._http.post(
             f"https://{self.host}/serving-endpoints/{endpoint}/invocations",
             headers={**self._headers(), "Content-Type": "application/json"},
             json={
@@ -504,7 +512,7 @@ class LiveDatabricksClient:
 
     def trash_lakeview_dashboard(self, dashboard_id: str) -> tuple[bool, str]:
         """Moves a Databricks AI/BI Dashboard to Trash (recoverable for 30 days)."""
-        resp = httpx.delete(
+        resp = self._http.delete(
             f"https://{self.host}/api/2.0/lakeview/dashboards/{dashboard_id}",
             headers=self._headers(),
             timeout=20.0,
@@ -524,7 +532,7 @@ class LiveDatabricksClient:
         warehouse_http_path: str = "",
     ) -> tuple[bool, str]:
         """Restores a Databricks AI/BI Dashboard to its exact pre-deploy snapshot JSON."""
-        resp = httpx.patch(
+        resp = self._http.patch(
             f"https://{self.host}/api/2.0/lakeview/dashboards/{dashboard_id}",
             headers={**self._headers(), "Content-Type": "application/json"},
             json={"serialized_dashboard": previous_serialized_dashboard},
@@ -539,7 +547,7 @@ class LiveDatabricksClient:
         try:
             hp = warehouse_http_path or self._resolve_warehouse_http_path()
             wh_id = hp.rstrip("/").split("/")[-1]
-            httpx.post(
+            self._http.post(
                 f"https://{self.host}/api/2.0/lakeview/dashboards/{dashboard_id}/published",
                 headers={**self._headers(), "Content-Type": "application/json"},
                 json={"embed_credentials": self.embed_credentials, "warehouse_id": wh_id},
@@ -609,7 +617,7 @@ class LiveDatabricksClient:
             ensured_ok, ensured_msg = self.ensure_volume(vol_path)
             probe_target = f"{vol_path.rstrip('/')}/_factory_probe.txt"
             try:
-                put_r = httpx.put(
+                put_r = self._http.put(
                     f"https://{self.host}/api/2.0/fs/files{probe_target}",
                     params={"overwrite": "true"},
                     headers={**self._headers(), "Content-Type": "application/octet-stream"},
@@ -620,7 +628,7 @@ class LiveDatabricksClient:
                     vol_ok = True
                     vol_msg = f"UC Volume `{vol_path}` write-ready ✓"
                     try:
-                        httpx.delete(
+                        self._http.delete(
                             f"https://{self.host}/api/2.0/fs/files{probe_target}",
                             headers=self._headers(),
                             timeout=10.0,
@@ -659,7 +667,7 @@ class LiveDatabricksClient:
         for url in image_data_urls:
             if url:
                 content_parts.append({"type": "image_url", "image_url": {"url": url}})
-        resp = httpx.post(
+        resp = self._http.post(
             f"https://{self.host}/serving-endpoints/{endpoint}/invocations",
             headers={**self._headers(), "Content-Type": "application/json"},
             json={

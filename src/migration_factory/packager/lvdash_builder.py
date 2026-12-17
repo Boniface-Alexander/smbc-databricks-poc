@@ -55,8 +55,9 @@ def _match_uc_table(pbi_table: str, uc_tables: list[str]) -> str:
     if snake in by_exact:
         return by_exact[snake]
     by_norm = {_norm_key(t): t for t in uc_tables}
-    if _norm_key(pbi_table) in by_norm:
-        return by_norm[_norm_key(pbi_table)]
+    for cand in (pbi_table, f"dim_{pbi_table}", f"col_{pbi_table}"):
+        if _norm_key(cand) in by_norm:
+            return by_norm[_norm_key(cand)]
     return snake
 
 
@@ -70,8 +71,10 @@ def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]] | None) -> tuple[
     if snake in by_exact:
         return by_exact[snake]
     by_norm = {_norm_key(c): (c, t) for c, t in uc_cols}
-    if _norm_key(pbi_col) in by_norm:
-        return by_norm[_norm_key(pbi_col)]
+    spelled_out = pbi_col.replace("%", " pct ")
+    for cand in (pbi_col, spelled_out, f"col_{pbi_col}", f"col_{spelled_out}"):
+        if _norm_key(cand) in by_norm:
+            return by_norm[_norm_key(cand)]
     return pbi_col, "string"
 
 
@@ -520,11 +523,13 @@ def build_lvdash_from_pbit(
         "hundredPercentStackedBarChart",
     }
     SUPPORTED_COL_VERT = {
+        "columnChart",
         "clusteredColumnChart",
         "stackedColumnChart",
         "hundredPercentStackedColumnChart",
         "lineClusteredColumnComboChart",
         "lineStackedColumnComboChart",
+        "waterfallChart",
     }
     SUPPORTED_BAR = SUPPORTED_BAR_HORIZ | SUPPORTED_COL_VERT
     SUPPORTED_LINE = {"lineChart", "areaChart", "stackedAreaChart"}
@@ -835,7 +840,14 @@ def build_lvdash_from_pbit(
 
                 # Sort chronologically if X-axis is a month/date dimension with a MonthNo column, otherwise top by measure
                 dim_cols_list = [c for c, _ in (cols_map.get(dim_uc) or [])]
-                month_no_col = next((c for c in dim_cols_list if c.lower() in ("monthno", "month_no", "monthid", "monthindex")), None)
+                month_no_col = next(
+                    (
+                        c
+                        for c in dim_cols_list
+                        if c.lower() in ("monthno", "month_no", "monthid", "monthindex", "monthnumber", "month_number", "monthnum", "month_num")
+                    ),
+                    None,
+                )
                 is_month_dim = month_no_col is not None and any(tok in uc_dim_col.lower() for tok in ("month", "quarter"))
                 row_limit = 15 if vt in SUPPORTED_BAR_HORIZ else 60 if series_field else 25
 
@@ -857,6 +869,11 @@ def build_lvdash_from_pbit(
                     mv_where.extend(mv_where_clauses)
                     mv_where_sql = f"\nWHERE {' AND '.join(mv_where)}"
                     mv_month_no = _mv_dim(dim_ent, month_no_col, month_no_col) if (is_month_dim and month_no_col) else None
+                    mv_x_expr = (
+                        f"CONCAT(LPAD(CAST(`{mv_month_no}` AS STRING), 2, '0'), ' ', `{mv_x_dim}`)"
+                        if mv_month_no
+                        else f"`{mv_x_dim}`"
+                    )
 
                     if series_field and mv_s_dim:
                         if mv_month_no:
@@ -866,7 +883,7 @@ def build_lvdash_from_pbit(
                             group_clause = "GROUP BY 1, 2"
                             order_clause = "ORDER BY 3 DESC"
                         query_str = (
-                            f"SELECT `{mv_x_dim}` AS `{x_field}`, `{mv_s_dim}` AS `{series_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
+                            f"SELECT {mv_x_expr} AS `{x_field}`, `{mv_s_dim}` AS `{series_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
                             f"FROM {metric_view.fqn}{mv_where_sql}\n"
                             f"{group_clause}\n"
                             f"{order_clause}\n"
@@ -885,7 +902,7 @@ def build_lvdash_from_pbit(
                             group_clause = "GROUP BY 1"
                             order_clause = "ORDER BY 2 DESC"
                         query_str = (
-                            f"SELECT `{mv_x_dim}` AS `{x_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
+                            f"SELECT {mv_x_expr} AS `{x_field}`, MEASURE(`{mv_m_chart}`) AS `{y_field}`\n"
                             f"FROM {metric_view.fqn}{mv_where_sql}\n"
                             f"{group_clause}\n"
                             f"{order_clause}\n"
@@ -901,11 +918,16 @@ def build_lvdash_from_pbit(
                         all_where.append(f"{series_sql_col} IS NOT NULL")
                     all_where.extend(where_clauses)
                     where_sql = f"\nWHERE {' AND '.join(all_where)}"
+                    direct_x_expr = (
+                        f"CONCAT(LPAD(CAST({dim_al}.`{month_no_col}` AS STRING), 2, '0'), ' ', {dim_al}.`{uc_dim_col}`)"
+                        if (is_month_dim and month_no_col)
+                        else f"{dim_al}.`{uc_dim_col}`"
+                    )
 
                     if series_field:
                         order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`), 2" if is_month_dim else "ORDER BY 3 DESC"
                         query_str = (
-                            f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {series_sql_col} AS `{series_field}`, {sql_agg} AS `{y_field}`\n"
+                            f"SELECT {direct_x_expr} AS `{x_field}`, {series_sql_col} AS `{series_field}`, {sql_agg} AS `{y_field}`\n"
                             f"{from_sql}{where_sql}\n"
                             f"GROUP BY 1, 2\n"
                             f"{order_clause}\n"
@@ -919,7 +941,7 @@ def build_lvdash_from_pbit(
                     else:
                         order_clause = f"ORDER BY MIN({dim_al}.`{month_no_col}`)" if is_month_dim else "ORDER BY 2 DESC"
                         query_str = (
-                            f"SELECT {dim_al}.`{uc_dim_col}` AS `{x_field}`, {sql_agg} AS `{y_field}`\n"
+                            f"SELECT {direct_x_expr} AS `{x_field}`, {sql_agg} AS `{y_field}`\n"
                             f"{from_sql}{where_sql}\n"
                             f"GROUP BY 1\n"
                             f"{order_clause}\n"

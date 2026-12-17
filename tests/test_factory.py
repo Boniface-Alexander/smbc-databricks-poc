@@ -1455,6 +1455,97 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
             fake_proc.stdin.write.assert_called_once_with("Polish dashboard")
             fake_proc.stdin.close.assert_called_once()
 
+    def test_http_retry_token_cache_and_genie_post_verify_auto_repair(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from migration_factory.genie.cli_runner import GenieCliRunner
+        from migration_factory.live.http import HttpSession, TokenCache
+
+        # 1. Verify HttpSession retries transient 429 and TokenCache deduplicates fetches
+        r429 = MagicMock(status_code=429, headers={"Retry-After": "0"})
+        r200 = MagicMock(status_code=200, headers={})
+        sess = HttpSession(max_attempts=3, base_backoff_s=0.0)
+        with patch("migration_factory.live.http.httpx.get", side_effect=[r429, r200]) as mocked_get:
+            res = sess.get("https://example.test/api")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(mocked_get.call_count, 2)
+
+        tc = TokenCache(skew_s=10.0)
+        calls = {"n": 0}
+
+        def _fetch_tok() -> tuple[str, int]:
+            calls["n"] += 1
+            return f"tok_{calls['n']}", 3600
+
+        self.assertEqual(tc.get_or_fetch("k", _fetch_tok), "tok_1")
+        self.assertEqual(tc.get_or_fetch("k", _fetch_tok), "tok_1")
+        self.assertEqual(calls["n"], 1)
+
+        # 2. Verify GenieCliRunner invokes post_verify_fn and launches 1 repair pass when errors exist
+        runner = GenieCliRunner(max_concurrent=1)
+        written_prompts: list[str] = []
+
+        def _make_proc(*_a: object, **_k: object) -> MagicMock:
+            p = MagicMock()
+            p.stdin = MagicMock()
+            p.stdin.write.side_effect = lambda s: written_prompts.append(s)
+            p.stdout = iter(["ok\n"])
+            p.wait.return_value = 0
+            return p
+
+        with patch("migration_factory.genie.cli_runner.subprocess.Popen", side_effect=_make_proc):
+            runner._jobs["bat_rep"] = {"status": "queued", "logs": []}
+            runner._execute_one(
+                "/fake/genie",
+                "bat_rep",
+                "Initial /importBI prompt",
+                None,
+                None,
+                post_verify_fn=lambda: "Fix TABLE_OR_VIEW_NOT_FOUND in place",
+            )
+        self.assertEqual(written_prompts, ["Initial /importBI prompt", "Fix TABLE_OR_VIEW_NOT_FOUND in place"])
+        self.assertEqual(runner._jobs["bat_rep"]["status"], "succeeded")
+
+    def test_col_date_prefix_join_and_month_number_sort_in_metric_view_and_lvdash(self) -> None:
+        from migration_factory.packager.lvdash_builder import _match_uc_col as lv_match_col
+        from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit
+
+        self.assertEqual(lv_match_col("Date", [("COL_DATE", "date")])[0], "COL_DATE")
+        self.assertEqual(lv_match_col("Margin %", [("MARGIN_PCT", "double")])[0], "MARGIN_PCT")
+
+        bim = {
+            "model": {
+                "tables": [
+                    {
+                        "name": "Employee",
+                        "columns": [{"name": "EmplID", "dataType": "int64"}, {"name": "Date", "dataType": "dateTime"}],
+                        "measures": [{"name": "New Hires", "expression": "COUNT(Employee[EmplID])"}],
+                    },
+                    {
+                        "name": "Date",
+                        "columns": [{"name": "Date", "dataType": "dateTime"}, {"name": "Month", "dataType": "string"}, {"name": "MonthNumber", "dataType": "int64"}],
+                    },
+                ],
+                "relationships": [{"fromTable": "Employee", "fromColumn": "Date", "toTable": "Date", "toColumn": "Date"}],
+            }
+        }
+        mv = build_metric_view_from_pbit(
+            view_base_name="HR Sample",
+            target_catalog="databricks_poc",
+            target_schema="human_resources_sample",
+            model_bim=bim,
+            available_uc_tables=["employee", "date"],
+            table_columns_map={
+                "employee": [("EMPLID", "bigint"), ("COL_DATE", "date")],
+                "date": [("COL_DATE", "date"), ("MONTH", "string"), ("MONTHNUMBER", "int")],
+            },
+        )
+        self.assertIsNotNone(mv)
+        assert mv is not None
+        self.assertIn("source.COL_DATE = dim_date.COL_DATE", mv.yaml_body)
+        self.assertIn("MONTH", mv.dim_by_col.values())
+        self.assertIn("MONTHNUMBER", mv.dim_by_col.values())
+
 
 if __name__ == "__main__":
     unittest.main()

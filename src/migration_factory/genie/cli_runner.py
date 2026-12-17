@@ -16,7 +16,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def _safe_exists(path: str | None) -> bool:
@@ -84,6 +84,7 @@ class GenieCliRunner:
         prompt: str,
         cwd: str | None = None,
         image_paths: list[str] | None = None,
+        post_verify_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         info = detect_genie_cli()
         if not info["installed"]:
@@ -116,21 +117,22 @@ class GenieCliRunner:
                 "finished_at": None,
             }
 
-        self._pool.submit(self._execute_one, info["binary_path"], batch_id, prompt, cwd, valid_imgs)
+        self._pool.submit(self._execute_one, info["binary_path"], batch_id, prompt, cwd, valid_imgs, post_verify_fn)
         return self.get_batch_job(batch_id) or {}
 
     def start_batches_parallel(
         self,
         run_id: str,
-        batches: list[tuple[str, str]] | list[tuple[str, str, list[str]]],
+        batches: list[tuple[Any, ...]],
         cwd: str | None = None,
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for item in batches:
             bid = item[0]
             prompt = item[1]
-            imgs = item[2] if len(item) >= 3 else None  # type: ignore[misc]
-            out.append(self.start_batch(run_id, bid, prompt, cwd=cwd, image_paths=imgs))
+            imgs = item[2] if len(item) >= 3 else None
+            post_verify_fn = item[3] if len(item) >= 4 else None
+            out.append(self.start_batch(run_id, bid, prompt, cwd=cwd, image_paths=imgs, post_verify_fn=post_verify_fn))
         return out
 
     def _append_log(self, batch_id: str, line: str) -> None:
@@ -141,6 +143,49 @@ class GenieCliRunner:
                 if len(job["logs"]) > 200:
                     job["logs"] = job["logs"][-200:]
 
+    def _run_genie_subprocess(
+        self,
+        binary: str,
+        batch_id: str,
+        prompt: str,
+        cwd: str | None,
+        imgs: list[str],
+    ) -> int:
+        env = dict(os.environ)
+        extra_bins = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+        cur_path = env.get("PATH", "")
+        missing = [b for b in extra_bins if b not in cur_path.split(":")]
+        if missing:
+            env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
+        cmd = [
+            binary,
+            "exec",
+            "--approve-for-me",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+        ]
+        for img_p in imgs:
+            cmd.extend(["-i", img_p])
+        # `--` ends variadic `-i <FILE>...` so `-` is parsed as [PROMPT] and read from stdin cleanly
+        cmd.extend(["--", "-"])
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=cwd,
+            env=env,
+        )
+        if proc.stdin is not None:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            self._append_log(batch_id, line)
+        return proc.wait(timeout=600)
+
     def _execute_one(
         self,
         binary: str,
@@ -148,6 +193,7 @@ class GenieCliRunner:
         prompt: str,
         cwd: str | None,
         image_paths: list[str] | None = None,
+        post_verify_fn: Callable[[], str | None] | None = None,
     ) -> None:
         with self._lock:
             if batch_id in self._jobs:
@@ -161,40 +207,19 @@ class GenieCliRunner:
             f"Starting: {binary} exec --approve-for-me --skip-git-repo-check {img_summary + ' ' if img_summary else ''}-- - (prompt via stdin)",
         )
         try:
-            env = dict(os.environ)
-            extra_bins = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-            cur_path = env.get("PATH", "")
-            missing = [b for b in extra_bins if b not in cur_path.split(":")]
-            if missing:
-                env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
-            cmd = [
-                binary,
-                "exec",
-                "--approve-for-me",
-                "--skip-git-repo-check",
-                "--color",
-                "never",
-            ]
-            for img_p in imgs:
-                cmd.extend(["-i", img_p])
-            # `--` ends variadic `-i <FILE>...` so `-` is parsed as [PROMPT] and read from stdin cleanly
-            cmd.extend(["--", "-"])
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                cwd=cwd,
-                env=env,
-            )
-            if proc.stdin is not None:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                self._append_log(batch_id, line)
-            rc = proc.wait(timeout=600)
+            rc = self._run_genie_subprocess(binary, batch_id, prompt, cwd, imgs)
+            if rc == 0 and post_verify_fn is not None:
+                self._append_log(batch_id, "Running post-run SQL verification (`DESCRIBE QUERY`) on deployed dashboard datasets…")
+                try:
+                    repair_prompt = post_verify_fn()
+                except Exception as vexc:
+                    self._append_log(batch_id, f"Post-run SQL verification skipped: {vexc}")
+                    repair_prompt = None
+                if repair_prompt:
+                    self._append_log(batch_id, "SQL verification caught query error(s) — launching 1 automatic in-place Genie repair pass…")
+                    rc = self._run_genie_subprocess(binary, batch_id, repair_prompt, cwd, imgs)
+                else:
+                    self._append_log(batch_id, "Post-run SQL verification passed — all dataset queries compiled cleanly.")
             finished = datetime.now(timezone.utc).isoformat()
             with self._lock:
                 if batch_id in self._jobs:

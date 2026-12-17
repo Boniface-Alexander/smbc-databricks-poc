@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from migration_factory.live.http import HttpSession, TokenCache
 from migration_factory.models import LayoutFormat
 from migration_factory.packager.pbir_adapter import pbir_to_legacy_report_json
 from migration_factory.ports import LayoutBundle, ModelBundle
@@ -177,6 +178,8 @@ class LiveFabricClient:
     def __init__(self, config: dict[str, Any], secrets: dict[str, str]) -> None:
         self.config = config
         self.secrets = secrets
+        self._http = HttpSession()
+        self._tokens = TokenCache(skew_s=60.0)
 
     def _get_token(self, scope: str = FABRIC_SCOPE) -> str:
         tenant_id = str(self.config.get("tenant_id") or "organizations").strip() or "organizations"
@@ -184,7 +187,10 @@ class LiveFabricClient:
         # 1. Refresh delegated token if refresh_token is stored (works across both Fabric and Power BI scopes)
         refresh_tok = str(self.secrets.get("refresh_token") or "").strip()
         if refresh_tok:
-            r = httpx.post(
+            cached = self._tokens.peek(f"refresh:{scope}")
+            if cached:
+                return cached
+            r = self._http.post(
                 f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
                 data={
                     "grant_type": "refresh_token",
@@ -195,7 +201,10 @@ class LiveFabricClient:
                 timeout=20.0,
             )
             if r.status_code == 200 and r.json().get("access_token"):
-                return str(r.json()["access_token"])
+                body = r.json()
+                tok = str(body["access_token"])
+                self._tokens.put(f"refresh:{scope}", tok, body.get("expires_in", 3000))
+                return tok
 
         # 2. Direct bearer token (for Fabric scope)
         if scope == FABRIC_SCOPE and self.secrets.get("access_token"):
@@ -205,19 +214,23 @@ class LiveFabricClient:
         client_id = str(self.config.get("client_id") or "").strip()
         client_secret = str(self.secrets.get("client_secret") or "").strip()
         if tenant_id and client_id and client_secret:
-            r = httpx.post(
-                f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "scope": scope,
-                },
-                timeout=20.0,
-            )
-            if r.status_code != 200:
-                raise PermissionError(format_entra_error(r))
-            return str(r.json()["access_token"])
+            def _fetch_sp() -> tuple[str, float | int | str | None]:
+                r = self._http.post(
+                    f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "scope": scope,
+                    },
+                    timeout=20.0,
+                )
+                if r.status_code != 200:
+                    raise PermissionError(format_entra_error(r))
+                body = r.json()
+                return str(body["access_token"]), body.get("expires_in", 3000)
+
+            return self._tokens.get_or_fetch(f"sp:{tenant_id}:{client_id}:{scope}", _fetch_sp)
 
         if self.secrets.get("access_token"):
             return self.secrets["access_token"].strip()
@@ -228,7 +241,7 @@ class LiveFabricClient:
         fabric_err: Exception | None = None
         try:
             token = self._get_token(FABRIC_SCOPE)
-            resp = httpx.get(
+            resp = self._http.get(
                 "https://api.fabric.microsoft.com/v1/workspaces",
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=20.0,
@@ -250,7 +263,7 @@ class LiveFabricClient:
         # Fallback: Power BI REST API (/v1.0/myorg/groups) for SPNs granted Power BI API scopes
         try:
             pbi_token = self._get_token(PBI_SCOPE)
-            pbi_resp = httpx.get(
+            pbi_resp = self._http.get(
                 "https://api.powerbi.com/v1.0/myorg/groups",
                 headers={"Authorization": f"Bearer {pbi_token}"},
                 timeout=20.0,
@@ -273,7 +286,7 @@ class LiveFabricClient:
 
     def list_semantic_models(self, workspace_id: str) -> list[dict[str, Any]]:
         token = self._get_token(FABRIC_SCOPE)
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}/semanticModels",
             headers={"Authorization": f"Bearer {token}"},
             timeout=20.0,
@@ -295,14 +308,14 @@ class LiveFabricClient:
         # Prefer Power BI API because it includes exact datasetId (report -> semantic model link)
         try:
             pbi_token = self._get_token(PBI_SCOPE)
-            r = httpx.get(
+            r = self._http.get(
                 f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports",
                 headers={"Authorization": f"Bearer {pbi_token}"},
                 timeout=20.0,
             )
             # Personal workspace ("My workspace") requires /v1.0/myorg/reports without /groups/{ws_id}
             if r.status_code == 401 and "GroupNotAccessible" in (r.text or ""):
-                r = httpx.get(
+                r = self._http.get(
                     "https://api.powerbi.com/v1.0/myorg/reports",
                     headers={"Authorization": f"Bearer {pbi_token}"},
                     timeout=20.0,
@@ -324,7 +337,7 @@ class LiveFabricClient:
 
         # Fallback: Fabric Reports endpoint (match semantic model by name when datasetId is omitted)
         token = self._get_token(FABRIC_SCOPE)
-        resp = httpx.get(
+        resp = self._http.get(
             f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}/reports",
             headers={"Authorization": f"Bearer {token}"},
             timeout=20.0,
@@ -361,7 +374,7 @@ class LiveFabricClient:
         retry_s = max(1, min(int(resp.headers.get("Retry-After", "2")), 5))
         for _ in range(30):
             time.sleep(retry_s)
-            poll = httpx.get(op_url, headers=headers, timeout=25.0)
+            poll = self._http.get(op_url, headers=headers, timeout=25.0)
             poll.raise_for_status()
             pdata = poll.json()
             status = str(pdata.get("status") or "")
@@ -370,7 +383,7 @@ class LiveFabricClient:
                     return pdata
                 if isinstance(pdata.get("result"), dict) and "definition" in pdata["result"]:
                     return pdata["result"]
-                res = httpx.get(f"{op_url.rstrip('/')}/result", headers=headers, timeout=30.0)
+                res = self._http.get(f"{op_url.rstrip('/')}/result", headers=headers, timeout=30.0)
                 res.raise_for_status()
                 return res.json()
             if status in ("Failed", "Cancelled"):
@@ -382,7 +395,7 @@ class LiveFabricClient:
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
         # 1. Fetch TMSL (model.bim) for .pbit DataModelSchema + M-expression inspection
-        tmsl_resp = httpx.post(
+        tmsl_resp = self._http.post(
             f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}/semanticModels/{model_id}/getDefinition?format=TMSL",
             headers=headers,
             timeout=30.0,
@@ -396,7 +409,7 @@ class LiveFabricClient:
         # 2. Fetch TMDL parts for Wave 1 Genie /importBI
         tmdl_files: dict[str, str] = {}
         try:
-            tmdl_resp = httpx.post(
+            tmdl_resp = self._http.post(
                 f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}/semanticModels/{model_id}/getDefinition?format=TMDL",
                 headers=headers,
                 timeout=30.0,
@@ -431,7 +444,7 @@ class LiveFabricClient:
         token = self._get_token(FABRIC_SCOPE)
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         try:
-            resp = httpx.post(
+            resp = self._http.post(
                 f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}/reports/{report_id}/getDefinition",
                 headers=headers,
                 timeout=30.0,
@@ -474,7 +487,7 @@ class LiveFabricClient:
 
         # Fallback: Read-Only Power BI ExportReport?downloadType=LiveConnect
         pbi_token = self._get_token(PBI_SCOPE)
-        exp = httpx.get(
+        exp = self._http.get(
             f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}/Export?downloadType=LiveConnect",
             headers={"Authorization": f"Bearer {pbi_token}"},
             timeout=60.0,
@@ -513,7 +526,7 @@ class LiveFabricClient:
     def fetch_last_refresh(self, workspace_id: str, dataset_id: str) -> str | None:
         try:
             pbi_token = self._get_token(PBI_SCOPE)
-            r = httpx.get(
+            r = self._http.get(
                 f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/datasets/{dataset_id}/refreshes?$top=1",
                 headers={"Authorization": f"Bearer {pbi_token}"},
                 timeout=15.0,
@@ -530,7 +543,7 @@ class LiveFabricClient:
         pbi_token = self._get_token(PBI_SCOPE)
         for attempt in range(DAX_MAX_ATTEMPTS):
             _DAX_THROTTLE.wait()
-            r = httpx.post(
+            r = self._http.post(
                 f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/datasets/{dataset_id}/executeQueries",
                 headers={"Authorization": f"Bearer {pbi_token}", "Content-Type": "application/json"},
                 json={"queries": [{"query": dax_query}], "serializerSettings": {"includeNulls": True}},
@@ -596,11 +609,11 @@ class LiveFabricClient:
         resp: httpx.Response | None = None
         for attempt in range(4):
             try:
-                resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
+                resp = self._http.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
                 # Personal workspace ("My workspace") requires /myorg/reports/{id}/ExportTo without /groups/{ws_id}
                 if resp.status_code == 401 and "GroupNotAccessible" in resp.text:
                     base_url = f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}"
-                    resp = httpx.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
+                    resp = self._http.post(f"{base_url}/ExportTo", headers=headers, json={"format": export_format}, timeout=30.0)
                 if resp.status_code == 429 and attempt < 3:
                     retry_after = float(resp.headers.get("Retry-After") or (2 ** (attempt + 1)))
                     time.sleep(min(retry_after, 15.0))
@@ -632,13 +645,13 @@ class LiveFabricClient:
         while time.time() < deadline:
             time.sleep(2.0)
             try:
-                pr = httpx.get(poll_url, headers={"Authorization": f"Bearer {pbi_token}"}, timeout=20.0)
+                pr = self._http.get(poll_url, headers={"Authorization": f"Bearer {pbi_token}"}, timeout=20.0)
                 if pr.status_code != 200:
                     continue
                 pdata = pr.json() or {}
                 status = str(pdata.get("status") or "")
                 if status == "Succeeded":
-                    fr = httpx.get(f"{poll_url}/file", headers={"Authorization": f"Bearer {pbi_token}"}, timeout=60.0)
+                    fr = self._http.get(f"{poll_url}/file", headers={"Authorization": f"Bearer {pbi_token}"}, timeout=60.0)
                     if fr.status_code == 200 and fr.content:
                         return fr.content, f"Exported rendered {export_format} ({len(fr.content) / 1024:.1f} KB)"
                     return None, f"{export_format} download failed (HTTP {fr.status_code})."
@@ -653,7 +666,7 @@ class LiveFabricClient:
     @staticmethod
     def _capacity_sku(capacity_id: str, fabric_token: str) -> str:
         try:
-            r = httpx.get(
+            r = self._http.get(
                 "https://api.fabric.microsoft.com/v1/capacities",
                 headers={"Authorization": f"Bearer {fabric_token}"},
                 timeout=15.0,
@@ -668,13 +681,13 @@ class LiveFabricClient:
     def count_report_pages(self, workspace_id: str, report_id: str) -> int | None:
         try:
             headers = {"Authorization": f"Bearer {self._get_token(PBI_SCOPE)}"}
-            r = httpx.get(
+            r = self._http.get(
                 f"https://api.powerbi.com/v1.0/myorg/groups/{workspace_id}/reports/{report_id}/pages",
                 headers=headers,
                 timeout=20.0,
             )
             if r.status_code == 401 and "GroupNotAccessible" in (r.text or ""):
-                r = httpx.get(f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}/pages", headers=headers, timeout=20.0)
+                r = self._http.get(f"https://api.powerbi.com/v1.0/myorg/reports/{report_id}/pages", headers=headers, timeout=20.0)
             if r.status_code != 200:
                 return None
             return len(r.json().get("value") or [])
@@ -696,7 +709,7 @@ class LiveFabricClient:
             )
             while url:
                 try:
-                    resp = httpx.get(url, headers=headers, timeout=30.0)
+                    resp = self._http.get(url, headers=headers, timeout=30.0)
                 except Exception:
                     return None
                 if resp.status_code == 429:
@@ -714,7 +727,7 @@ class LiveFabricClient:
         try:
             headers = {"Authorization": f"Bearer {self._get_token(PBI_SCOPE)}", "Content-Type": "application/json"}
             admin = "https://api.powerbi.com/v1.0/myorg/admin/workspaces"
-            started = httpx.post(f"{admin}/getInfo", headers=headers, json={"workspaces": [workspace_id]}, timeout=20.0)
+            started = self._http.post(f"{admin}/getInfo", headers=headers, json={"workspaces": [workspace_id]}, timeout=20.0)
             if started.status_code not in (200, 202):
                 return None
             scan_id = str((started.json() or {}).get("id") or "")
@@ -722,12 +735,12 @@ class LiveFabricClient:
                 return None
             deadline = time.time() + timeout_s
             while time.time() < deadline:
-                status = httpx.get(f"{admin}/scanStatus/{scan_id}", headers=headers, timeout=20.0)
+                status = self._http.get(f"{admin}/scanStatus/{scan_id}", headers=headers, timeout=20.0)
                 if status.status_code != 200:
                     return None
                 state = str((status.json() or {}).get("status") or "")
                 if state == "Succeeded":
-                    result = httpx.get(f"{admin}/scanResult/{scan_id}", headers=headers, timeout=30.0)
+                    result = self._http.get(f"{admin}/scanResult/{scan_id}", headers=headers, timeout=30.0)
                     if result.status_code != 200:
                         return None
                     return {
@@ -747,7 +760,7 @@ class LiveFabricClient:
         """Checks whether a Fabric/Power BI workspace is on dedicated capacity (supports automated PDF export)."""
         try:
             token = self._get_token(FABRIC_SCOPE)
-            r = httpx.get(
+            r = self._http.get(
                 f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}",
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=15.0,

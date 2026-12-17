@@ -57,8 +57,9 @@ def _match_uc_table(pbi_table: str, uc_tables: list[str]) -> str | None:
     if snake in by_exact:
         return by_exact[snake]
     by_norm = {_norm_key(t): t for t in uc_tables}
-    if _norm_key(pbi_table) in by_norm:
-        return by_norm[_norm_key(pbi_table)]
+    for cand in (pbi_table, f"dim_{pbi_table}", f"col_{pbi_table}"):
+        if _norm_key(cand) in by_norm:
+            return by_norm[_norm_key(cand)]
     return None
 
 
@@ -72,8 +73,10 @@ def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]] | None) -> tuple[
     if snake in by_exact:
         return by_exact[snake]
     by_norm = {_norm_key(c): (c, t) for c, t in uc_cols}
-    if _norm_key(pbi_col) in by_norm:
-        return by_norm[_norm_key(pbi_col)]
+    spelled_out = pbi_col.replace("%", " pct ")
+    for cand in (pbi_col, spelled_out, f"col_{pbi_col}", f"col_{spelled_out}"):
+        if _norm_key(cand) in by_norm:
+            return by_norm[_norm_key(cand)]
     return None
 
 
