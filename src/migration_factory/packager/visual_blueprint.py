@@ -23,7 +23,7 @@ DATABRICKS_WIDGET_FOR_PBI = {
     "stackedAreaChart": "area (stacked)",
     "lineClusteredColumnComboChart": "combo (bars + line on secondary axis)",
     "lineStackedColumnComboChart": "combo (stacked bars + line on secondary axis)",
-    "pieChart": "pie",
+    "pieChart": "pie (solid, no hole)",
     "donutChart": "pie with hole (donut)",
     "scatterChart": "scatter (bubble size when a Size field is bound)",
     "waterfallChart": "waterfall",
@@ -249,9 +249,10 @@ def visual_blueprint(
         title = _literal(((obj.get("properties") or {}).get("text"))) or ""
         if title:
             break
+    single_value_table = vt in ("tableEx", "pivotTable") and bool(bindings) and all(b["aggregation"] or b["kind"] == "measure" for b in bindings) and len(bindings) <= 3
     return {
         "pbi_visual_type": vt,
-        "databricks_widget": DATABRICKS_WIDGET_FOR_PBI.get(vt, f"closest AI/BI equivalent of {vt}"),
+        "databricks_widget": "counter (Power BI shows this one-row table as a single total)" if single_value_table else DATABRICKS_WIDGET_FOR_PBI.get(vt, f"closest AI/BI equivalent of {vt}"),
         "title": title or _auto_title(bindings) or vt,
         "title_is_explicit": bool(title),
         "bindings": bindings,
@@ -289,6 +290,12 @@ def blueprint_lines(visual: dict[str, Any], number: int) -> list[str]:
         lines.append("           - sort the month/quarter axis chronologically by MonthNumber, never alphabetically")
     if bp.get("display_units"):
         lines.append(f"           - display units: {bp['display_units']}; never truncate the number with an ellipsis")
+    if bp["databricks_widget"].startswith("counter"):
+        lines.append("           - make each counter at least 2 of 6 columns wide so the full value is visible")
+    if bp["pbi_visual_type"] in ("tableEx", "pivotTable", "matrix"):
+        lines.append("           - show empty values as blank cells, never the text 'null'; size columns so no header or value is cut off")
+    if any(b.get("sort_by_column") for b in bp["bindings"]):
+        lines.append("           - label the category axis with the column's own values as Power BI shows them (e.g. Jan, Feb), not as reformatted dates")
     if bp.get("series_colors"):
         lines.append("           - series colours: " + ", ".join(f"{k} = {v}" for k, v in bp["series_colors"].items()))
     if bp.get("data_labels") is not None:

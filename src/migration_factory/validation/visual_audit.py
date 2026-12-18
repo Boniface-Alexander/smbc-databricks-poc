@@ -93,8 +93,12 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
     missing_colors = {name: hex_ for name, hex_ in (bp.get("series_colors") or {}).items() if hex_.lower() not in json.dumps(widget).lower()}
     if missing_colors:
         gaps.append(f"Set the series colours of {label}: " + ", ".join(f"{k} = {v}" for k, v in missing_colors.items()) + ".")
+    if target.get("lakeview_type") == "counter" and int((widget.get("_position") or {}).get("width") or 2) < 2:
+        gaps.append(f"Widen {label} to at least 2 of 6 columns so its value is not cut off.")
+    if bp.get("pbi_visual_type") == "pieChart" and "donut" in json.dumps(spec).lower():
+        gaps.append(f"Draw {label} as a solid pie, not a donut.")
     label_encoding = encodings.get("label") if isinstance(encodings.get("label"), dict) else {}
-    if bp.get("data_labels") is True and not label_encoding.get("show"):
+    if bp.get("data_labels") is True and target.get("lakeview_type") != "counter" and not label_encoding.get("show"):
         gaps.append(f"Turn on data labels for {label}.")
     extras = bp.get("extras") or {}
     if extras.get("sentiment_colors") and target.get("lakeview_type") == "waterfall" and '"color"' not in encoding_blob:
@@ -102,6 +106,27 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
     if extras.get("row_hierarchy") and target.get("lakeview_type") != "pivot":
         gaps.append(f"Rebuild {label} as a pivot with rows {' > '.join(extras['row_hierarchy'])}, formatted values and a grand total.")
     return gaps
+
+
+def _platform_limits(source: dict[str, Any]) -> list[str]:
+    bp = source.get("blueprint") or {}
+    extras = bp.get("extras") or {}
+    where = f"'{source['title']}' on page '{source['page']}'"
+    limits: list[str] = []
+    label_style = str(extras.get("label_style") or "").lower()
+    if "data value" in label_style and "percent" in label_style:
+        limits.append(f"{where}: AI/BI slice labels show one field, so Power BI's combined 'value (percent)' label needs a percent-share measure.")
+    if bp.get("pbi_visual_type") == "gauge":
+        limits.append(f"{where}: AI/BI has no gauge; shown as a counter with a target.")
+    if extras.get("data_bar_columns"):
+        limits.append(f"{where}: AI/BI pivots have no data bars; colour scales are the closest equivalent.")
+    if isinstance(extras.get("sentiment_colors"), str):
+        limits.append(f"{where}: AI/BI waterfalls take a colour scale, not fixed increase/decrease/total colours.")
+    return limits
+
+
+def _widget_fields(widget: dict[str, Any]) -> set[str]:
+    return {_norm(f) for f in re.findall(r'"(?:fieldName|displayName)"\s*:\s*"([^"]+)"', json.dumps(widget))}
 
 
 def build_structural_visual_audit(
@@ -174,7 +199,9 @@ def build_structural_visual_audit(
                     "page": pg_name,
                     "title": str((v.get("blueprint") or {}).get("title") or v.get("title") or vt),
                     "pbi_type": vt,
-                    "expected_lakeview_type": _PBI_TO_LAKEVIEW_TYPE.get(vt, "bar" if vt in _NON_NATIVE_AI_PBI else "other"),
+                    "expected_lakeview_type": "counter"
+                    if str((v.get("blueprint") or {}).get("databricks_widget") or "").startswith("counter")
+                    else _PBI_TO_LAKEVIEW_TYPE.get(vt, "bar" if vt in _NON_NATIVE_AI_PBI else "other"),
                     "blueprint": v.get("blueprint") or {},
                 }
             )
@@ -184,7 +211,7 @@ def build_structural_visual_audit(
     for pg in target_doc.get("pages") or []:
         pg_name = str(pg.get("displayName") or pg.get("name") or "")
         for item in pg.get("layout") or []:
-            w = item.get("widget") or {}
+            w = {**(item.get("widget") or {}), "_position": item.get("position") or {}}
             cat = _lakeview_widget_category(w)
             title = _lakeview_widget_title(w)
             if cat == "text":
@@ -209,11 +236,14 @@ def build_structural_visual_audit(
         a, b = _norm(src_title), _norm(tgt_title)
         return bool(a and b and (a == b or a in b or b in a))
 
-    for sv in src_data_visuals:
+    for sv in sorted(src_data_visuals, key=lambda v: -len((v.get("blueprint") or {}).get("bindings") or [])):
         exp_t = sv["expected_lakeview_type"]
+        source_fields = {_norm(b["label"]) for b in (sv.get("blueprint") or {}).get("bindings") or []}
+        same_type = [i for i, tw in enumerate(remaining_tgt) if _same_page(sv["page"], tw["page"]) and tw["lakeview_type"] == exp_t]
+        same_type.sort(key=lambda i: -len(source_fields & _widget_fields(remaining_tgt[i].get("widget") or {})))
         candidates = (
             [i for i, tw in enumerate(remaining_tgt) if _same_page(sv["page"], tw["page"]) and _same_title(sv["title"], tw["title"])],
-            [i for i, tw in enumerate(remaining_tgt) if _same_page(sv["page"], tw["page"]) and tw["lakeview_type"] == exp_t],
+            same_type,
             [i for i, tw in enumerate(remaining_tgt) if _same_title(sv["title"], tw["title"])],
         )
         hit_idx = next((c[0] for c in candidates if c), None)
@@ -325,6 +355,7 @@ def build_structural_visual_audit(
     if len(present_order) > 1 and [tgt_page_names.index(t) for t in present_order] != sorted(tgt_page_names.index(t) for t in present_order):
         gap_notes.append(f"Reorder the page tabs to match Power BI: {', '.join(src_page_names)}.")
     gap_notes.extend(fidelity_gaps[:12])
+    platform_limits = [limit for sv in src_data_visuals for limit in _platform_limits(sv)]
     if missing_visuals:
         gap_notes.append(
             "Add missing visual(s): "
@@ -401,6 +432,7 @@ def build_structural_visual_audit(
         },
         "dataset_count": len(target_doc.get("datasets") or []),
         "gap_notes": gap_notes,
+        "platform_limits": platform_limits,
         "genie_polish_prompt": genie_polish_prompt,
     }
 
