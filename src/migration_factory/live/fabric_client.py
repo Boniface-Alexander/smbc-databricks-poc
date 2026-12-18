@@ -581,7 +581,7 @@ class LiveFabricClient:
             return [content], "Exported 1 page screenshot"
         try:
             with zipfile.ZipFile(BytesIO(content), "r") as zf:
-                pages = [zf.read(n) for n in sorted(zf.namelist()) if n.lower().endswith(".png")]
+                pages = [zf.read(n) for n in zf.namelist() if n.lower().endswith(".png")]
         except zipfile.BadZipFile:
             return [], "PNG export returned an unreadable archive."
         return pages, f"Exported {len(pages)} page screenshot(s)"

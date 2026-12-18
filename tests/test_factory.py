@@ -640,9 +640,10 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         polish = validation["genie_polish_prompt"]
         self.assertIn("Edit the existing draft dashboard in place", polish)
         self.assertIn("Reference — the Power BI report page by page", polish)
+        self.assertIn("After each edit, re-open the saved dashboard and confirm the setting is in its JSON", polish)
         self.assertIn(f"- `{rendered_shots[0]}`", polish)
 
-        from migration_factory.packager.page_description import describe_page_images, page_descriptions_block
+        from migration_factory.packager.page_description import describe_page_images, page_descriptions_block, page_descriptions_reference
 
         seen: list[int] = []
 
@@ -658,12 +659,16 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("Page 1 'Overview':\n        Card 'This Year Sales' shows $22M\n        Pie (no hole), labels value (percent)", block)
         self.assertIn("Page 2 'Detail':\n        (page not described: HTTP 429)", block)
         self.assertEqual(page_descriptions_block("Sales Exec", []), "")
-        reordered = page_descriptions_block(
+        self.assertIn("read `/Volumes/c/s/v/sales_exec_pages.md`", page_descriptions_reference("Sales Exec", "/Volumes/c/s/v/sales_exec_pages.md"))
+        positional = page_descriptions_block("Sales & Returns", ["Header: Skateboard Store, cards ...", "Header: Skateboard Store, map ..."], ["Net Sales", "Returns"])
+        self.assertIn("Page 1 'Net Sales':\n        Header: Skateboard Store, cards", positional)
+        self.assertIn("Page 2 'Returns':\n        Header: Skateboard Store, map", positional)
+        by_title = page_descriptions_block(
             "Store Sales",
             ["Title: STORE SALES REPORT New Stores ...", "Title: STORE SALES REPORT Store Sales Overview ..."],
-            ["Store Sales Overview", "New Stores"],
+            ["Store Sales Overview", "New Stores", "District Monthly Sales"],
         )
-        self.assertLess(reordered.index("Page 1 'Store Sales Overview':\n        Title: STORE SALES REPORT Store Sales Overview"), reordered.index("Page 2 'New Stores':\n        Title: STORE SALES REPORT New Stores"))
+        self.assertLess(by_title.index("Page 1 'Store Sales Overview':\n        Title: STORE SALES REPORT Store Sales Overview"), by_title.index("Page 2 'New Stores':\n        Title: STORE SALES REPORT New Stores"))
         self.assertIn("Page 1 '", polish)
         self.assertIn("Save every dashboard in the workspace folder `/Workspace/Shared/bi-migration-factory`", w2_after.generated_prompt)
 
@@ -1347,6 +1352,8 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
                         {"title": "Sales by Channel", "type": "donutChart"},
                         {"title": "Region Slicer", "type": "slicer"},
                         {"title": "Decomposition Tree", "type": "decompositionTree"},
+                        {"title": "Store Clusters", "type": "ClusterMap1652434605854"},
+                        {"title": "Ask a question", "type": "qnaVisual"},
                     ],
                 },
                 {
@@ -1397,6 +1404,24 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
         self.assertEqual(audit["colors"]["matched"], ["#00B8AA", "#374649"])
         self.assertIn("Regional Drilldown", audit["genie_polish_prompt"])
         self.assertIn("#FD625E", audit["genie_polish_prompt"])
+        self.assertIn("'Store Clusters' on page 'Executive Overview': Power BI custom visual 'ClusterMap' has no AI/BI equivalent.", audit["platform_limits"])
+        self.assertTrue(any("'Ask a question'" in limit and "Genie space" in limit for limit in audit["platform_limits"]))
+        self.assertFalse(any("Store Clusters" in gap or "Ask a question" in gap for gap in audit["gap_notes"]))
+
+        nested_names = build_structural_visual_audit(
+            report_name="HR",
+            source_visual_spec={"pages": [{"name": "New Hires", "visuals": []}, {"name": "New Hires Scorecard", "visuals": []}]},
+            target_serialized_dashboard={"pages": [{"displayName": "New Hires", "layout": []}, {"displayName": "New Hires Scorecard", "layout": []}]},
+            parity_records=[],
+        )
+        self.assertFalse(any("Reorder the page tabs" in gap for gap in nested_names["gap_notes"]))
+        swapped = build_structural_visual_audit(
+            report_name="HR",
+            source_visual_spec={"pages": [{"name": "New Hires", "visuals": []}, {"name": "New Hires Scorecard", "visuals": []}]},
+            target_serialized_dashboard={"pages": [{"displayName": "New Hires Scorecard", "layout": []}, {"displayName": "New Hires", "layout": []}]},
+            parity_records=[],
+        )
+        self.assertIn("Reorder the page tabs to match Power BI: New Hires, New Hires Scorecard.", swapped["gap_notes"])
 
     def test_visual_spec_canvas_grid_sort_hints_and_genie_cli_image_flags(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -1493,7 +1518,11 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
                                             {
                                                 "properties": {"fill": {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 0, "Percent": -0.1}}}}}},
                                                 "selector": {"metadata": "Sales.Revenue LY"},
-                                            }
+                                            },
+                                            {
+                                                "properties": {"fill": {"solid": {"color": {"expr": {"Literal": {"Value": "'#99D6FF'"}}}}}},
+                                                "selector": {"metadata": "Sales.Pipeline"},
+                                            },
                                         ],
                                     },
                                 }

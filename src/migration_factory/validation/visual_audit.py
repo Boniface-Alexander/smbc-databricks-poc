@@ -49,6 +49,15 @@ _PBI_TO_LAKEVIEW_TYPE: dict[str, str] = {
 
 _DECORATIVE_PBI = {"textbox", "shape", "basicShape", "image", "actionButton", "pageNavigator", "bookmarkNavigator"}
 _NON_NATIVE_AI_PBI = {"keyDriversVisual", "decompositionTreeVisual", "qnaVisual", "narrativeVisual"}
+_CUSTOM_VISUAL_SUFFIX = re.compile(r"(?:[0-9A-Fa-f]{16,}|\d{10,})$")
+
+
+def _unbuildable_reason(pbi_type: str) -> str:
+    if _CUSTOM_VISUAL_SUFFIX.search(pbi_type or ""):
+        return f"Power BI custom visual '{_CUSTOM_VISUAL_SUFFIX.sub('', pbi_type)}' has no AI/BI equivalent."
+    if pbi_type == "qnaVisual":
+        return "AI/BI dashboards have no Q&A visual; a Genie space attached to the dashboard is the equivalent."
+    return ""
 
 
 def _norm(s: str) -> str:
@@ -227,6 +236,7 @@ def build_structural_visual_audit(
     matched_visuals: list[dict[str, str]] = []
     substituted_visuals: list[dict[str, str]] = []
     missing_visuals: list[dict[str, str]] = []
+    unbuildable_limits: list[str] = []
 
     def _same_page(src_page: str, tgt_page: str) -> bool:
         a, b = _norm(src_page), _norm(tgt_page)
@@ -282,6 +292,8 @@ def build_structural_visual_audit(
                         "target_type": tw["lakeview_type"],
                     }
                 )
+        elif _unbuildable_reason(sv["pbi_type"]):
+            unbuildable_limits.append(f"'{sv['title']}' on page '{sv['page']}': {_unbuildable_reason(sv['pbi_type'])}")
         else:
             missing_visuals.append(
                 {
@@ -299,7 +311,8 @@ def build_structural_visual_audit(
     else:
         # Full credit for exact matches, 75% credit for clean substitutions
         earned = len(matched_visuals) + 0.75 * len(substituted_visuals)
-        visuals_score = min(100, round(100 * earned / len(src_data_visuals)))
+        buildable = max(1, len(src_data_visuals) - len(unbuildable_limits))
+        visuals_score = min(100, round(100 * earned / buildable))
 
     # 3. Filters / Slicers Score
     if not src_slicers:
@@ -350,12 +363,20 @@ def build_structural_visual_audit(
     gap_notes: list[str] = []
     if missing_pages:
         gap_notes.append(f"Add missing page tab(s): {', '.join(missing_pages)}.")
-    target_order = [next((t for t in tgt_page_names if _norm(t) == _norm(sp) or _norm(sp) in _norm(t) or _norm(t) in _norm(sp)), None) for sp in src_page_names]
-    present_order = [t for t in target_order if t]
-    if len(present_order) > 1 and [tgt_page_names.index(t) for t in present_order] != sorted(tgt_page_names.index(t) for t in present_order):
+    unused_tabs = list(range(len(tgt_page_names)))
+    present_order: list[int] = []
+    for sp in src_page_names:
+        key = _norm(sp)
+        tab = next((i for i in unused_tabs if _norm(tgt_page_names[i]) == key), None)
+        if tab is None:
+            tab = next((i for i in unused_tabs if key and _norm(tgt_page_names[i]) and (key in _norm(tgt_page_names[i]) or _norm(tgt_page_names[i]) in key)), None)
+        if tab is not None:
+            unused_tabs.remove(tab)
+            present_order.append(tab)
+    if len(present_order) > 1 and present_order != sorted(present_order):
         gap_notes.append(f"Reorder the page tabs to match Power BI: {', '.join(src_page_names)}.")
     gap_notes.extend(fidelity_gaps[:12])
-    platform_limits = [limit for sv in src_data_visuals for limit in _platform_limits(sv)]
+    platform_limits = [limit for sv in src_data_visuals for limit in _platform_limits(sv)] + unbuildable_limits
     if missing_visuals:
         gap_notes.append(
             "Add missing visual(s): "

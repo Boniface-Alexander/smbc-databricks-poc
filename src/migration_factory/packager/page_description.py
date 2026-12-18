@@ -43,7 +43,8 @@ def _norm(text: str) -> str:
 
 
 def match_descriptions_to_pages(descriptions: list[str], page_names: list[str]) -> list[tuple[str, str]]:
-    """Pairs each description with the page whose name appears in its opening text; unmatched ones keep their export position."""
+    if len(descriptions) == len(page_names):
+        return list(zip(page_names, descriptions))
     remaining = list(range(len(descriptions)))
     paired: list[tuple[str, str]] = []
     for name in page_names:
@@ -69,3 +70,10 @@ def page_descriptions_block(report_name: str, descriptions: list[str], page_name
         lines.append(f"      Page {number} '{name}':")
         lines.extend(f"        {line}" for line in text.splitlines() if line.strip())
     return "\n".join(lines)
+
+
+def page_descriptions_reference(report_name: str, volume_path: str) -> str:
+    return (
+        f"  - **{report_name}** — before building it, read `{volume_path}`: it describes what each Power BI page looks like "
+        "(card values, chart types, colours, labels, layout), taken from the rendered page images you cannot open yourself."
+    )

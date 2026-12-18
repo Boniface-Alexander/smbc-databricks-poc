@@ -165,7 +165,8 @@ def _series_colors(single_visual: dict[str, Any], selects: dict[str, dict[str, s
         selector = entry.get("selector") or {}
         if "metadata" in selector:
             sel = selects.get(str(selector["metadata"]))
-            colors[sel["property"] if sel else str(selector["metadata"]).split(".")[-1]] = hex_color
+            if sel:
+                colors[sel["property"]] = hex_color
         elif "data" in selector:
             values = re.findall(r'"Value"\s*:\s*"([^"]+)"', json.dumps(selector["data"]))
             if values:
