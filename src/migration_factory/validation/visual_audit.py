@@ -71,6 +71,39 @@ def _lakeview_widget_title(widget: dict[str, Any]) -> str:
     return str(frame.get("title") or widget.get("name") or "").strip()
 
 
+def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> list[str]:
+    bp = source.get("blueprint") or {}
+    widget = target.get("widget") or {}
+    if not bp:
+        return []
+    spec = widget.get("spec") or {}
+    encodings = spec.get("encodings") or {}
+    encoding_blob = json.dumps(encodings).lower()
+    label = f"'{target.get('title') or source['title']}' on page '{source['page']}'"
+    gaps: list[str] = []
+    formatted = [b for b in bp.get("bindings") or [] if b.get("format") and b.get("role") in ("Y", "Y2", "Values", "Data", "X", "Size", "TargetValue")]
+    if formatted and '"format"' not in encoding_blob:
+        gaps.append(f"Format the values of {label}: " + "; ".join(f"{b['label']} as {b['format']}" for b in formatted[:4]) + (f", display units {bp['display_units']}" if bp.get("display_units") else "") + ".")
+    numeric_values = [
+        b for b in bp.get("bindings") or []
+        if b.get("role") in ("Y", "Values", "Data") and (b.get("kind") == "measure" or b.get("aggregation")) and not b.get("is_text") and not str(b.get("format") or "").startswith("date")
+    ]
+    if numeric_values and (bp.get("display_units") or "").startswith("auto") and target.get("lakeview_type") == "counter" and "compact" not in encoding_blob:
+        gaps.append(f"Show {label} in compact units (e.g. 22M), never truncated with an ellipsis.")
+    missing_colors = {name: hex_ for name, hex_ in (bp.get("series_colors") or {}).items() if hex_.lower() not in json.dumps(widget).lower()}
+    if missing_colors:
+        gaps.append(f"Set the series colours of {label}: " + ", ".join(f"{k} = {v}" for k, v in missing_colors.items()) + ".")
+    label_encoding = encodings.get("label") if isinstance(encodings.get("label"), dict) else {}
+    if bp.get("data_labels") is True and not label_encoding.get("show"):
+        gaps.append(f"Turn on data labels for {label}.")
+    extras = bp.get("extras") or {}
+    if extras.get("sentiment_colors") and target.get("lakeview_type") == "waterfall" and '"color"' not in encoding_blob:
+        gaps.append(f"Colour {label} like Power BI: {extras['sentiment_colors'] if isinstance(extras['sentiment_colors'], str) else ', '.join(f'{k}={v}' for k, v in extras['sentiment_colors'].items())}.")
+    if extras.get("row_hierarchy") and target.get("lakeview_type") != "pivot":
+        gaps.append(f"Rebuild {label} as a pivot with rows {' > '.join(extras['row_hierarchy'])}, formatted values and a grand total.")
+    return gaps
+
+
 def build_structural_visual_audit(
     *,
     report_name: str,
@@ -103,7 +136,7 @@ def build_structural_visual_audit(
     tgt_page_names = [str(p.get("displayName") or p.get("name") or "") for p in tgt_canvas_pages]
     tgt_page_norms = {_norm(n): n for n in tgt_page_names}
 
-    src_page_names = [str(p.get("name") or f"Page {i + 1}") for i, p in enumerate(src_pages)]
+    src_page_names = [str(p.get("page_name") or p.get("name") or f"Page {i + 1}") for i, p in enumerate(src_pages)]
     matched_pages: list[str] = []
     missing_pages: list[str] = []
     for sp in src_page_names:
@@ -125,11 +158,11 @@ def build_structural_visual_audit(
     src_data_visuals: list[dict[str, str]] = []
     src_slicers: list[dict[str, str]] = []
     for pg in src_pages:
-        pg_name = str(pg.get("name") or "")
+        pg_name = str(pg.get("page_name") or pg.get("name") or "")
         for sl in pg.get("slicers") or []:
             src_slicers.append({"page": pg_name, "label": str(sl.get("title") or sl.get("field") or "Slicer")})
         for v in pg.get("visuals") or []:
-            vt = str(v.get("type") or "")
+            vt = str(v.get("visual_type") or v.get("type") or "")
             if vt in _DECORATIVE_PBI:
                 continue
             if vt == "slicer":
@@ -139,9 +172,10 @@ def build_structural_visual_audit(
             src_data_visuals.append(
                 {
                     "page": pg_name,
-                    "title": str(v.get("title") or vt),
+                    "title": str((v.get("blueprint") or {}).get("title") or v.get("title") or vt),
                     "pbi_type": vt,
                     "expected_lakeview_type": _PBI_TO_LAKEVIEW_TYPE.get(vt, "bar" if vt in _NON_NATIVE_AI_PBI else "other"),
+                    "blueprint": v.get("blueprint") or {},
                 }
             )
 
@@ -158,30 +192,41 @@ def build_structural_visual_audit(
             if cat == "filter":
                 tgt_filter_widgets.append({"page": pg_name, "title": title})
             else:
-                tgt_data_widgets.append({"page": pg_name, "title": title, "lakeview_type": cat})
+                tgt_data_widgets.append({"page": pg_name, "title": title, "lakeview_type": cat, "widget": w})
 
     # Match source data visuals against target Lakeview widgets (by title + type first, then by type pool)
     remaining_tgt = list(tgt_data_widgets)
+    fidelity_gaps: list[str] = []
     matched_visuals: list[dict[str, str]] = []
     substituted_visuals: list[dict[str, str]] = []
     missing_visuals: list[dict[str, str]] = []
 
-    for sv in src_data_visuals:
-        sv_norm = _norm(sv["title"])
-        exp_t = sv["expected_lakeview_type"]
-        hit_idx = next(
-            (
-                idx
-                for idx, tw in enumerate(remaining_tgt)
-                if sv_norm and _norm(tw["title"]) and (sv_norm == _norm(tw["title"]) or sv_norm in _norm(tw["title"]) or _norm(tw["title"]) in sv_norm)
-            ),
-            None,
-        )
-        if hit_idx is None:
-            hit_idx = next((idx for idx, tw in enumerate(remaining_tgt) if tw["lakeview_type"] == exp_t), None)
+    def _same_page(src_page: str, tgt_page: str) -> bool:
+        a, b = _norm(src_page), _norm(tgt_page)
+        return bool(a and b and (a == b or a in b or b in a))
 
+    def _same_title(src_title: str, tgt_title: str) -> bool:
+        a, b = _norm(src_title), _norm(tgt_title)
+        return bool(a and b and (a == b or a in b or b in a))
+
+    for sv in src_data_visuals:
+        exp_t = sv["expected_lakeview_type"]
+        candidates = (
+            [i for i, tw in enumerate(remaining_tgt) if _same_page(sv["page"], tw["page"]) and _same_title(sv["title"], tw["title"])],
+            [i for i, tw in enumerate(remaining_tgt) if _same_page(sv["page"], tw["page"]) and tw["lakeview_type"] == exp_t],
+            [i for i, tw in enumerate(remaining_tgt) if _same_title(sv["title"], tw["title"])],
+        )
+        hit_idx = next((c[0] for c in candidates if c), None)
         if hit_idx is not None:
             tw = remaining_tgt.pop(hit_idx)
+            fidelity_gaps.extend(_widget_fidelity_gaps(sv, tw))
+            extra_values = sum(1 for b in (sv.get("blueprint") or {}).get("bindings") or [] if b.get("role") == "Data") - 1
+            if exp_t == "counter" and extra_values > 0:
+                for _ in range(extra_values):
+                    more = next((i for i, w in enumerate(remaining_tgt) if w["lakeview_type"] == "counter" and _same_page(sv["page"], w["page"])), None)
+                    if more is None:
+                        break
+                    fidelity_gaps.extend(_widget_fidelity_gaps(sv, remaining_tgt.pop(more)))
             if sv["pbi_type"] in _NON_NATIVE_AI_PBI or tw["lakeview_type"] != exp_t:
                 substituted_visuals.append(
                     {
@@ -275,6 +320,11 @@ def build_structural_visual_audit(
     gap_notes: list[str] = []
     if missing_pages:
         gap_notes.append(f"Add missing page tab(s): {', '.join(missing_pages)}.")
+    target_order = [next((t for t in tgt_page_names if _norm(t) == _norm(sp) or _norm(sp) in _norm(t) or _norm(t) in _norm(sp)), None) for sp in src_page_names]
+    present_order = [t for t in target_order if t]
+    if len(present_order) > 1 and [tgt_page_names.index(t) for t in present_order] != sorted(tgt_page_names.index(t) for t in present_order):
+        gap_notes.append(f"Reorder the page tabs to match Power BI: {', '.join(src_page_names)}.")
+    gap_notes.extend(fidelity_gaps[:12])
     if missing_visuals:
         gap_notes.append(
             "Add missing visual(s): "

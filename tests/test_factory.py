@@ -1361,6 +1361,7 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
 
         from migration_factory.genie.cli_runner import GenieCliRunner
         from migration_factory.packager.visual_spec import extract_visual_spec, format_visual_spec_for_prompt
+        from migration_factory.validation.visual_audit import build_structural_visual_audit
 
         report_json = {
             "sections": [
@@ -1416,7 +1417,93 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
                 }
             ]
         }
-        spec = extract_visual_spec(report_json, report_name="Employee Hiring")
+        kpi_query = {
+            "From": [{"Name": "s", "Entity": "Sales", "Type": 0}, {"Name": "t", "Entity": "Time", "Type": 0}],
+            "Select": [
+                {"Column": {"Expression": {"SourceRef": {"Source": "t"}}, "Property": "Month"}, "Name": "Time.Month"},
+                {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Revenue LY"}, "Name": "Sales.Revenue LY"},
+                {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Revenue TY"}, "Name": "Sales.Revenue TY"},
+            ],
+        }
+        report_json["sections"].insert(
+            0,
+            {
+                "displayName": "Summary",
+                "ordinal": 1,
+                "visualContainers": [
+                    {
+                        "x": 0,
+                        "y": 0,
+                        "width": 640,
+                        "height": 300,
+                        "config": json.dumps(
+                            {
+                                "singleVisual": {
+                                    "visualType": "clusteredColumnChart",
+                                    "prototypeQuery": kpi_query,
+                                    "projections": {
+                                        "Category": [{"queryRef": "Time.Month"}],
+                                        "Y": [{"queryRef": "Sales.Revenue LY"}, {"queryRef": "Sales.Revenue TY"}],
+                                    },
+                                    "objects": {
+                                        "labels": [{"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}}}],
+                                        "dataPoint": [
+                                            {
+                                                "properties": {"fill": {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 0, "Percent": -0.1}}}}}},
+                                                "selector": {"metadata": "Sales.Revenue LY"},
+                                            }
+                                        ],
+                                    },
+                                }
+                            }
+                        ),
+                    }
+                ],
+            },
+        )
+        model_bim = {
+            "model": {
+                "tables": [
+                    {"name": "Sales", "measures": [{"name": "Revenue LY", "formatString": "\\$#,0;(\\$#,0);\\$#,0"}, {"name": "Revenue TY", "formatString": "0.0%"}]},
+                    {"name": "Time", "columns": [{"name": "Month", "sortByColumn": "MonthNumber"}]},
+                ]
+            }
+        }
+        spec = extract_visual_spec(report_json, report_name="Employee Hiring", model_bim=model_bim)
+        self.assertEqual([p["page_name"] for p in spec["pages"]], ["Bad Hires", "Summary"])
+        summary_bp = spec["pages"][1]["visuals"][0]["blueprint"]
+        self.assertEqual(summary_bp["title"], "Revenue LY and Revenue TY by Month")
+        self.assertEqual(summary_bp["series_colors"], {"Revenue LY": "#E6E6E6"})
+        self.assertEqual(
+            [(b["label"], b["format"], b["sort_by_column"]) for b in summary_bp["bindings"]],
+            [
+                ("Month", None, "MonthNumber"),
+                ("Revenue LY", "currency $, 0 decimal(s), thousands separator, negatives in parentheses", None),
+                ("Revenue TY", "percent, 1 decimal(s)", None),
+            ],
+        )
+
+        audit = build_structural_visual_audit(
+            report_name="Employee Hiring",
+            source_visual_spec=spec,
+            target_serialized_dashboard={
+                "pages": [
+                    {"displayName": "Summary", "layout": [{"widget": {"spec": {"widgetType": "bar", "frame": {"title": "Revenue LY and Revenue TY by Month"}, "encodings": {}}}}]},
+                    {"displayName": "Bad Hires", "layout": []},
+                ]
+            },
+            parity_records=[],
+        )
+        self.assertEqual(audit["pages"]["matched"], ["Bad Hires", "Summary"])
+        self.assertEqual(
+            audit["gap_notes"][:4],
+            [
+                "Reorder the page tabs to match Power BI: Bad Hires, Summary.",
+                "Format the values of 'Revenue LY and Revenue TY by Month' on page 'Summary': Revenue LY as currency $, 0 decimal(s), thousands separator, negatives in parentheses; Revenue TY as percent, 1 decimal(s).",
+                "Set the series colours of 'Revenue LY and Revenue TY by Month' on page 'Summary': Revenue LY = #E6E6E6.",
+                "Turn on data labels for 'Revenue LY and Revenue TY by Month' on page 'Summary'.",
+            ],
+        )
         self.assertEqual(spec["canvas_background_color"], "#3B3B3B")
         v0, v1 = spec["pages"][0]["visuals"]
         self.assertEqual((v0["grid_w"], v0["is_percentage"]), (2, True))
@@ -1424,9 +1511,9 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
 
         brief = format_visual_spec_for_prompt(spec)
         self.assertIn("Canvas BG: #3B3B3B", brief)
-        self.assertIn("w=2/6", brief)
-        self.assertIn("% format + labels", brief)
-        self.assertIn("sort chronologically by MonthNumber", brief)
+        self.assertIn("position: columns 1-2 of 6", brief)
+        self.assertIn("values are percentages: format them as percent", brief)
+        self.assertIn("sort the month/quarter axis chronologically by MonthNumber", brief)
 
         # Verify GenieCliRunner passes -i <image> to genie exec
         with tempfile.TemporaryDirectory() as td:

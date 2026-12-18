@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from migration_factory.packager.metric_view_builder import MetricViewSpec
+from migration_factory.packager.visual_blueprint import page_order_key
 from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
 
 
@@ -501,7 +502,9 @@ def build_lvdash_from_pbit(
                                 measures_by_name[mname.strip().lower()] = (tname, mexpr)
                 if "Report/Layout" in zf.namelist():
                     layout_doc = json.loads(zf.read("Report/Layout").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
-                    pbi_sections = layout_doc.get("sections") or []
+                    pbi_sections = [
+                        sec for _, sec in sorted(enumerate(layout_doc.get("sections") or []), key=lambda pair: page_order_key(pair[1], pair[0]))
+                    ]
         except Exception:
             pass
 
@@ -512,7 +515,15 @@ def build_lvdash_from_pbit(
         pbi_sections = [{"displayName": "Overview", "visualContainers": []}]
 
     # Filter out hidden tooltip-only pages if normal pages exist
-    visible_sections = [s for s in pbi_sections if str(s.get("displayName", "")).lower() != "tooltip"]
+    def _hidden(section: dict[str, Any]) -> bool:
+        raw = section.get("config")
+        try:
+            cfg = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except Exception:
+            cfg = {}
+        return int(cfg.get("visibility", 0) or 0) == 1
+
+    visible_sections = [s for s in pbi_sections if str(s.get("displayName", "")).lower() != "tooltip" and not _hidden(s)]
     if visible_sections:
         pbi_sections = visible_sections
 

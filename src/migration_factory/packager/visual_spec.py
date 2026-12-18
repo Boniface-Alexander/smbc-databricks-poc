@@ -17,6 +17,13 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from migration_factory.packager.visual_blueprint import (
+    blueprint_lines,
+    model_field_index,
+    page_order_key,
+    visual_blueprint,
+)
+
 _HEX_RE = re.compile(r"#([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
 
 # Standard neutral/chrome greys & pure black/white that shouldn't crowd out chart series colors
@@ -165,6 +172,7 @@ def extract_visual_spec(
     report_json: dict[str, Any],
     static_resources: dict[str, bytes] | None = None,
     report_name: str = "",
+    model_bim: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extracts Power BI theme, brand/series color palette, chart inventory, and per-page layout."""
     static_res = static_resources or {}
@@ -248,7 +256,9 @@ def extract_visual_spec(
     all_explicit_colors: list[str] = []
     pages_out: list[dict[str, Any]] = []
 
-    for s_idx, sec in enumerate(report_json.get("sections") or []):
+    model_index = model_field_index(model_bim)
+    ordered_sections = [sec for _, sec in sorted(enumerate(report_json.get("sections") or []), key=lambda pair: page_order_key(pair[1], pair[0]))]
+    for s_idx, sec in enumerate(ordered_sections):
         page_name = str(sec.get("displayName") or f"Page {s_idx + 1}")
         # Skip hidden tooltip / drillthrough-only helper pages so Genie Code doesn't create junk tabs
         sec_cfg_raw = sec.get("config")
@@ -421,6 +431,9 @@ def extract_visual_spec(
                     "fields": proj_fields[:8],
                     "filters": _parse_pbi_filters(vc.get("filters")),
                     "colors": [h for h in dp_colors if not _is_low_saturation_grey(h)][:6],
+                    "blueprint": visual_blueprint(
+                        sv, model_index, theme_data_colors, fg_color or "#000000", bg_color or "#FFFFFF"
+                    ),
                 }
             )
 
@@ -527,10 +540,13 @@ def extract_visual_spec_from_pbit(pbit_path: str | Path, report_name: str = "") 
         return extract_visual_spec({}, {}, report_name=report_name)
     report_json: dict[str, Any] = {}
     static_res: dict[str, bytes] = {}
+    model_bim: dict[str, Any] = {}
     try:
         with zipfile.ZipFile(p, "r") as zf:
             for member in zf.namelist():
-                if member == "Report/Layout":
+                if member == "DataModelSchema":
+                    model_bim = json.loads(zf.read(member).decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                elif member == "Report/Layout":
                     raw = zf.read(member)
                     try:
                         txt = raw.decode("utf-16-le")
@@ -541,7 +557,7 @@ def extract_visual_spec_from_pbit(pbit_path: str | Path, report_name: str = "") 
                     static_res[member] = zf.read(member)
     except Exception:
         pass
-    return extract_visual_spec(report_json, static_res, report_name=report_name)
+    return extract_visual_spec(report_json, static_res, report_name=report_name, model_bim=model_bim)
 
 
 def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None = None) -> str:
@@ -566,31 +582,28 @@ def format_visual_spec_for_prompt(spec: dict[str, Any], pdf_filename: str | None
     rep_filters = spec.get("report_filters") or []
     if rep_filters:
         lines.append(f"      Report Filters: {'; '.join(rep_filters[:5])}")
-    for pg in pages[:5]:
-        v_parts: list[str] = []
-        for v in (pg.get("visuals") or [])[:8]:
-            gw = v.get("grid_w")
-            tags: list[str] = []
-            if gw:
-                tags.append(f"w={gw}/6")
-            if v.get("is_percentage"):
-                tags.append("% format + labels")
-            if v.get("needs_chronological_sort"):
-                tags.append("sort chronologically by MonthNumber")
-            if v.get("colors"):
-                tags.append(f"colors: {'/'.join(v['colors'][:3])}")
-            tag_str = f" [{', '.join(tags)}]" if tags else ""
-            v_parts.append(f"{v['visual_type']}({v['title'][:28]}){tag_str}")
-        v_brief = ", ".join(v_parts)
+    lines.append(
+        "      Recreate the pages below in exactly this order, as tabs with the same names. Within a page, keep the visuals in"
+        " the order listed (top-left to bottom-right). Apply each value's number format, display units, series colours,"
+        " data labels and sort order exactly as listed; never show raw unformatted decimals or a value cut off with an ellipsis."
+    )
+    for page_no, pg in enumerate(pages, start=1):
         slicers = [s["title"] for s in (pg.get("slicers") or [])]
         pg_flts = pg.get("page_filters") or []
-        extras: list[str] = []
+        header = f"      Page {page_no} '{pg['page_name']}'"
+        if pg.get("header_texts"):
+            header += f" | heading text: {' / '.join(pg['header_texts'][:2])}"
         if slicers:
-            extras.append(f"Slicers: {', '.join(slicers[:4])}")
+            header += f" | slicers: {', '.join(slicers[:6])}"
         if pg_flts:
-            extras.append(f"Filters: {'; '.join(pg_flts[:3])}")
-        extra_txt = f" | {' | '.join(extras)}" if extras else ""
-        if v_brief or extras:
-            lines.append(f"      Page '{pg['page_name']}': {v_brief}{extra_txt}")
+            header += f" | page filters: {'; '.join(pg_flts[:3])}"
+        lines.append(header)
+        ordered = sorted(pg.get("visuals") or [], key=lambda v: (round(float(v.get("y") or 0) / 40), float(v.get("x") or 0)))
+        for v_no, v in enumerate(ordered, start=1):
+            detail = blueprint_lines(v, v_no)
+            if detail:
+                lines.extend(detail)
+            else:
+                lines.append(f"        {v_no}. {v['visual_type']} ({v['title'][:40]})")
     return "\n".join(lines)
 
