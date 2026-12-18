@@ -482,6 +482,26 @@ def extract_visual_spec(
     }
 
 
+def render_pdf_bytes_to_pngs(pdf_bytes: bytes, max_pages: int = 30, width_px: int = 1600) -> list[bytes]:
+    """Renders PDF pages to PNG bytes with the self-contained pdfium engine (no system tools needed)."""
+    import io
+
+    import pypdfium2 as pdfium
+
+    pages: list[bytes] = []
+    document = pdfium.PdfDocument(pdf_bytes)
+    try:
+        for index in range(min(len(document), max_pages)):
+            page = document[index]
+            image = page.render(scale=width_px / max(page.get_width(), 1)).to_pil()
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG", optimize=True)
+            pages.append(buffer.getvalue())
+    finally:
+        document.close()
+    return pages
+
+
 def render_pdf_to_pngs(pdf_path: str | Path, out_dir: str | Path | None = None, max_pages: int = 3) -> list[str]:
     """Renders up to `max_pages` of a Power BI reference PDF to PNG files for `genie exec -i` visual grounding."""
     p = Path(pdf_path)
@@ -494,6 +514,18 @@ def render_pdf_to_pngs(pdf_path: str | Path, out_dir: str | Path | None = None, 
     existing = sorted(str(f) for f in target_dir.glob(f"{stem}_page*.png") if f.is_file() and f.stat().st_size > 0)
     if existing:
         return existing[:max_pages]
+
+    try:
+        rendered_pages = render_pdf_bytes_to_pngs(p.read_bytes(), max_pages=max_pages)
+    except Exception:
+        rendered_pages = []
+    if rendered_pages:
+        out_paths: list[str] = []
+        for page_no, png in enumerate(rendered_pages, start=1):
+            out_png = target_dir / f"{stem}_page{page_no:02d}.png"
+            out_png.write_bytes(png)
+            out_paths.append(str(out_png))
+        return out_paths
 
     # 1. Prefer pdftoppm (poppler) for multi-page rendering when installed
     pdftoppm = shutil.which("pdftoppm")

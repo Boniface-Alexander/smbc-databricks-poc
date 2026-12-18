@@ -497,7 +497,6 @@ class LiveDatabricksClient:
             json={
                 "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 "max_tokens": 4000,
-                "temperature": 0,
             },
             timeout=120.0,
         )
@@ -675,10 +674,9 @@ class LiveDatabricksClient:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": content_parts},
                 ],
-                "temperature": 0,
-                "max_tokens": 1200,
+                "max_tokens": 4000,
             },
-            timeout=90.0,
+            timeout=180.0,
         )
         if resp.status_code != 200:
             raise RuntimeError(f"Vision endpoint '{endpoint}' returned HTTP {resp.status_code}: {resp.text[:200]}")

@@ -41,6 +41,10 @@ class FactorySettings(BaseSettings):
     )
     default_approval_expiry_days: int = Field(default=7)
     default_dim_date_table: str = Field(default="prod_gold.common.dim_date")
+    vision_endpoint: str = Field(
+        default="databricks-claude-opus-5",
+        description="Model serving endpoint that describes each Power BI page image in text, because Genie Code cannot open images from a volume; empty turns it off",
+    )
     dashboard_folder: str = Field(
         default="/Workspace/Shared/bi-migration-factory",
         description="Workspace folder Genie Code saves migrated dashboards in; the app's identity needs edit access to it",

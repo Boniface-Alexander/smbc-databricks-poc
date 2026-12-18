@@ -610,12 +610,23 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(bar_widget["spec"]["encodings"]["y"]["scale"]["type"], "categorical")
 
         # Attach manual PDF and verify prompt + ZIP bundling
-        fake_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"
+        import io
+
+        import pypdfium2 as pdfium
+
+        pdf_doc = pdfium.PdfDocument.new()
+        pdf_doc.new_page(640, 360)
+        pdf_doc.new_page(640, 360)
+        pdf_buffer = io.BytesIO()
+        pdf_doc.save(pdf_buffer)
+        fake_pdf = pdf_buffer.getvalue()
         run = self.svc.attach_pdf_to_item(run.run_id, wave2_item.item_id, fake_pdf, "engineer@bank.com", "req_clr_7")
         w2_after = next(b for b in run.batches if b.wave == 2)
         self.assertIn("sales_exec.pdf", w2_after.generated_prompt)
         self.assertIn("#D9593D", w2_after.generated_prompt)
-        self.assertIn(staged_shots[1], w2_after.generated_prompt)
+        rendered_shots = next(af for af in w2_after.artifact_files if af["item_id"] == wave2_item.item_id)["screenshot_paths"]
+        self.assertEqual([p.rsplit("/", 1)[-1] for p in rendered_shots], ["sales_exec_page01.png", "sales_exec_page02.png"])
+        self.assertIn(rendered_shots[1], w2_after.generated_prompt)
 
         zpath = self.svc.build_batch_zip(run.run_id, w2_after.batch_id)
         with zipfile.ZipFile(zpath, "r") as zf:
@@ -629,6 +640,30 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         polish = validation["genie_polish_prompt"]
         self.assertIn("Edit the existing draft dashboard in place", polish)
         self.assertIn("Reference — the Power BI report page by page", polish)
+        self.assertIn(f"- `{rendered_shots[0]}`", polish)
+
+        from migration_factory.packager.page_description import describe_page_images, page_descriptions_block
+
+        seen: list[int] = []
+
+        def _fake_vision(_system: str, _user: str, urls: list[str]) -> str:
+            seen.append(len(urls))
+            if len(seen) == 2:
+                raise RuntimeError("HTTP 429")
+            return "Card 'This Year Sales' shows $22M\nPie (no hole), labels value (percent)"
+
+        descriptions = describe_page_images([b"png-1", b"png-2"], _fake_vision, max_workers=1)
+        self.assertEqual(descriptions, ["Card 'This Year Sales' shows $22M\nPie (no hole), labels value (percent)", "(page not described: HTTP 429)"])
+        block = page_descriptions_block("Sales Exec", descriptions, ["Overview", "Detail"])
+        self.assertIn("Page 1 'Overview':\n        Card 'This Year Sales' shows $22M\n        Pie (no hole), labels value (percent)", block)
+        self.assertIn("Page 2 'Detail':\n        (page not described: HTTP 429)", block)
+        self.assertEqual(page_descriptions_block("Sales Exec", []), "")
+        reordered = page_descriptions_block(
+            "Store Sales",
+            ["Title: STORE SALES REPORT New Stores ...", "Title: STORE SALES REPORT Store Sales Overview ..."],
+            ["Store Sales Overview", "New Stores"],
+        )
+        self.assertLess(reordered.index("Page 1 'Store Sales Overview':\n        Title: STORE SALES REPORT Store Sales Overview"), reordered.index("Page 2 'New Stores':\n        Title: STORE SALES REPORT New Stores"))
         self.assertIn("Page 1 '", polish)
         self.assertIn("Save every dashboard in the workspace folder `/Workspace/Shared/bi-migration-factory`", w2_after.generated_prompt)
 

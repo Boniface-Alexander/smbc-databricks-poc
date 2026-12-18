@@ -64,11 +64,13 @@ from migration_factory.models import (
 )
 from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, card_measures_by_title
 from migration_factory.packager.metric_view_builder import MetricViewSpec, build_metric_view_from_pbit
+from migration_factory.packager.page_description import describe_page_images, page_descriptions_block
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager, sha256_file
 from migration_factory.packager.release_bundle import build_release_bundle_yaml
 from migration_factory.packager.visual_spec import (
     extract_visual_spec_from_pbit,
     format_visual_spec_for_prompt,
+    render_pdf_bytes_to_pngs,
     render_pdf_to_pngs,
 )
 from migration_factory.platform.discovery import discover_resources, test_account_connection
@@ -1450,6 +1452,21 @@ class MigrationFactoryService:
             return CheckStatus.FAIL, f"{label} changed after staging: recorded SHA-256 {recorded[:12]}..., now {actual[:12]}...."
         return CheckStatus.PASS, f"{label} re-hashed and matches the recorded SHA-256 ({recorded[:12]}...)."
 
+    def _describe_pages(
+        self, dbx: LiveDatabricksClient | None, local_dir: Path, slug: str, page_images: list[bytes] | None = None
+    ) -> tuple[list[str], str]:
+        endpoint = self.settings.vision_endpoint.strip()
+        images = page_images if page_images is not None else [
+            shot.read_bytes() for shot in sorted((local_dir / "screenshots").glob(f"{slug}_page*.png"))
+        ]
+        if not images:
+            return [], "No page images to describe."
+        if dbx is None or not endpoint:
+            return [], "Page descriptions are off (no Databricks connection or vision endpoint)."
+        descriptions = describe_page_images(images, lambda sp, ut, urls: dbx.invoke_vision_model(endpoint, sp, ut, urls))
+        described = sum(1 for d in descriptions if not d.startswith("(page not described"))
+        return descriptions, f"Described {described}/{len(images)} page(s) with {endpoint}"
+
     @staticmethod
     def _stage_screenshots(
         client: LiveFabricClient | LocalFabricGitClient,
@@ -1459,11 +1476,18 @@ class MigrationFactoryService:
         local_dir: Path,
         dbx: LiveDatabricksClient | None,
         display_vol: str,
+        pdf_bytes: bytes | None = None,
     ) -> tuple[list[str], str]:
         try:
             pages, status = client.export_report_screenshots(workspace_id, report_id)
         except Exception as exc:
-            return [], f"Screenshot export failed: {str(exc)[:160]}"
+            pages, status = [], f"Screenshot export failed: {str(exc)[:160]}"
+        if not pages and pdf_bytes:
+            try:
+                pages = render_pdf_bytes_to_pngs(pdf_bytes)
+                status = f"Rendered {len(pages)} page image(s) from the Power BI PDF ({status})"
+            except Exception as exc:
+                status = f"{status}; rendering the PDF to images failed: {str(exc)[:120]}"
         to_volume = bool(dbx) and display_vol.startswith("/Volumes/")
         staged: list[str] = []
         for page_no, png in enumerate(pages, start=1):
@@ -1992,7 +2016,7 @@ class MigrationFactoryService:
                         with pdf_semaphore:
                             pdf_bytes, pdf_status = client.export_report_pdf(proj.source_workspace_id, rid)
                             screenshot_paths, screenshot_status = self._stage_screenshots(
-                                client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol
+                                client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_bytes
                             )
 
                         san = sanitizer.sanitize(m_bundle, l_bundle, views_28d=1, gold_view_resolved_tables=set(m_bundle.m_expressions.keys()))
@@ -2023,6 +2047,7 @@ class MigrationFactoryService:
                             static_resources=l_bundle.static_resources,
                         )
                         vspec = extract_visual_spec_from_pbit(out_path, report_name=rmeta["name"])
+                        page_descriptions, page_description_status = self._describe_pages(dbx, local_dir, slug)
                         vspec_filename = f"{slug}_visual_spec.json"
                         vspec_path = local_dir / vspec_filename
                         vspec_path.write_text(json.dumps(vspec, indent=2), encoding="utf-8")
@@ -2067,7 +2092,14 @@ class MigrationFactoryService:
                             "report_name": rmeta["name"],
                             "pdf_filename": pdf_filename,
                             "screenshot_paths": screenshot_paths,
-                            "visual_brief": format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None),
+                            "visual_brief": "\n".join(
+                                part
+                                for part in (
+                                    format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None),
+                                    page_descriptions_block(rmeta["name"], page_descriptions, [pg["page_name"] for pg in vspec.get("pages") or []]),
+                                )
+                                if part
+                            ),
                             "artifact": {
                                 "item_id": item_id,
                                 "filename": receipt.filename,
@@ -2084,6 +2116,8 @@ class MigrationFactoryService:
                                 "pdf_status": pdf_status,
                                 "screenshot_paths": screenshot_paths,
                                 "screenshot_status": screenshot_status,
+                                "page_descriptions": page_descriptions,
+                                "page_description_status": page_description_status,
                                 "visual_spec_filename": vspec_filename,
                                 "color_palette": list(vspec.get("color_palette") or [])[:8],
                                 "visual_type_counts": dict(vspec.get("visual_type_counts") or {}),
@@ -2971,11 +3005,21 @@ class MigrationFactoryService:
                     pdf_byte_size = len(pdf_bytes)
                     pdf_filenames.append(pdf_filename)
 
-                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None))
                 report_screenshots, screenshot_status = self._stage_screenshots(
-                    client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol
+                    client, proj.source_workspace_id, rid, slug, local_dir, dbx, display_vol, pdf_bytes
                 )
                 screenshot_paths.extend(report_screenshots)
+                page_descriptions, page_description_status = self._describe_pages(dbx, local_dir, slug)
+                visual_briefs.append(
+                    "\n".join(
+                        part
+                        for part in (
+                            format_visual_spec_for_prompt(vspec, pdf_filename=pdf_filename or None),
+                            page_descriptions_block(rmeta["name"], page_descriptions, [pg["page_name"] for pg in vspec.get("pages") or []]),
+                        )
+                        if part
+                    )
+                )
 
                 uploaded_uc = False
                 upload_error = ""
@@ -3012,6 +3056,8 @@ class MigrationFactoryService:
                         "pdf_status": pdf_status,
                         "screenshot_paths": report_screenshots,
                         "screenshot_status": screenshot_status,
+                        "page_descriptions": page_descriptions,
+                        "page_description_status": page_description_status,
                         "visual_spec_filename": vspec_filename,
                         "color_palette": list(vspec.get("color_palette") or [])[:8],
                         "visual_type_counts": dict(vspec.get("visual_type_counts") or {}),
@@ -3802,6 +3848,22 @@ class MigrationFactoryService:
             polish_lines.append(f"Verified Unity Catalog tables/views in `{uc_fqn_prefix}`: {', '.join(f'`{t}`' for t in available_tables)}")
         if reference_pdf:
             polish_lines.append(f"Power BI reference (rendered pages): `{reference_pdf}`")
+        page_images = [
+            path
+            for b in run.batches
+            for af in b.artifact_files
+            if af.get("item_id") == item.item_id
+            for path in af.get("screenshot_paths") or []
+        ]
+        page_descriptions = next(
+            (af.get("page_descriptions") for b in run.batches for af in b.artifact_files if af.get("item_id") == item.item_id and af.get("page_descriptions")),
+            [],
+        )
+        if page_descriptions:
+            polish_lines.append(page_descriptions_block(item.display_name, page_descriptions, [pg["page_name"] for pg in vspec.get("pages") or []]))
+        elif page_images:
+            polish_lines.append("Power BI page images (stored in the volume; attach them to this chat if you can view attachments):")
+            polish_lines.extend(f"- `{path}`" for path in page_images)
         polish_lines.append("")
         if report.get("gap_notes"):
             polish_lines.append("Detected Structural Gaps:")
@@ -4037,9 +4099,39 @@ class MigrationFactoryService:
         visual_briefs: list[str] = []
         report_names: list[str] = []
 
+        rendered_paths: list[str] = []
+        rendered_status = ""
+        try:
+            rendered = render_pdf_bytes_to_pngs(pdf_bytes)
+        except Exception as exc:
+            rendered, rendered_status = [], f"Rendering the PDF to images failed: {str(exc)[:120]}"
+        for page_no, png in enumerate(rendered, start=1):
+            shots_dir = pbit_path.parent / "screenshots"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            name = f"{pbit_path.stem}_page{page_no:02d}.png"
+            (shots_dir / name).write_bytes(png)
+            volume_path = f"{batch.volume_path}/screenshots/{name}"
+            if dbx and batch.volume_path.startswith("/Volumes/"):
+                try:
+                    uploaded, _ = dbx.upload_file_to_volume(shots_dir / name, volume_path)
+                except Exception:
+                    uploaded = False
+                if not uploaded:
+                    continue
+            rendered_paths.append(volume_path)
+        rendered_descriptions: list[str] = []
+        if rendered:
+            rendered_status = f"Rendered {len(rendered_paths)} page image(s) from the attached PDF"
+            rendered_descriptions, _ = self._describe_pages(dbx, pbit_path.parent, pbit_path.stem, rendered)
+
         for art in batch.artifact_files:
             entry = dict(art)
             if entry.get("item_id") == item_id:
+                if rendered_paths:
+                    entry["screenshot_paths"] = rendered_paths
+                    entry["screenshot_status"] = rendered_status
+                if rendered_descriptions:
+                    entry["page_descriptions"] = rendered_descriptions
                 entry["pdf_filename"] = pdf_path.name
                 entry["pdf_byte_size"] = len(pdf_bytes)
                 entry["pdf_uploaded_to_uc"] = pdf_uploaded
@@ -4052,7 +4144,16 @@ class MigrationFactoryService:
             if it_obj and it_obj.artifact_path and Path(it_obj.artifact_path).exists():
                 report_names.append(it_obj.display_name)
                 vspec = extract_visual_spec_from_pbit(it_obj.artifact_path, report_name=it_obj.display_name)
-                visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None))
+                visual_briefs.append(
+                    "\n".join(
+                        part
+                        for part in (
+                            format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None),
+                            page_descriptions_block(it_obj.display_name, entry.get("page_descriptions") or [], [pg["page_name"] for pg in vspec.get("pages") or []]),
+                        )
+                        if part
+                    )
+                )
 
         if batch.wave == 2:
             genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path, dashboard_folder=self.settings.dashboard_folder)

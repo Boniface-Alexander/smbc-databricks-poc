@@ -102,7 +102,7 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
         gaps.append(f"Turn on data labels for {label}.")
     extras = bp.get("extras") or {}
     if extras.get("sentiment_colors") and target.get("lakeview_type") == "waterfall" and '"color"' not in encoding_blob:
-        gaps.append(f"Colour {label} like Power BI: {extras['sentiment_colors'] if isinstance(extras['sentiment_colors'], str) else ', '.join(f'{k}={v}' for k, v in extras['sentiment_colors'].items())}.")
+        gaps.append(f"Colour {label} with a colour scale split at zero (decreases red, increases green), the closest AI/BI equivalent of Power BI's waterfall colours.")
     if extras.get("row_hierarchy") and target.get("lakeview_type") != "pivot":
         gaps.append(f"Rebuild {label} as a pivot with rows {' > '.join(extras['row_hierarchy'])}, formatted values and a grand total.")
     return gaps
