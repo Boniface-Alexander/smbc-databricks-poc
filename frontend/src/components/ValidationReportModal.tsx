@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, Sparkles, Terminal, Upload, X } from 'lucide-react';
+import { CheckCircle2, Copy, Download, ExternalLink, Sparkles, Terminal, Upload, X } from 'lucide-react';
 import { api } from '../api';
 import type { GenieCliJob, ValidationReportResponse } from '../types';
 
@@ -312,7 +312,10 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                             className="sb-btn-secondary"
                             style={{ height: 28, fontSize: 11.5 }}
                             onClick={() => {
-                              navigator.clipboard?.writeText(report.genie_polish_prompt);
+                              const extra = customPolishNotes.trim();
+                              navigator.clipboard?.writeText(
+                                extra ? `${report.genie_polish_prompt}\n\nAdditional Operator Instructions:\n${extra}` : report.genie_polish_prompt
+                              );
                               setCopied(true);
                               setTimeout(() => setCopied(false), 1800);
                             }}
@@ -320,11 +323,31 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                             <Copy size={12} /> {copied ? 'Copied ✓' : 'Copy Fix Prompt'}
                           </button>
                         )}
+                        {!report.genie_cli?.installed && report.target_dashboard_url && (
+                          <a
+                            className="sb-btn-secondary"
+                            style={{ height: 28, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none' }}
+                            href={report.target_dashboard_url}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            <ExternalLink size={12} /> Open dashboard in Databricks
+                          </a>
+                        )}
                       </div>
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--sb-text-secondary)', marginBottom: 8 }}>
-                      Automatically attaches your source Power BI visual reference &amp; uploaded Databricks screenshot via{' '}
-                      <code>genie exec -i</code> to fix theme colors, chronological month sorting, <code>%</code> formulas/labels, and grid widths.
+                      {report.genie_cli?.installed ? (
+                        <>
+                          Automatically attaches your source Power BI visual reference &amp; uploaded Databricks screenshot via{' '}
+                          <code>genie exec -i</code> to fix theme colors, chronological month sorting, <code>%</code> formulas/labels, and grid widths.
+                        </>
+                      ) : (
+                        <>
+                          Copy the fix prompt, open the dashboard in Databricks, open Genie Code on it and paste. It lists every gap the audit
+                          found, the Power BI reference for each page and visual, and the limits AI/BI cannot match.
+                        </>
+                      )}
                     </div>
                     <input
                       className="sb-input"

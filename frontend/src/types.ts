@@ -456,6 +456,7 @@ export interface ValidationReportResponse {
   report_name: string;
   target_dashboard_id: string;
   target_dashboard_name: string;
+  target_dashboard_url?: string;
   has_live_dashboard: boolean;
   overall_accuracy_score: number;
   scores: {

@@ -625,6 +625,13 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("sales_exec_visual_spec.json", names)
         self.assertIn("screenshots/sales_exec_page02.png", names)
 
+        validation = self.svc.get_item_validation_report(run.run_id, wave2_item.item_id)
+        polish = validation["genie_polish_prompt"]
+        self.assertIn("Edit the existing draft dashboard in place", polish)
+        self.assertIn("Reference — the Power BI report page by page", polish)
+        self.assertIn("Page 1 '", polish)
+        self.assertIn("Save every dashboard in the workspace folder `/Workspace/Shared/bi-migration-factory`", w2_after.generated_prompt)
+
     def test_direct_automated_compiles_metric_view_and_binds_dashboard(self) -> None:
         from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, card_measures_by_title
         from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit

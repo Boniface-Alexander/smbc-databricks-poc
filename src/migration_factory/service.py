@@ -1811,7 +1811,7 @@ class MigrationFactoryService:
         mappings = self.repo.get_mappings(proj.project_id)
         sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
-        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root, dashboard_folder=self.settings.dashboard_folder)
 
         try:
             volume_status_msg = ""
@@ -2500,7 +2500,7 @@ class MigrationFactoryService:
             self.repo.update_manifest_state(manifest.manifest_id, ManifestState.CONSUMED, manifest.version)
 
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
-        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+        genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root, dashboard_folder=self.settings.dashboard_folder)
         local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=1)
         sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
 
@@ -2878,7 +2878,7 @@ class MigrationFactoryService:
 
             # Stage Wave 2: Extract live reports + assemble real clean .pbit files + upload to Databricks UC Volume
             uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
-            genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root)
+            genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root, dashboard_folder=self.settings.dashboard_folder)
             local_dir, display_vol = genie.wave_volume_paths(run_id, wave=2, batch_no=1)
             volume_status_msg = ""
             if dbx and uc_vol_root.startswith("/Volumes/"):
@@ -3744,25 +3744,15 @@ class MigrationFactoryService:
         report["vision_qa"] = vision_qa
         report["genie_cli"] = detect_genie_cli()
         report["polish_job"] = self.cli_runner.get_batch_job(f"polish_{item_id}")
+        report["genie_polish_prompt"] = self._build_polish_request(run, item, report)[0]
+        report["target_dashboard_url"] = (
+            f"https://{dbx.host}/dashboardsv3/{report['target_dashboard_id']}" if dbx and report.get("target_dashboard_id") else ""
+        )
         return report
 
-    def polish_item_via_genie_cli(
-        self,
-        *,
-        run_id: str,
-        item_id: str,
-        custom_instructions: str = "",
-        actor: str = "operator@useready.com",
-        correlation_id: str = "",
-    ) -> dict[str, Any]:
-        """Runs a targeted `genie exec -i <source> -i <target>` polish pass to fix visual, color, sort & formula gaps."""
-        run = self.repo.get_run(run_id)
-        if not run:
-            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
-        item = next((i for i in run.items if i.item_id == item_id), None)
-        if not item:
-            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
-
+    def _build_polish_request(
+        self, run: MigrationRunRecord, item: MigrationItemRecord, report: dict[str, Any], custom_instructions: str = ""
+    ) -> tuple[str, list[str]]:
         proj = self.repo.get_project(run.project_id)
         target_catalog = (proj.target_catalog if proj else "").strip()
         target_schema = (proj.target_schema if proj else "").strip()
@@ -3783,7 +3773,6 @@ class MigrationFactoryService:
                 pass
         uc_fqn_prefix = f"{target_catalog}.{target_schema}" if (target_catalog and target_schema) else target_catalog
 
-        report = self.get_item_validation_report(run_id, item_id)
         target_ref = report.get("target_dashboard_id") or report.get("target_dashboard_name") or item.display_name
         src_palette = (report.get("colors") or {}).get("source_palette") or []
         vspec = (
@@ -3793,19 +3782,36 @@ class MigrationFactoryService:
         )
         canvas_bg = vspec.get("canvas_background_color") or "#FFFFFF"
         widget_bg = vspec.get("widget_background_color") or "#FFFFFF"
+        reference_pdf = next(
+            (
+                f"{b.volume_path}/{af['pdf_filename']}"
+                for b in run.batches
+                for af in b.artifact_files
+                if af.get("item_id") == item.item_id and af.get("pdf_filename") and af.get("pdf_uploaded_to_uc")
+            ),
+            "",
+        )
 
         polish_lines: list[str] = [
             f"Polish and update live Databricks AI/BI Dashboard `{target_ref}` (Report: `{item.display_name}`) to match the Power BI source faithfully.",
+            "Edit the existing draft dashboard in place: keep its datasets and metric views, do not create new dashboards, tables or metric views, and do not publish.",
         ]
         if uc_fqn_prefix:
             polish_lines.append(f"Target Unity Catalog schema: `{uc_fqn_prefix}`")
         if available_tables:
             polish_lines.append(f"Verified Unity Catalog tables/views in `{uc_fqn_prefix}`: {', '.join(f'`{t}`' for t in available_tables)}")
+        if reference_pdf:
+            polish_lines.append(f"Power BI reference (rendered pages): `{reference_pdf}`")
         polish_lines.append("")
         if report.get("gap_notes"):
             polish_lines.append("Detected Structural Gaps:")
             for g in report["gap_notes"]:
                 polish_lines.append(f"- {g}")
+            polish_lines.append("")
+        if report.get("platform_limits"):
+            polish_lines.append("Known AI/BI limits — keep the closest equivalent and do not spend effort on these:")
+            for limit in report["platform_limits"]:
+                polish_lines.append(f"- {limit}")
             polish_lines.append("")
 
         vision_qa = report.get("vision_qa") or {}
@@ -3825,17 +3831,39 @@ class MigrationFactoryService:
                 "5. Match exact 6-column Lakeview side-by-side grid proportions from the Power BI layout (do not stretch narrow charts to 100% width or clip donut legends).",
             ]
         )
+        if vspec.get("pages"):
+            polish_lines.extend(["", "Reference — the Power BI report page by page and visual by visual; make the dashboard match it:", format_visual_spec_for_prompt(vspec)])
         if custom_instructions.strip():
             polish_lines.extend(["", "Additional Operator Instructions:", custom_instructions.strip()])
 
-        imgs = self._collect_item_image_paths(run, item_id, include_target=True, max_source_images=2)
+        imgs = self._collect_item_image_paths(run, item.item_id, include_target=True, max_source_images=2)
         if imgs:
             polish_lines.append("")
             polish_lines.append(
                 "Compare the attached image(s) carefully (Power BI source screenshot and/or current Databricks screenshot) and close every color, layout, sort, and metric gap directly in the live dashboard."
             )
+        polish_lines.extend(["", "Before finishing, compare each dashboard page with the matching Power BI page and list anything you could not match and why."])
+        return "\n".join(polish_lines), imgs
 
-        prompt = "\n".join(polish_lines)
+    def polish_item_via_genie_cli(
+        self,
+        *,
+        run_id: str,
+        item_id: str,
+        custom_instructions: str = "",
+        actor: str = "operator@useready.com",
+        correlation_id: str = "",
+    ) -> dict[str, Any]:
+        """Runs a targeted `genie exec -i <source> -i <target>` polish pass to fix visual, color, sort & formula gaps."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+        report = self.get_item_validation_report(run_id, item_id)
+        target_ref = report.get("target_dashboard_id") or report.get("target_dashboard_name") or item.display_name
+        prompt, imgs = self._build_polish_request(run, item, report, custom_instructions)
         polish_job_id = f"polish_{item_id}"
         try:
             job = self.cli_runner.start_batch(run_id, polish_job_id, prompt, image_paths=imgs)
@@ -4027,7 +4055,7 @@ class MigrationFactoryService:
                 visual_briefs.append(format_visual_spec_for_prompt(vspec, pdf_filename=entry.get("pdf_filename") or None))
 
         if batch.wave == 2:
-            genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path)
+            genie = TwoWaveGenieEngine(self.settings.staging_root, proj.staging_volume_path, dashboard_folder=self.settings.dashboard_folder)
             validated_mvs = [
                 i.target_object_id
                 for i in run.items

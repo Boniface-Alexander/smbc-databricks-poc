@@ -12,8 +12,18 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
 
 
-def extra_rules(first_rule_no: int, source_workspace: str = "", screenshot_paths: list[str] | None = None) -> str:
+def extra_rules(
+    first_rule_no: int,
+    source_workspace: str = "",
+    screenshot_paths: list[str] | None = None,
+    dashboard_folder: str = "",
+) -> str:
     texts: list[str] = []
+    if dashboard_folder:
+        texts.append(
+            f"Save every dashboard in the workspace folder `{dashboard_folder}` (not your home folder) so the migration "
+            "factory can verify it; keep the dashboard names exactly as the report names."
+        )
     if source_workspace:
         texts.append(
             f"If the Power BI connector is connected, check every measure against the live semantic model in "
@@ -35,8 +45,9 @@ class TwoWaveGenieEngine:
       - Wave 2: Sanitized reports (.pbit) -> AI/BI Dashboards reusing Wave 1 Metric Views
     """
 
-    def __init__(self, staging_root: str, uc_volume_display_root: str | None = None) -> None:
+    def __init__(self, staging_root: str, uc_volume_display_root: str | None = None, dashboard_folder: str = "") -> None:
         self.staging_root = Path(staging_root)
+        self.dashboard_folder = dashboard_folder
         self.uc_volume_display_root = uc_volume_display_root or "/Volumes/semabridge_dev/migration_factory/staging"
 
     def wave_volume_paths(self, run_id: str, wave: int, batch_no: int) -> tuple[Path, str]:
@@ -91,7 +102,7 @@ class TwoWaveGenieEngine:
             f"{pdf_rule}"
             f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
             f"5. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
-            f"{extra_rules(6, source_workspace, screenshot_paths)}"
+            f"{extra_rules(6, source_workspace, screenshot_paths, self.dashboard_folder)}"
         )
 
     def generate_wave1_prompt(
@@ -166,7 +177,7 @@ class TwoWaveGenieEngine:
             f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and enable data labels on bar/column charts.\n"
             f"7. Preserve 6-column Lakeview grid proportions (`w=2/6` beside `w=4/6` as indicated above) so side-by-side charts and matrix/pivot tables stay on the same row instead of stretching full width, and keep donut/pie legends untruncated.\n"
             f"8. Skip hidden Power BI tooltip pages and document any unsupported visual or filter gap."
-            f"{extra_rules(9, source_workspace, screenshot_paths)}"
+            f"{extra_rules(9, source_workspace, screenshot_paths, self.dashboard_folder)}"
         )
 
     def write_handoff_manifest(self, local_dir: Path, payload: dict[str, Any]) -> Path:

@@ -41,6 +41,10 @@ class FactorySettings(BaseSettings):
     )
     default_approval_expiry_days: int = Field(default=7)
     default_dim_date_table: str = Field(default="prod_gold.common.dim_date")
+    dashboard_folder: str = Field(
+        default="/Workspace/Shared/bi-migration-factory",
+        description="Workspace folder Genie Code saves migrated dashboards in; the app's identity needs edit access to it",
+    )
     default_batch_size: int = Field(default=50, ge=2, le=GENIE_BULK_MAX_FILES)
     publish_embed_credentials: bool = Field(
         default=False,
