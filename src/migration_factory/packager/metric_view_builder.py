@@ -40,6 +40,7 @@ from migration_factory.packager.compiler_core import (
     match_uc_table_checked,
     norm_key,
 )
+from migration_factory.packager.pbix_model_reader import read_pbix_model
 
 
 def _slugify(name: str) -> str:
@@ -130,6 +131,9 @@ def _load_model_node(pbit_path: str | Path | None = None, model_bim: dict[str, A
                 if "DataModelSchema" in zf.namelist():
                     doc = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
                     return doc.get("model") or {}
+                pbix_model = read_pbix_model(p)
+                if pbix_model is not None:
+                    return pbix_model
     return {}
 
 

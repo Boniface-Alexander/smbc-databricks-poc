@@ -39,6 +39,7 @@ from migration_factory.packager.compiler_core import (
     safe_id,
 )
 from migration_factory.packager.metric_view_builder import MetricViewSpec
+from migration_factory.packager.pbix_model_reader import read_pbix_model
 from migration_factory.packager.visual_blueprint import page_order_key
 from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
 
@@ -441,9 +442,17 @@ def compile_lvdash_from_pbit(
     if p.exists():
         try:
             with zipfile.ZipFile(p, "r") as zf:
+                model_node: dict[str, Any] = {}
                 if "DataModelSchema" in zf.namelist():
                     schema_doc = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="strict").lstrip("\ufeff"))
                     model_node = schema_doc.get("model") or {}
+                else:
+                    pbix_model = read_pbix_model(p)
+                    if pbix_model is None:
+                        drop_ledger.append(DropRecord(page="*", visual="*", reason="semantic_model_not_readable"))
+                    else:
+                        model_node = pbix_model
+                if model_node:
                     relationships = filter_active_relationships(model_node.get("relationships") or [])
                     max_measures = -1
                     for tbl in model_node.get("tables") or []:
@@ -730,7 +739,7 @@ def compile_lvdash_from_pbit(
                         target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                         m_al = aliases.get(target_m_ent, base_al)
                         m_uc = _match_uc_table(target_m_ent, uc_tables)
-                        sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                        sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
                         title = _extract_visual_title(sv, m_name)
                         if dax_err:
                             drop_ledger.append(DropRecord(page=sec_title, visual=title, reason=dax_err))
@@ -829,7 +838,7 @@ def compile_lvdash_from_pbit(
                     target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                     m_al = aliases.get(target_m_ent, base_al)
                     m_uc = _match_uc_table(target_m_ent, uc_tables)
-                    sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
                     if dax_err and not mv_m_chart:
                         drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=dax_err))
                     y_label = m_name
@@ -1065,7 +1074,7 @@ def compile_lvdash_from_pbit(
                     target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                     m_al = aliases.get(target_m_ent, base_al)
                     m_uc = _match_uc_table(target_m_ent, uc_tables)
-                    sql_agg, _, dax_err = dax_to_sql_agg_checked(measures_dax.get((m_ent, m_name), ""), m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    sql_agg, _, dax_err = dax_to_sql_agg_checked(measures_dax.get((m_ent, m_name), ""), m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
                     if dax_err:
                         drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=dax_err))
                     f_id = _safe_id(m_name, "metric")

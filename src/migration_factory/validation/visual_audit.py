@@ -377,7 +377,10 @@ def build_structural_visual_audit(
         parity_status = "not_measured"
 
     # Weighted Overall Accuracy Score (V4 parity failure acts as a hard ceiling)
-    if not has_target:
+    dataset_count = len(target_doc.get("datasets") or [])
+    is_empty_compile = (not has_target) or (not src_pages) or (dataset_count == 0 and len(tgt_data_widgets) == 0)
+    compile_status = "not_compiled" if is_empty_compile else "compiled"
+    if is_empty_compile:
         overall_score = 0
     elif parity_score is None:
         shape_weighted = 0.20 * pages_score + 0.30 * visuals_score + 0.15 * filters_score + 0.10 * colors_score
@@ -439,6 +442,7 @@ def build_structural_visual_audit(
         "target_dashboard_id": target_dashboard_id,
         "target_dashboard_name": target_dashboard_name or report_name,
         "has_live_dashboard": has_target,
+        "status": compile_status,
         "overall_accuracy_score": overall_score,
         "scores": {
             "pages": pages_score,

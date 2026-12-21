@@ -281,6 +281,8 @@ def dax_to_sql_agg_checked(
     table_cols: list[tuple[str, str]] | None,
     measures_by_name: dict[str, tuple[str, str]] | None = None,
     connected_tables: set[str] | None = None,
+    *,
+    measure_name: str = "",
 ) -> tuple[str, str, str | None]:
     """Translates supported DAX aggregations to Databricks SQL.
 
@@ -288,6 +290,8 @@ def dax_to_sql_agg_checked(
     a null-valued SQL expression with `dax_shape_unsupported` instead of guessing.
     """
     if not dax_expr.strip():
+        if measure_name.strip():
+            return "CAST(NULL AS DOUBLE)", safe_id(measure_name, "missing_measure"), "measure_expression_unavailable"
         # Visual has no DAX measure expression (e.g., implicit column aggregation handled elsewhere)
         return "COUNT(*)", "row_count", None
 

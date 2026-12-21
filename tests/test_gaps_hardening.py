@@ -613,6 +613,170 @@ class TestGapsHardening(unittest.TestCase):
         self.assertIsNone(err_calc)
         self.assertEqual(sql_calc, "SUM(t0.`c1`) / NULLIF(SUM(t0.`c2`), 0)")
 
+    def test_task1_pbix_missing_measure_expression_not_count_star(self) -> None:
+        from migration_factory.packager.compiler_core import dax_to_sql_agg_checked
+
+        sql_m, alias_m, err_m = dax_to_sql_agg_checked("", "t0", [("c1", "double")], measure_name="m1")
+        self.assertEqual(sql_m, "CAST(NULL AS DOUBLE)")
+        self.assertEqual(alias_m, "m1")
+        self.assertEqual(err_m, "measure_expression_unavailable")
+
+        sql_col, alias_col, err_col = dax_to_sql_agg_checked("", "t0", [("c1", "double")])
+        self.assertEqual(sql_col, "COUNT(*)")
+        self.assertEqual(alias_col, "row_count")
+        self.assertIsNone(err_col)
+
+    def test_task2_pbix_model_reader_fallback_and_unreadable_ledger(self) -> None:
+        import pandas as pd
+        from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit
+        from migration_factory.packager.pbix_model_reader import read_pbix_model
+
+        # 1. File without DataModel member -> returns None and logs semantic_model_not_readable
+        no_dm_pbix = Path(self.tmp.name) / "no_dm.pbix"
+        with zipfile.ZipFile(no_dm_pbix, "w") as zf:
+            zf.writestr("Report/Layout", json.dumps({"sections": [{"displayName": "p1", "visualContainers": []}]}).encode("utf-16-le"))
+        self.assertIsNone(read_pbix_model(no_dm_pbix))
+        _, ledger_no_dm = compile_lvdash_from_pbit(no_dm_pbix, "rpt_1", "cat_a", "sch_a")
+        self.assertIn("semantic_model_not_readable", {d["reason"] for d in ledger_no_dm})
+
+        # 2. .pbix with binary DataModel member -> read_pbix_model populates relationships & measures
+        pbix_path = Path(self.tmp.name) / "model_1.pbix"
+        layout_doc = {
+            "sections": [
+                {
+                    "displayName": "p1",
+                    "visualContainers": [
+                        {
+                            "x": 0,
+                            "y": 0,
+                            "width": 400,
+                            "height": 250,
+                            "config": json.dumps(
+                                {
+                                    "singleVisual": {
+                                        "visualType": "barChart",
+                                        "prototypeQuery": {
+                                            "From": [{"Name": "a", "Entity": "t1"}, {"Name": "b", "Entity": "t2"}],
+                                            "Select": [
+                                                {"Column": {"Expression": {"SourceRef": {"Source": "b"}}, "Property": "c2"}, "Name": "t2.c2"},
+                                                {"Measure": {"Expression": {"SourceRef": {"Source": "a"}}, "Property": "m1"}, "Name": "t1.m1"},
+                                            ],
+                                        },
+                                    }
+                                }
+                            ),
+                        }
+                    ],
+                }
+            ]
+        }
+        with zipfile.ZipFile(pbix_path, "w") as zf:
+            zf.writestr("DataModel", b"binary-abf-placeholder")
+            zf.writestr("Report/Layout", json.dumps(layout_doc).encode("utf-16-le"))
+
+        fake_ray = MagicMock()
+        fake_ray.tables = ["t1", "t2"]
+        fake_ray.schema = pd.DataFrame(
+            [
+                {"TableName": "t1", "ColumnName": "k1", "PandasDataType": "int64"},
+                {"TableName": "t1", "ColumnName": "c1", "PandasDataType": "float64"},
+                {"TableName": "t2", "ColumnName": "k1", "PandasDataType": "int64"},
+                {"TableName": "t2", "ColumnName": "c2", "PandasDataType": "object"},
+            ]
+        )
+        fake_ray.dax_measures = pd.DataFrame(
+            [{"TableName": "t1", "Name": "m1", "Expression": "SUM(t1[c1])"}]
+        )
+        fake_ray.relationships = pd.DataFrame(
+            [
+                {
+                    "FromTableName": "t1",
+                    "FromColumnName": "k1",
+                    "ToTableName": "t2",
+                    "ToColumnName": "k1",
+                    "IsActive": True,
+                    "Cardinality": "ManyToOne",
+                    "CrossFilteringBehavior": "OneDirection",
+                }
+            ]
+        )
+
+        with patch("migration_factory.packager.pbix_model_reader.PBIXRay", return_value=fake_ray):
+            model_node = read_pbix_model(pbix_path)
+            assert model_node is not None
+            self.assertTrue(model_node["relationships"])
+            self.assertTrue(any(t["measures"] for t in model_node["tables"]))
+
+            mv_spec = build_metric_view_from_pbit(
+                view_base_name="mv_1",
+                target_catalog="cat_a",
+                target_schema="sch_a",
+                pbit_path=pbix_path,
+            )
+            assert mv_spec is not None
+            self.assertGreaterEqual(mv_spec.measure_count, 1)
+            self.assertGreaterEqual(mv_spec.join_count, 1)
+
+            lvdash_str, _ = compile_lvdash_from_pbit(pbix_path, "rpt_1", "cat_a", "sch_a")
+            lvdash_doc = json.loads(lvdash_str)
+            sql_all = "\n".join(lvdash_doc["datasets"][0]["queryLines"])
+            self.assertIn("SUM(t0.`c1`)", sql_all)
+            self.assertIn("LEFT JOIN `cat_a`.`sch_a`.`t2`", sql_all)
+
+    def test_task3_empty_compile_scores_zero_not_compiled(self) -> None:
+        empty_dash = json.dumps(
+            {
+                "datasets": [],
+                "pages": [{"name": "p0", "displayName": "Overview", "pageType": "PAGE_TYPE_CANVAS", "layout": []}],
+            }
+        )
+        empty_audit = build_structural_visual_audit(
+            report_name="rpt_empty",
+            source_visual_spec={"pages": []},
+            target_serialized_dashboard=empty_dash,
+            parity_records=[],
+        )
+        self.assertEqual(empty_audit["overall_accuracy_score"], 0)
+        self.assertEqual(empty_audit["status"], "not_compiled")
+
+        non_empty_spec = {
+            "pages": [
+                {
+                    "page_name": "p1",
+                    "slicers": [],
+                    "visuals": [{"visual_type": "card", "title": "m1", "blueprint": {"title": "m1", "databricks_widget": "counter"}}],
+                }
+            ],
+            "color_palette": ["#112233"],
+        }
+        non_empty_dash = json.dumps(
+            {
+                "datasets": [{"name": "ds1", "displayName": "m1", "queryLines": ["SELECT 1"]}],
+                "uiSettings": {"theme": {"visualizationColors": ["#112233"]}},
+                "pages": [
+                    {
+                        "name": "p1",
+                        "displayName": "p1",
+                        "pageType": "PAGE_TYPE_CANVAS",
+                        "layout": [
+                            {
+                                "widget": {"name": "w1", "spec": {"version": 2, "widgetType": "counter", "frame": {"showTitle": True, "title": "m1"}}},
+                                "position": {"x": 0, "y": 0, "width": 2, "height": 3},
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        ok_audit = build_structural_visual_audit(
+            report_name="rpt_ok",
+            source_visual_spec=non_empty_spec,
+            target_serialized_dashboard=non_empty_dash,
+            parity_records=[],
+        )
+        self.assertEqual(ok_audit["status"], "compiled")
+        self.assertEqual(ok_audit["overall_accuracy_score"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()
