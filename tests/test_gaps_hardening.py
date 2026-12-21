@@ -283,9 +283,18 @@ class TestGapsHardening(unittest.TestCase):
         self.assertEqual(dep["dashboard_id"], "dash_123")
         # ensure_workspace_folder + create + publish
         self.assertGreaterEqual(mock_http.post.call_count, 2)
-        ok, msg = client.set_dashboard_permissions("dash_123")
+        ok_skip, msg_skip = client.set_dashboard_permissions("dash_123")
+        self.assertTrue(ok_skip)
+        self.assertIn("creator-only", msg_skip)
+        mock_http.patch.assert_not_called()
+
+        ok, msg = client.set_dashboard_permissions(
+            "dash_123",
+            [{"group_name": "hr_analysts", "permission_level": "CAN_READ"}],
+        )
         self.assertTrue(ok)
         self.assertIn("ACL", msg)
+        mock_http.patch.assert_called_once()
 
     def test_gap6_sql_smoke_test_blocks_bad_query(self) -> None:
         dbx = MagicMock()
@@ -392,6 +401,72 @@ class TestGapsHardening(unittest.TestCase):
         iq = AgentMigratorIQ(self.svc)
         with self.assertRaises(GovernanceError):
             iq.propose("missing_proj", "u@b.com", "c1")
+
+    def test_remaining_modules_extractors_security_qa_and_readiness_insights(self) -> None:
+        from migration_factory.extractors.fabric_extractors import FabricGitExtractor
+        from migration_factory.platform.readiness_insights import (
+            remediation_impact,
+            report_gap_keys,
+            semantic_model_view,
+        )
+        from migration_factory.validation.security_qa import (
+            build_security_checks,
+            model_fingerprint,
+            rls_roles,
+        )
+
+        # fabric_extractors
+        git_root = Path(self.tmp.name) / "git_ext"
+        m_dir = git_root / "WS1" / "Sales.SemanticModel"
+        m_dir.mkdir(parents=True)
+        bim = {
+            "model": {
+                "tables": [{"name": "Fact", "columns": [{"name": "Amt", "dataType": "double"}]}],
+                "roles": [{"name": "RegionFilter", "tablePermissions": [{"name": "Fact", "filterExpression": "[Region] = \"US\""}]}],
+            }
+        }
+        (m_dir / "model.bim").write_text(json.dumps(bim), encoding="utf-8")
+        bundle = FabricGitExtractor(git_root).fetch_model("WS1", "Sales")
+        self.assertEqual(bundle.model_id, "Sales")
+        self.assertIn("Fact", [t["name"] for t in bundle.tmsl_bim["model"]["tables"]])
+
+        # security_qa
+        fp = model_fingerprint(bim)
+        self.assertTrue(fp)
+        roles = rls_roles(bim)
+        self.assertEqual(roles[0]["name"], "RegionFilter")
+        sec_checks = build_security_checks(
+            roles=roles,
+            roles_error="",
+            uc_row_filters=[],
+            grants=[],
+            grants_error="",
+            schema_fqn="cat.sch",
+            embed_credentials=False,
+            staged_fingerprint=fp,
+            current_fingerprint=fp,
+            drift_error="",
+            signoff=None,
+        )
+        self.assertTrue(any(c["code"] == "RLS_ROLES" for c in sec_checks))
+
+        # readiness_insights
+        reps = [
+            {
+                "report_id": "r1",
+                "report_name": "HR Report",
+                "model_id": "m1",
+                "model_name": "HR Model",
+                "status": "missing_tables",
+                "tables": [
+                    {"pbi_table": "Employee", "status": "missing"},
+                    {"pbi_table": "Fact", "status": "partial", "columns": [{"pbi_column": "Salary", "available": False}]},
+                ],
+            }
+        ]
+        self.assertTrue(report_gap_keys(reps[0]))
+        self.assertEqual(len(semantic_model_view(reps)), 1)
+        self.assertTrue(remediation_impact(reps))
 
 
 if __name__ == "__main__":

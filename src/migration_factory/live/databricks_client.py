@@ -467,16 +467,17 @@ class LiveDatabricksClient:
         dashboard_id: str,
         access_control_list: list[dict[str, str]] | None = None,
     ) -> tuple[bool, str]:
-        """Applies workspace ACL permissions to a deployed Lakeview dashboard."""
-        acl = access_control_list or [{"group_name": "users", "permission_level": "CAN_READ"}]
+        """Applies explicit workspace ACL permissions to a deployed Lakeview dashboard (never defaults to all 'users')."""
+        if not access_control_list:
+            return True, f"No explicit ACL configured on project; kept creator-only permissions on `{dashboard_id}`."
         resp = self._http.patch(
             f"https://{self.host}/api/2.0/permissions/dashboards/{dashboard_id}",
             headers={**self._headers(), "Content-Type": "application/json"},
-            json={"access_control_list": acl},
+            json={"access_control_list": access_control_list},
             timeout=20.0,
         )
         if resp.status_code in (200, 201):
-            return True, f"Applied {len(acl)} ACL rule(s) on dashboard `{dashboard_id}`."
+            return True, f"Applied {len(access_control_list)} ACL rule(s) on dashboard `{dashboard_id}`."
         try:
             msg = str(resp.json().get("message") or resp.text[:240])
         except Exception:

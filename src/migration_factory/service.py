@@ -3114,6 +3114,7 @@ class MigrationFactoryService:
                         "format": "lvdash_auto",
                         "uploaded_to_uc": check_status == CheckStatus.PASS,
                         "drop_ledger_count": len(drop_ledger),
+                        "drop_ledger": drop_ledger,
                     }
                 )
                 self.repo.save_item(
@@ -3142,7 +3143,17 @@ class MigrationFactoryService:
                             check_code="V1",
                             check_name="Artifact & .lvdash.json Integrity",
                             status=CheckStatus.PASS,
-                            summary=f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json ({len(drop_ledger)} drop/cap note(s)).",
+                            summary=(
+                                f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json"
+                                + (
+                                    f" ({len(drop_ledger)} drop/cap note(s): "
+                                    + "; ".join(f"{d['page']}/{d['visual']}: {d['reason']}" for d in drop_ledger[:5])
+                                    + ")."
+                                    if drop_ledger
+                                    else "."
+                                )
+                            ),
+                            diffs=drop_ledger,
                             executed_at=now,
                         ),
                         ValidationResultRecord(
