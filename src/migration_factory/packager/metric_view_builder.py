@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from migration_factory.packager.compiler_core import (
+    _UNSUPPORTED_DAX_RE,
     camel_to_snake,
     filter_active_relationships,
     is_many_to_many_relationship,
@@ -181,6 +182,8 @@ def _resolve_dax_agg_for_mv(
     """Translates a Power BI DAX measure expression into a Databricks Metric View YAML measure SQL expression."""
     expr = dax_expr.strip()
     if not expr or depth >= 4:
+        return None
+    if _UNSUPPORTED_DAX_RE.search(expr):
         return None
 
     calc_filter = _parse_simple_calculate_filter(expr, entity_path, entity_uc, cols_map)

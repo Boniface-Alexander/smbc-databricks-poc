@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3133,6 +3134,25 @@ class MigrationFactoryService:
                         updated_at=now,
                     )
                 )
+                ledger_dicts = [d if isinstance(d, dict) else d.to_dict() for d in drop_ledger]
+                has_compile_fail = any(
+                    (base := str(d.get("reason") or "").split(":", 1)[0]).endswith("_unsupported")
+                    or base.endswith("_not_found")
+                    or base.endswith("_path_not_found")
+                    for d in ledger_dicts
+                )
+                compile_status = (
+                    CheckStatus.PASS
+                    if not ledger_dicts
+                    else (CheckStatus.FAIL if has_compile_fail else CheckStatus.REVIEW)
+                )
+                top_reasons = Counter(str(d.get("reason") or "") for d in ledger_dicts if d.get("reason")).most_common(3)
+                top_reason_text = ", ".join(f"{r} ({c})" for r, c in top_reasons)
+                compile_summary = (
+                    f"Compiled Lakeview .lvdash.json with {len(ledger_dicts)} drop/cap note(s)"
+                    + (f" — top reasons: {top_reason_text}." if top_reason_text else ".")
+                )
+
                 self._save_validation_results(
                     [
                         ValidationResultRecord(
@@ -3143,17 +3163,20 @@ class MigrationFactoryService:
                             check_code="V1",
                             check_name="Artifact & .lvdash.json Integrity",
                             status=CheckStatus.PASS,
-                            summary=(
-                                f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json"
-                                + (
-                                    f" ({len(drop_ledger)} drop/cap note(s): "
-                                    + "; ".join(f"{d['page']}/{d['visual']}: {d['reason']}" for d in drop_ledger[:5])
-                                    + ")."
-                                    if drop_ledger
-                                    else "."
-                                )
-                            ),
-                            diffs=drop_ledger,
+                            summary=f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json.",
+                            diffs=ledger_dicts,
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V6_COMPILE",
+                            check_name="Lakeview Compile Drop & Unsupported Ledger",
+                            status=compile_status,
+                            summary=compile_summary,
+                            diffs=ledger_dicts,
                             executed_at=now,
                         ),
                         ValidationResultRecord(

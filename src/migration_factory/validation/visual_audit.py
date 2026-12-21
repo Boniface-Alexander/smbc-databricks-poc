@@ -362,6 +362,8 @@ def build_structural_visual_audit(
         colors_score = round(100 * len(colors_matched) / min(len(src_palette), 8))
 
     # 5. Numeric Parity Rollup (V4 / V4_CHART / V4_SLICER)
+    v6_compile_recs = [r for r in parity_records if r.check_code == "V6_COMPILE"]
+    compile_drops = [d for r in v6_compile_recs for d in (r.diffs or [])]
     v4_recs = [r for r in parity_records if r.check_code.startswith("V4")]
     v4_pass = sum(1 for r in v4_recs if r.status == CheckStatus.PASS)
     v4_fail = sum(1 for r in v4_recs if r.status == CheckStatus.FAIL)
@@ -489,6 +491,7 @@ def build_structural_visual_audit(
             ],
         },
         "dataset_count": len(target_doc.get("datasets") or []),
+        "compile_drops": compile_drops,
         "gap_notes": gap_notes,
         "platform_limits": platform_limits,
         "genie_polish_prompt": genie_polish_prompt,

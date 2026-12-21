@@ -114,13 +114,93 @@ def parse_literal_checked(raw_val: str) -> tuple[str | None, str | None]:
 
 _UNSUPPORTED_DAX_RE = re.compile(
     r"\b("
-    r"DIVIDE|SAMEPERIODLASTYEAR|DATEADD|TOTALYTD|TOTALMTD|TOTALQTD|DATESYTD|DATESINPERIOD|"
+    r"SAMEPERIODLASTYEAR|DATEADD|TOTALYTD|TOTALMTD|TOTALQTD|DATESYTD|DATESINPERIOD|"
     r"DATESBETWEEN|PARALLELPERIOD|PREVIOUSMONTH|PREVIOUSQUARTER|PREVIOUSYEAR|"
     r"SWITCH|SUMX|AVERAGEX|MINX|MAXX|COUNTX|COUNTAX|RANKX|PERCENTILEX\.EXC|PERCENTILEX\.INC|"
     r"USERELATIONSHIP|CROSSFILTER|ALL|ALLEXCEPT|ALLSELECTED"
     r")\s*\(",
     re.IGNORECASE,
 )
+
+
+def _split_top_level_args(inner: str) -> list[str]:
+    """Splits a function's argument list on top-level commas, respecting parens, brackets, and quotes."""
+    args: list[str] = []
+    buf: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    quote_char: str | None = None
+    for ch in inner:
+        if quote_char is not None:
+            buf.append(ch)
+            if ch == quote_char:
+                quote_char = None
+            continue
+        if ch in ("'", '"'):
+            quote_char = ch
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            buf.append(ch)
+        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail or args:
+        args.append(tail)
+    return args
+
+
+def _match_outer_call(expr: str, fn_name: str) -> list[str] | None:
+    """If `expr` is a single top-level `<fn_name>(...)` call, returns its split arguments."""
+    m = re.match(rf"^{fn_name}\s*\(", expr.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    s = expr.strip()
+    depth = 0
+    quote_char: str | None = None
+    end_idx = -1
+    for idx in range(m.end() - 1, len(s)):
+        ch = s[idx]
+        if quote_char is not None:
+            if ch == quote_char:
+                quote_char = None
+            continue
+        if ch in ("'", '"'):
+            quote_char = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end_idx = idx
+                break
+    if end_idx != len(s) - 1:
+        return None
+    return _split_top_level_args(s[m.end() : end_idx])
+
+
+def _unwrap_no_filter_calculate(expr: str) -> str:
+    """Unwraps `CALCULATE(<inner>)` when it has no filter arguments."""
+    cur = expr.strip()
+    for _ in range(4):
+        args = _match_outer_call(cur, "CALCULATE")
+        if args is not None and len(args) == 1 and args[0]:
+            cur = args[0].strip()
+        else:
+            break
+    return cur
 
 
 def has_calculate_filter_args(expr: str) -> bool:
@@ -161,6 +241,22 @@ def resolve_dax_expression(
     if has_calculate_filter_args(expr) or _UNSUPPORTED_DAX_RE.search(expr):
         return expr, None, "dax_shape_unsupported"
 
+    unwrapped = _unwrap_no_filter_calculate(expr)
+    div_args = _match_outer_call(unwrapped, "DIVIDE")
+    if div_args is not None:
+        inferred_ent: str | None = None
+        for m_ref in re.findall(r"\[([^\]]+)\]", unwrapped):
+            hit = measures_by_name.get(m_ref.strip().lower())
+            if hit and (not connected_tables or hit[0] in connected_tables):
+                _, sub_ent, _ = resolve_dax_expression(hit[1], measures_by_name, connected_tables, depth + 1)
+                inferred_ent = sub_ent or hit[0]
+                break
+        if not inferred_ent:
+            m_tbl = re.search(r"(?:SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(\s*'?([A-Za-z0-9_ ]+)'?\[", unwrapped, re.IGNORECASE)
+            if m_tbl:
+                inferred_ent = m_tbl.group(1).strip()
+        return unwrapped, inferred_ent, None
+
     for m_ref in re.findall(r"\[([^\]]+)\]", expr):
         hit = measures_by_name.get(m_ref.strip().lower())
         if hit:
@@ -199,7 +295,43 @@ def dax_to_sql_agg_checked(
     if err:
         return "CAST(NULL AS DOUBLE)", "unsupported_dax", err
 
-    expr = expanded.strip()
+    expr = _unwrap_no_filter_calculate(expanded.strip())
+
+    div_args = _match_outer_call(expr, "DIVIDE")
+    if div_args is not None:
+        if len(div_args) not in (2, 3) or not div_args[0] or not div_args[1]:
+            return "CAST(NULL AS DOUBLE)", "unsupported_dax", "dax_shape_unsupported"
+        num_sql, _, num_err = dax_to_sql_agg_checked(
+            div_args[0], alias, table_cols, measures_by_name, connected_tables
+        )
+        if num_err:
+            return "CAST(NULL AS DOUBLE)", "unsupported_dax", num_err
+        den_sql, _, den_err = dax_to_sql_agg_checked(
+            div_args[1], alias, table_cols, measures_by_name, connected_tables
+        )
+        if den_err:
+            return "CAST(NULL AS DOUBLE)", "unsupported_dax", den_err
+        ratio_sql = f"{num_sql} / NULLIF({den_sql}, 0)"
+        if len(div_args) == 3:
+            alt_raw = div_args[2].strip()
+            if not alt_raw:
+                return "CAST(NULL AS DOUBLE)", "unsupported_dax", "dax_shape_unsupported"
+            if re.match(r"^BLANK\s*\(\s*\)$", alt_raw, re.IGNORECASE):
+                alt_sql = "NULL"
+            else:
+                alt_lit, _ = parse_literal_checked(alt_raw)
+                if alt_lit is not None:
+                    alt_sql = alt_lit
+                else:
+                    alt_agg, _, alt_err = dax_to_sql_agg_checked(
+                        alt_raw, alias, table_cols, measures_by_name, connected_tables
+                    )
+                    if alt_err:
+                        return "CAST(NULL AS DOUBLE)", "unsupported_dax", alt_err
+                    alt_sql = alt_agg
+            return f"COALESCE({ratio_sql}, {alt_sql})", "divide_ratio", None
+        return ratio_sql, "divide_ratio", None
+
     patterns: list[tuple[str, str]] = [
         (r"SUM\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "SUM"),
         (r"AVERAGE\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "AVG"),

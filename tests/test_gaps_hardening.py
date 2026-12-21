@@ -468,6 +468,151 @@ class TestGapsHardening(unittest.TestCase):
         self.assertEqual(len(semantic_model_view(reps)), 1)
         self.assertTrue(remediation_impact(reps))
 
+    def test_task1_v6_compile_persists_drop_ledger_and_compile_drops(self) -> None:
+        pbip_root = Path(self.tmp.name) / "pbip_t1"
+        ws = pbip_root / "ws_1"
+        m_dir = ws / "m_1.SemanticModel"
+        r_dir = ws / "rpt_1.Report"
+        m_dir.mkdir(parents=True)
+        r_dir.mkdir(parents=True)
+        (m_dir / "model.bim").write_text(
+            json.dumps(
+                {
+                    "model": {
+                        "tables": [
+                            {
+                                "name": "t1",
+                                "columns": [
+                                    {"name": "c1", "dataType": "double"},
+                                    {"name": "c2", "dataType": "dateTime"},
+                                ],
+                                "measures": [
+                                    {"name": "m_bad", "expression": "TOTALYTD(SUM(t1[c1]), t1[c2])"},
+                                ],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (r_dir / "definition.pbir").write_text(
+            json.dumps({"datasetReference": {"byPath": {"path": "../m_1.SemanticModel"}}}),
+            encoding="utf-8",
+        )
+        (r_dir / "report.json").write_text(
+            json.dumps(
+                {
+                    "sections": [
+                        {
+                            "displayName": "p1",
+                            "visualContainers": [
+                                {
+                                    "x": 0,
+                                    "y": 0,
+                                    "width": 200,
+                                    "height": 100,
+                                    "config": json.dumps(
+                                        {
+                                            "singleVisual": {
+                                                "visualType": "card",
+                                                "prototypeQuery": {
+                                                    "From": [{"Name": "a", "Entity": "t1"}],
+                                                    "Select": [
+                                                        {
+                                                            "Measure": {
+                                                                "Expression": {"SourceRef": {"Source": "a"}},
+                                                                "Property": "m_bad",
+                                                            },
+                                                            "Name": "t1.m_bad",
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    ),
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        acc = self.svc.save_account(
+            account_id="",
+            name="src_1",
+            plugin_id="fabric_git",
+            auth_mode="local_path",
+            config={"local_repo_path": str(pbip_root)},
+            secrets={},
+            actor="user_1",
+            correlation_id="cor_1",
+        )
+        proj = self.svc.create_project(
+            name="prj_1",
+            execution_mode=ExecutionMode.DIRECT_AUTOMATED,
+            source_mode=SourceMode.FABRIC_GIT,
+            selection_mode=SelectionMode.WORKSPACE,
+            source_account_id=acc.account_id,
+            source_workspace_id="ws_1",
+            source_workspace_name="ws_1",
+            target_catalog="cat_a",
+            target_schema="sch_a",
+            dim_date_table="cat_a.sch_b.dim_1",
+            actor="user_1",
+            correlation_id="cor_2",
+        )
+        mf = self.svc.freeze_manifest(proj.project_id, ["rpt_1"], "user_1", "cor_3")
+        self.svc.approve_manifest(mf.manifest_id, mf.sha256, "cat_a", "sch_a", "user_2", "ok", "cor_4")
+        run = self.svc.start_run(mf.manifest_id, "user_1", "idem_t1", "cor_5")
+
+        ev_list = self.svc.repo.list_validation_results(run.run_id)
+        v6_recs = [e for e in ev_list if e.check_code == "V6_COMPILE"]
+        self.assertEqual(len(v6_recs), 1)
+        rec = v6_recs[0]
+        self.assertEqual(rec.status, CheckStatus.FAIL)
+        self.assertEqual(len(rec.diffs), 1)
+        self.assertEqual(rec.diffs[0]["reason"], "dax_shape_unsupported")
+        self.assertIn("dax_shape_unsupported", rec.summary)
+
+        audit = build_structural_visual_audit(
+            report_name="rpt_1",
+            source_visual_spec={"pages": []},
+            target_serialized_dashboard=None,
+            parity_records=ev_list,
+        )
+        self.assertEqual(len(audit["compile_drops"]), 1)
+        self.assertEqual(audit["compile_drops"][0]["reason"], "dax_shape_unsupported")
+
+    def test_task3_divide_support_and_nested_cases(self) -> None:
+        cols = [("c1", "double"), ("c2", "double"), ("c3", "string")]
+
+        # 1. Two-argument DIVIDE over two SUM aggregations
+        sql2, _, err2 = dax_to_sql_agg_checked("DIVIDE(SUM(t1[c1]), SUM(t1[c2]))", "t0", cols)
+        self.assertIsNone(err2)
+        self.assertEqual(sql2, "SUM(t0.`c1`) / NULLIF(SUM(t0.`c2`), 0)")
+
+        # 2. Three-argument DIVIDE with a literal alternate
+        sql3, _, err3 = dax_to_sql_agg_checked("DIVIDE(SUM(t1[c1]), SUM(t1[c2]), 0)", "t0", cols)
+        self.assertIsNone(err3)
+        self.assertEqual(sql3, "COALESCE(SUM(t0.`c1`) / NULLIF(SUM(t0.`c2`), 0), 0)")
+
+        # 3. DIVIDE with unsupported denominator still returns NULL + reason code
+        sql_bad, _, err_bad = dax_to_sql_agg_checked(
+            "DIVIDE(SUM(t1[c1]), TOTALYTD(SUM(t1[c2]), t1[c3]))", "t0", cols
+        )
+        self.assertEqual(sql_bad, "CAST(NULL AS DOUBLE)")
+        self.assertEqual(err_bad, "dax_shape_unsupported")
+
+        # 4. Nested DIVIDE(SUM(a), SUM(b)) inside CALCULATE with no filter arguments
+        sql_calc, _, err_calc = dax_to_sql_agg_checked(
+            "CALCULATE(DIVIDE(SUM(t1[c1]), SUM(t1[c2])))", "t0", cols
+        )
+        self.assertIsNone(err_calc)
+        self.assertEqual(sql_calc, "SUM(t0.`c1`) / NULLIF(SUM(t0.`c2`), 0)")
+
 
 if __name__ == "__main__":
     unittest.main()
