@@ -31,53 +31,41 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from migration_factory.packager.compiler_core import (
+    camel_to_snake,
+    filter_active_relationships,
+    is_many_to_many_relationship,
+    match_uc_col_checked,
+    match_uc_table_checked,
+    norm_key,
+)
+
 
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower() or "model"
 
 
 def _camel_to_snake(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
-    return re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+    return camel_to_snake(name)
 
 
 def _norm_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    return norm_key(name)
 
 
 def _match_uc_table(pbi_table: str, uc_tables: list[str]) -> str | None:
     """Returns the matching Databricks UC table name, or None if uc_tables is non-empty and no match exists."""
+    table_name, matched = match_uc_table_checked(pbi_table, uc_tables)
     if not uc_tables:
-        return _camel_to_snake(pbi_table)
-    by_exact = {t.lower(): t for t in uc_tables}
-    if pbi_table.lower() in by_exact:
-        return by_exact[pbi_table.lower()]
-    snake = _camel_to_snake(pbi_table)
-    if snake in by_exact:
-        return by_exact[snake]
-    by_norm = {_norm_key(t): t for t in uc_tables}
-    for cand in (pbi_table, f"dim_{pbi_table}", f"col_{pbi_table}"):
-        if _norm_key(cand) in by_norm:
-            return by_norm[_norm_key(cand)]
-    return None
+        return table_name
+    return table_name if matched else None
 
 
 def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]] | None) -> tuple[str, str] | None:
+    col_name, col_type, matched = match_uc_col_checked(pbi_col, uc_cols)
     if not uc_cols:
-        return pbi_col, "string"
-    by_exact = {c.lower(): (c, t) for c, t in uc_cols}
-    if pbi_col.lower() in by_exact:
-        return by_exact[pbi_col.lower()]
-    snake = _camel_to_snake(pbi_col)
-    if snake in by_exact:
-        return by_exact[snake]
-    by_norm = {_norm_key(c): (c, t) for c, t in uc_cols}
-    spelled_out = pbi_col.replace("%", " pct ")
-    for cand in (pbi_col, spelled_out, f"col_{pbi_col}", f"col_{spelled_out}"):
-        if _norm_key(cand) in by_norm:
-            return by_norm[_norm_key(cand)]
-    return None
+        return col_name, col_type
+    return (col_name, col_type) if matched else None
 
 
 def _sql_col(alias_path: str, col: str) -> str:
@@ -308,10 +296,8 @@ def build_metric_view_from_pbit(
 
     relationships = [
         r
-        for r in (model_node.get("relationships") or [])
-        if r.get("isActive", True) is not False
-        and not str(r.get("toTable", "")).startswith("LocalDateTable_")
-        and str(r.get("toTable", "")) != "dim_date"
+        for r in filter_active_relationships(model_node.get("relationships") or [])
+        if not is_many_to_many_relationship(r)
     ]
 
     pbi_tables: dict[str, dict[str, Any]] = {}

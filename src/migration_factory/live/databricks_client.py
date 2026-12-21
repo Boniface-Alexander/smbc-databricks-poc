@@ -447,6 +447,42 @@ class LiveDatabricksClient:
             return None
         return resp.json()
 
+    def ensure_workspace_folder(self, folder_path: str) -> None:
+        """Best-effort creation of a Databricks Workspace folder before deploying dashboards."""
+        clean = str(folder_path or "").strip()
+        if not clean or not clean.startswith("/"):
+            return
+        try:
+            self._http.post(
+                f"https://{self.host}/api/2.0/workspace/mkdirs",
+                headers={**self._headers(), "Content-Type": "application/json"},
+                json={"path": clean},
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+
+    def set_dashboard_permissions(
+        self,
+        dashboard_id: str,
+        access_control_list: list[dict[str, str]] | None = None,
+    ) -> tuple[bool, str]:
+        """Applies workspace ACL permissions to a deployed Lakeview dashboard."""
+        acl = access_control_list or [{"group_name": "users", "permission_level": "CAN_READ"}]
+        resp = self._http.patch(
+            f"https://{self.host}/api/2.0/permissions/dashboards/{dashboard_id}",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            json={"access_control_list": acl},
+            timeout=20.0,
+        )
+        if resp.status_code in (200, 201):
+            return True, f"Applied {len(acl)} ACL rule(s) on dashboard `{dashboard_id}`."
+        try:
+            msg = str(resp.json().get("message") or resp.text[:240])
+        except Exception:
+            msg = resp.text[:240]
+        return False, f"Permissions update failed (HTTP {resp.status_code}): {msg}"
+
     def deploy_lakeview_dashboard(
         self,
         display_name: str,
@@ -463,6 +499,7 @@ class LiveDatabricksClient:
             "warehouse_id": warehouse_id,
         }
         if parent_path:
+            self.ensure_workspace_folder(parent_path)
             payload["parent_path"] = parent_path
         resp = self._http.post(
             f"https://{self.host}/api/2.0/lakeview/dashboards",

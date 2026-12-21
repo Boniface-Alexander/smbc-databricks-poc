@@ -102,6 +102,7 @@ from migration_factory.models import (
 )
 from migration_factory.packager.lvdash_builder import (
     build_lvdash_from_pbit,
+    compile_lvdash_from_pbit,
     card_measures_by_title,
 )
 from migration_factory.packager.metric_view_builder import (
@@ -388,6 +389,80 @@ class MigrationFactoryService:
         proj = self.repo.get_project(run.project_id) if run else None
         snapshot = list(records)
         self._record_history(proj, lambda sink: sink.record_validation(snapshot))
+
+    def _smoke_test_dashboard_datasets(
+        self,
+        dbx: LiveDatabricksClient | None,
+        warehouse_http_path: str,
+        serialized_dashboard: str,
+    ) -> tuple[CheckStatus, str]:
+        """Runs a zero-row `LIMIT 0` SQL smoke test against every compiled dataset before Lakeview deploy."""
+        try:
+            doc = json.loads(serialized_dashboard or "{}")
+        except Exception as exc:
+            return CheckStatus.FAIL, f"Invalid Lakeview dashboard JSON: {exc}"
+        datasets = doc.get("datasets") or []
+        if not datasets:
+            return CheckStatus.PASS, "No SQL datasets in compiled dashboard."
+        if not dbx:
+            return CheckStatus.NOT_APPLICABLE, "Live Databricks SQL Warehouse not configured; SQL smoke test skipped."
+        hp = warehouse_http_path or dbx._resolve_warehouse_http_path()
+        failures: list[str] = []
+        for ds in datasets:
+            ds_name = str(ds.get("displayName") or ds.get("name") or "dataset")
+            sql_text = "\n".join(str(x) for x in (ds.get("queryLines") or [])).strip().rstrip(";")
+            if not sql_text:
+                continue
+            smoke_sql = f"SELECT * FROM ({sql_text}) AS _smoke LIMIT 0"
+            try:
+                dbx.execute_sql(hp, smoke_sql)
+            except Exception as exc:
+                failures.append(f"{ds_name}: {str(exc)[:120]}")
+        if failures:
+            return CheckStatus.FAIL, f"SQL smoke test failed on {len(failures)}/{len(datasets)} dataset(s): {'; '.join(failures[:3])}"
+        return CheckStatus.PASS, f"All {len(datasets)} compiled dataset SQL queries passed LIMIT 0 smoke test."
+
+    def _recompute_run_and_item_states(self, run_id: str) -> None:
+        """Recomputes item and run states from persisted validation results (never leaving FAIL as COMPLETED)."""
+        run = self.repo.get_run(run_id)
+        if not run:
+            return
+        results = self.repo.list_validation_results(run_id)
+        if not results:
+            return
+        by_item: dict[str, list[ValidationResultRecord]] = {}
+        for r in results:
+            by_item.setdefault(r.item_id, []).append(r)
+
+        now = datetime.now(timezone.utc)
+        any_fail = False
+        any_review = False
+        for item in run.items:
+            irecs = by_item.get(item.item_id, [])
+            if not irecs:
+                continue
+            has_fail = any(r.status == CheckStatus.FAIL for r in irecs)
+            has_rev = any(r.status == CheckStatus.REVIEW for r in irecs)
+            any_fail = any_fail or has_fail
+            any_review = any_review or has_rev
+            if has_fail:
+                item.state = "validation_failed"
+                item.updated_at = now
+                self.repo.save_item(item)
+            elif has_rev and item.state not in ("promoted", "handed_off"):
+                item.state = "validation_review"
+                item.updated_at = now
+                self.repo.save_item(item)
+            elif not has_fail and not has_rev and item.state in ("validation_failed", "validation_review"):
+                item.state = "validated"
+                item.updated_at = now
+                self.repo.save_item(item)
+
+        if any_fail or any_review:
+            if run.state in (RunState.COMPLETED, RunState.WAVE2_VALIDATING, RunState.WAVE2_RECONCILING):
+                self.repo.update_run(run_id, RunState.COMPLETED_WITH_EXCEPTIONS, current_wave=run.current_wave)
+        elif run.state == RunState.COMPLETED_WITH_EXCEPTIONS:
+            self.repo.update_run(run_id, RunState.COMPLETED, current_wave=run.current_wave)
 
     def _fetch_model_cached(
         self,
@@ -2956,7 +3031,7 @@ class MigrationFactoryService:
                         )
                 active_mv = deployed_mv_cache.get(mv_cache_key)
 
-                serialized = build_lvdash_from_pbit(
+                serialized, drop_ledger = compile_lvdash_from_pbit(
                     pbit_path=out_pbit,
                     display_name=rmeta["name"],
                     target_catalog=proj.target_catalog,
@@ -2967,11 +3042,20 @@ class MigrationFactoryService:
                     metric_view=active_mv,
                 )
 
+                smoke_status, smoke_summary = self._smoke_test_dashboard_datasets(
+                    dbx, proj.target_warehouse_path, serialized
+                )
                 deployed_id: str | None = None
                 deploy_summary = "Compiled .lvdash.json locally (no target Databricks account configured)."
                 check_status = CheckStatus.REVIEW
+                perm_status = CheckStatus.NOT_APPLICABLE
+                perm_summary = "Workspace permissions check skipped (dashboard not deployed)."
 
-                if dbx:
+                if smoke_status == CheckStatus.FAIL:
+                    any_errors = True
+                    check_status = CheckStatus.FAIL
+                    deploy_summary = f"Skipped Lakeview deploy: {smoke_summary}"
+                elif dbx:
                     prev_id = existing_dashboards.get(name_key(rmeta["name"]), "")
                     prev_json = ""
                     if prev_id:
@@ -2995,10 +3079,12 @@ class MigrationFactoryService:
                         )
                         deploy_summary = f"Updated live Databricks dashboard `{prev_id}` (pre-deploy snapshot saved)."
                     else:
+                        target_folder = getattr(proj, "target_folder", "") or "/Shared/bi-migration-factory"
                         dep = dbx.deploy_lakeview_dashboard(
                             display_name=rmeta["name"],
                             serialized_dashboard=serialized,
                             warehouse_http_path=proj.target_warehouse_path,
+                            parent_path=target_folder,
                         )
                         deployed_id = dep["dashboard_id"]
                         self.repo.save_rollback_snapshot(
@@ -3010,7 +3096,13 @@ class MigrationFactoryService:
                             action_taken="created",
                             previous_payload="",
                         )
-                        deploy_summary = f"Created & published live Databricks dashboard `{deployed_id}`."
+                        deploy_summary = f"Created & published live Databricks dashboard `{deployed_id}` in `{target_folder}`."
+                    if deployed_id:
+                        p_ok, p_msg = dbx.set_dashboard_permissions(
+                            deployed_id, getattr(proj, "dashboard_permissions", None) or None
+                        )
+                        perm_status = CheckStatus.PASS if p_ok else CheckStatus.REVIEW
+                        perm_summary = p_msg
                     check_status = CheckStatus.PASS
 
                 artifacts.append(
@@ -3021,6 +3113,7 @@ class MigrationFactoryService:
                         "byte_size": receipt.byte_size,
                         "format": "lvdash_auto",
                         "uploaded_to_uc": check_status == CheckStatus.PASS,
+                        "drop_ledger_count": len(drop_ledger),
                     }
                 )
                 self.repo.save_item(
@@ -3035,7 +3128,7 @@ class MigrationFactoryService:
                         artifact_sha256=receipt.sha256,
                         artifact_path=receipt.file_path,
                         target_object_id=deployed_id,
-                        state="promoted" if deployed_id else "validated",
+                        state="validation_failed" if smoke_status == CheckStatus.FAIL else ("promoted" if deployed_id else "validated"),
                         updated_at=now,
                     )
                 )
@@ -3049,7 +3142,18 @@ class MigrationFactoryService:
                             check_code="V1",
                             check_name="Artifact & .lvdash.json Integrity",
                             status=CheckStatus.PASS,
-                            summary=f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json.",
+                            summary=f"Sanitized .pbit ({receipt.sha256[:12]}…) compiled to Lakeview .lvdash.json ({len(drop_ledger)} drop/cap note(s)).",
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V6",
+                            check_name="Compiled Dataset SQL Smoke Test (LIMIT 0)",
+                            status=smoke_status,
+                            summary=smoke_summary,
                             executed_at=now,
                         ),
                         ValidationResultRecord(
@@ -3061,6 +3165,17 @@ class MigrationFactoryService:
                             check_name="Direct Lakeview API Deployment",
                             status=check_status,
                             summary=deploy_summary,
+                            executed_at=now,
+                        ),
+                        ValidationResultRecord(
+                            evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            item_id=item_id,
+                            asset_name=rmeta["name"],
+                            check_code="V5",
+                            check_name="Workspace Folder & Permissions",
+                            status=perm_status,
+                            summary=perm_summary,
                             executed_at=now,
                         ),
                     ]
@@ -4358,6 +4473,7 @@ class MigrationFactoryService:
 
         if new_results:
             self._save_validation_results(new_results)
+        self._recompute_run_and_item_states(run_id)
         self.repo.append_audit(actor, "LIVE_NUMERIC_PARITY_EXECUTED", "run", run_id, correlation_id, {"checks": len(new_results)})
         return self.repo.list_validation_results(run_id)
 
@@ -4928,6 +5044,27 @@ class MigrationFactoryService:
                         previous_json = str(cand["serialized_dashboard"])
                     break
 
+        smoke_status, smoke_summary = self._smoke_test_dashboard_datasets(dbx, proj.target_warehouse_path, serialized)
+        now_deploy = datetime.now(timezone.utc)
+        self._save_validation_results(
+            [
+                ValidationResultRecord(
+                    evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                    run_id=run_id,
+                    item_id=item_id,
+                    asset_name=item.display_name,
+                    check_code="V6",
+                    check_name="Compiled Dataset SQL Smoke Test (LIMIT 0)",
+                    status=smoke_status,
+                    summary=smoke_summary,
+                    executed_at=now_deploy,
+                )
+            ]
+        )
+        if smoke_status == CheckStatus.FAIL:
+            self._recompute_run_and_item_states(run_id)
+            raise GovernanceError("DASHBOARD_SQL_SMOKE_TEST_FAILED", smoke_summary, 422)
+
         try:
             if existing_id and previous_json:
                 ok, msg = dbx.restore_lakeview_dashboard(existing_id, serialized, proj.target_warehouse_path)
@@ -4949,10 +5086,12 @@ class MigrationFactoryService:
                     previous_payload=previous_json,
                 )
             else:
+                target_folder = getattr(proj, "target_folder", "") or "/Shared/bi-migration-factory"
                 deployed = dbx.deploy_lakeview_dashboard(
                     display_name=item.display_name,
                     serialized_dashboard=serialized,
                     warehouse_http_path=proj.target_warehouse_path,
+                    parent_path=target_folder,
                 )
                 deployed["action"] = "created"
                 self.repo.save_rollback_snapshot(
@@ -4966,6 +5105,26 @@ class MigrationFactoryService:
                 )
         except Exception as exc:
             raise GovernanceError("DATABRICKS_DEPLOY_FAILED", str(exc), 502) from exc
+
+        p_ok, p_msg = dbx.set_dashboard_permissions(
+            deployed["dashboard_id"], getattr(proj, "dashboard_permissions", None) or None
+        )
+        self._save_validation_results(
+            [
+                ValidationResultRecord(
+                    evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
+                    run_id=run_id,
+                    item_id=item_id,
+                    asset_name=item.display_name,
+                    check_code="V5",
+                    check_name="Workspace Folder & Permissions",
+                    status=CheckStatus.PASS if p_ok else CheckStatus.REVIEW,
+                    summary=p_msg,
+                    executed_at=datetime.now(timezone.utc),
+                )
+            ]
+        )
+        deployed["permissions_summary"] = p_msg
 
         item.target_object_id = deployed["dashboard_id"]
         item.state = "promoted"
@@ -5144,13 +5303,55 @@ class MigrationFactoryService:
             "rollback_results": rollback_results,
         }
 
-    def promote_run(self, run_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+    def promote_run(
+        self,
+        run_id: str,
+        actor: str,
+        correlation_id: str,
+        force_override: bool = False,
+        override_reason: str = "",
+    ) -> dict[str, Any]:
         run = self.repo.get_run(run_id)
         if not run:
             raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
         manifest = self.repo.get_manifest(run.manifest_id)
         proj = self.repo.get_project(run.project_id)
         assert manifest is not None and proj is not None
+
+        included_ids = {i.item_id for i in run.items if i.state != "retired"}
+        failed_checks = [
+            r
+            for r in self.repo.list_validation_results(run_id)
+            if r.item_id in included_ids and r.status == CheckStatus.FAIL
+        ]
+        if failed_checks:
+            if not force_override:
+                codes = ", ".join(sorted({r.check_code for r in failed_checks}))
+                raise GovernanceError(
+                    "PROMOTION_BLOCKED_BY_FAILED_CHECKS",
+                    f"Promotion blocked by {len(failed_checks)} failed validation check(s) ({codes}). "
+                    "Resolve failed checks or pass force_override=True with an audited override_reason.",
+                    409,
+                )
+            if not str(override_reason or "").strip():
+                raise GovernanceError(
+                    "OVERRIDE_REASON_REQUIRED",
+                    "override_reason is required when force_override=True.",
+                    400,
+                )
+            self.repo.append_audit(
+                actor,
+                "PROMOTION_FORCE_OVERRIDE",
+                "run",
+                run_id,
+                correlation_id,
+                {
+                    "override_reason": override_reason.strip(),
+                    "failed_check_ids": [r.evidence_id for r in failed_checks],
+                    "failed_check_codes": sorted({r.check_code for r in failed_checks}),
+                },
+            )
+
         dbx = self._databricks_client(proj)
 
         branch = f"release/migration-{run_id}"
@@ -5185,7 +5386,8 @@ class MigrationFactoryService:
             exported_files.append(str(mv_path))
 
         # Export Dashboards (real serialized_dashboard from Databricks Lakeview API when present, else parsed from .pbit)
-        for item in [i for i in run.items if i.asset_type == "report" and i.state in ("validated", "validation_review", "promoted", "handed_off")]:
+        promotable_states = ("validated", "validation_review", "promoted", "handed_off") + (("validation_failed",) if force_override else ())
+        for item in [i for i in run.items if i.asset_type == "report" and i.state in promotable_states]:
             d_slug = slugify(item.display_name)
             d_path = out_dir / "dashboards" / f"{d_slug}.lvdash.json"
             live_json: str | None = None
@@ -5226,11 +5428,12 @@ class MigrationFactoryService:
 
         now = datetime.now(timezone.utc)
         for item in run.items:
-            if item.state in ("validated", "validation_review"):
+            if item.state in ("validated", "validation_review") or (force_override and item.state == "validation_failed"):
                 item.state = "promoted"
                 item.updated_at = now
                 self.repo.save_item(item)
-        self.repo.update_run(run_id, RunState.COMPLETED, current_wave=2)
+        final_run_state = RunState.COMPLETED_WITH_EXCEPTIONS if failed_checks else RunState.COMPLETED
+        self.repo.update_run(run_id, final_run_state, current_wave=2)
         result = {
             "branch": branch,
             "release_dir": str(out_dir),

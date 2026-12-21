@@ -314,10 +314,10 @@ def build_structural_visual_audit(
 
     if not src_page_names:
         pages_score = 100 if has_target else 0
-    elif has_target and not matched_pages and tgt_canvas_pages:
-        pages_score = min(100, round(100 * min(len(tgt_canvas_pages), len(src_page_names)) / len(src_page_names)))
+    elif not matched_pages:
+        pages_score = 0
     else:
-        pages_score = round(100 * len(matched_pages) / len(src_page_names)) if src_page_names else 100
+        pages_score = round(100 * len(matched_pages) / len(src_page_names))
 
     matching = match_visuals(source_visual_spec, target_doc)
     src_data_visuals = matching["src_data_visuals"]
@@ -366,22 +366,29 @@ def build_structural_visual_audit(
     v4_pass = sum(1 for r in v4_recs if r.status == CheckStatus.PASS)
     v4_fail = sum(1 for r in v4_recs if r.status == CheckStatus.FAIL)
     v4_review = sum(1 for r in v4_recs if r.status == CheckStatus.REVIEW)
+    parity_measured = bool(v4_recs)
     if v4_recs:
-        parity_score = round(100 * (v4_pass + 0.5 * v4_review) / len(v4_recs))
+        parity_score: int | None = round(100 * (v4_pass + 0.5 * v4_review) / len(v4_recs))
+        parity_status = "failed" if v4_fail > 0 else ("review" if v4_review > 0 else "passed")
     else:
-        parity_score = 100 if has_target else 0
+        parity_score = None
+        parity_status = "not_measured"
 
-    # Weighted Overall Accuracy Score
+    # Weighted Overall Accuracy Score (V4 parity failure acts as a hard ceiling)
     if not has_target:
         overall_score = 0
+    elif parity_score is None:
+        shape_weighted = 0.20 * pages_score + 0.30 * visuals_score + 0.15 * filters_score + 0.10 * colors_score
+        overall_score = round(shape_weighted / 0.75)
     else:
-        overall_score = round(
+        raw_overall = round(
             0.20 * pages_score
             + 0.30 * visuals_score
             + 0.15 * filters_score
             + 0.10 * colors_score
             + 0.25 * parity_score
         )
+        overall_score = min(raw_overall, parity_score) if v4_fail > 0 else raw_overall
 
     # Build actionable Genie Code polish prompt for any gaps
     gap_notes: list[str] = []
@@ -413,6 +420,10 @@ def build_structural_visual_audit(
         )
     if src_palette and colors_score < 80:
         gap_notes.append(f"Apply Power BI brand palette to uiSettings.theme.visualizationColors: {', '.join(src_palette[:8])}.")
+    if v4_fail > 0:
+        gap_notes.append(f"Resolve {v4_fail} failed V4 numeric parity check(s) before promotion.")
+    elif has_target and not parity_measured:
+        gap_notes.append("Run live V4 numeric parity checks (data parity is currently not measured).")
 
     genie_polish_prompt = (
         f"Update Databricks AI/BI Dashboard `{target_dashboard_id or target_dashboard_name or report_name}` to resolve these migration gaps:\n"
@@ -459,6 +470,8 @@ def build_structural_visual_audit(
             "matched": colors_matched,
         },
         "parity": {
+            "measured": parity_measured,
+            "status": parity_status,
             "total_checks": len(v4_recs),
             "passed": v4_pass,
             "review": v4_review,
