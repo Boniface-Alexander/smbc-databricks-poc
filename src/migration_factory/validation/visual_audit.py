@@ -97,7 +97,8 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
         b for b in bp.get("bindings") or []
         if b.get("role") in ("Y", "Values", "Data") and (b.get("kind") == "measure" or b.get("aggregation")) and not b.get("is_text") and not str(b.get("format") or "").startswith("date")
     ]
-    if numeric_values and (bp.get("display_units") or "").startswith("auto") and target.get("lakeview_type") == "counter" and "compact" not in encoding_blob:
+    is_percent = "number-percent" in encoding_blob or any(str(b.get("format") or "").startswith("percent") for b in numeric_values)
+    if numeric_values and not is_percent and (bp.get("display_units") or "").startswith("auto") and target.get("lakeview_type") == "counter" and "compact" not in encoding_blob:
         gaps.append(f"Show {label} in compact units (e.g. 22M), never truncated with an ellipsis.")
     missing_colors = {name: hex_ for name, hex_ in (bp.get("series_colors") or {}).items() if hex_.lower() not in json.dumps(widget).lower()}
     if missing_colors:
@@ -138,58 +139,20 @@ def _widget_fields(widget: dict[str, Any]) -> set[str]:
     return {_norm(f) for f in re.findall(r'"(?:fieldName|displayName)"\s*:\s*"([^"]+)"', json.dumps(widget))}
 
 
-def build_structural_visual_audit(
-    *,
-    report_name: str,
-    source_visual_spec: dict[str, Any],
-    target_serialized_dashboard: str | dict[str, Any] | None,
-    parity_records: list[ValidationResultRecord],
-    target_dashboard_id: str = "",
-    target_dashboard_name: str = "",
-) -> dict[str, Any]:
-    """Computes a deterministic structural & fidelity scorecard comparing Power BI vs. live Lakeview JSON."""
-    src_pages = source_visual_spec.get("pages") or []
-    src_palette = [c.upper() for c in (source_visual_spec.get("color_palette") or []) if isinstance(c, str)]
-
-    target_doc: dict[str, Any] = {}
-    if isinstance(target_serialized_dashboard, dict):
-        target_doc = target_serialized_dashboard
-    elif isinstance(target_serialized_dashboard, str) and target_serialized_dashboard.strip():
+def parse_dashboard(serialized: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(serialized, dict):
+        return serialized
+    if isinstance(serialized, str) and serialized.strip():
         try:
-            target_doc = json.loads(target_serialized_dashboard)
+            return json.loads(serialized)
         except Exception:
-            target_doc = {}
+            return {}
+    return {}
 
-    has_target = bool(target_doc.get("pages"))
 
-    # 1. Pages Comparison
-    tgt_canvas_pages = [
-        p for p in (target_doc.get("pages") or [])
-        if str(p.get("pageType") or "PAGE_TYPE_CANVAS") != "PAGE_TYPE_GLOBAL_FILTERS"
-    ]
-    tgt_page_names = [str(p.get("displayName") or p.get("name") or "") for p in tgt_canvas_pages]
-    tgt_page_norms = {_norm(n): n for n in tgt_page_names}
-
-    src_page_names = [str(p.get("page_name") or p.get("name") or f"Page {i + 1}") for i, p in enumerate(src_pages)]
-    matched_pages: list[str] = []
-    missing_pages: list[str] = []
-    for sp in src_page_names:
-        sn = _norm(sp)
-        if sn in tgt_page_norms or any(sn and (sn in tn or tn in sn) for tn in tgt_page_norms):
-            matched_pages.append(sp)
-        else:
-            missing_pages.append(sp)
-
-    # If target has >= source page count (renamed tabs), credit proportionally while still listing name diffs
-    if not src_page_names:
-        pages_score = 100 if has_target else 0
-    elif has_target and not matched_pages and tgt_canvas_pages:
-        pages_score = min(100, round(100 * min(len(tgt_canvas_pages), len(src_page_names)) / len(src_page_names)))
-    else:
-        pages_score = round(100 * len(matched_pages) / len(src_page_names)) if src_page_names else 100
-
-    # 2. Visuals & Filters Inventory
-    src_data_visuals: list[dict[str, str]] = []
+def match_visuals(source_visual_spec: dict[str, Any], target_doc: dict[str, Any]) -> dict[str, Any]:
+    src_pages = source_visual_spec.get("pages") or []
+    src_data_visuals: list[dict[str, Any]] = []
     src_slicers: list[dict[str, str]] = []
     for pg in src_pages:
         pg_name = str(pg.get("page_name") or pg.get("name") or "")
@@ -215,7 +178,7 @@ def build_structural_visual_audit(
                 }
             )
 
-    tgt_data_widgets: list[dict[str, str]] = []
+    tgt_data_widgets: list[dict[str, Any]] = []
     tgt_filter_widgets: list[dict[str, str]] = []
     for pg in target_doc.get("pages") or []:
         pg_name = str(pg.get("displayName") or pg.get("name") or "")
@@ -228,11 +191,10 @@ def build_structural_visual_audit(
             if cat == "filter":
                 tgt_filter_widgets.append({"page": pg_name, "title": title})
             else:
-                tgt_data_widgets.append({"page": pg_name, "title": title, "lakeview_type": cat, "widget": w})
+                tgt_data_widgets.append({"page": pg_name, "title": title, "lakeview_type": cat, "widget": w, "layout_item": item})
 
-    # Match source data visuals against target Lakeview widgets (by title + type first, then by type pool)
     remaining_tgt = list(tgt_data_widgets)
-    fidelity_gaps: list[str] = []
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     matched_visuals: list[dict[str, str]] = []
     substituted_visuals: list[dict[str, str]] = []
     missing_visuals: list[dict[str, str]] = []
@@ -259,14 +221,14 @@ def build_structural_visual_audit(
         hit_idx = next((c[0] for c in candidates if c), None)
         if hit_idx is not None:
             tw = remaining_tgt.pop(hit_idx)
-            fidelity_gaps.extend(_widget_fidelity_gaps(sv, tw))
+            pairs.append((sv, tw))
             extra_values = sum(1 for b in (sv.get("blueprint") or {}).get("bindings") or [] if b.get("role") == "Data") - 1
             if exp_t == "counter" and extra_values > 0:
                 for _ in range(extra_values):
                     more = next((i for i, w in enumerate(remaining_tgt) if w["lakeview_type"] == "counter" and _same_page(sv["page"], w["page"])), None)
                     if more is None:
                         break
-                    fidelity_gaps.extend(_widget_fidelity_gaps(sv, remaining_tgt.pop(more)))
+                    pairs.append((sv, remaining_tgt.pop(more)))
             if sv["pbi_type"] in _NON_NATIVE_AI_PBI or tw["lakeview_type"] != exp_t:
                 substituted_visuals.append(
                     {
@@ -305,6 +267,68 @@ def build_structural_visual_audit(
                     ),
                 }
             )
+    return {
+        "src_data_visuals": src_data_visuals,
+        "src_slicers": src_slicers,
+        "tgt_data_widgets": tgt_data_widgets,
+        "tgt_filter_widgets": tgt_filter_widgets,
+        "pairs": pairs,
+        "matched": matched_visuals,
+        "substituted": substituted_visuals,
+        "missing": missing_visuals,
+        "unbuildable_limits": unbuildable_limits,
+    }
+
+
+def build_structural_visual_audit(
+    *,
+    report_name: str,
+    source_visual_spec: dict[str, Any],
+    target_serialized_dashboard: str | dict[str, Any] | None,
+    parity_records: list[ValidationResultRecord],
+    target_dashboard_id: str = "",
+    target_dashboard_name: str = "",
+) -> dict[str, Any]:
+    """Computes a deterministic structural & fidelity scorecard comparing Power BI vs. live Lakeview JSON."""
+    src_pages = source_visual_spec.get("pages") or []
+    src_palette = [c.upper() for c in (source_visual_spec.get("color_palette") or []) if isinstance(c, str)]
+    target_doc = parse_dashboard(target_serialized_dashboard)
+    has_target = bool(target_doc.get("pages"))
+
+    tgt_canvas_pages = [
+        p for p in (target_doc.get("pages") or [])
+        if str(p.get("pageType") or "PAGE_TYPE_CANVAS") != "PAGE_TYPE_GLOBAL_FILTERS"
+    ]
+    tgt_page_names = [str(p.get("displayName") or p.get("name") or "") for p in tgt_canvas_pages]
+    tgt_page_norms = {_norm(n): n for n in tgt_page_names}
+
+    src_page_names = [str(p.get("page_name") or p.get("name") or f"Page {i + 1}") for i, p in enumerate(src_pages)]
+    matched_pages: list[str] = []
+    missing_pages: list[str] = []
+    for sp in src_page_names:
+        sn = _norm(sp)
+        if sn in tgt_page_norms or any(sn and (sn in tn or tn in sn) for tn in tgt_page_norms):
+            matched_pages.append(sp)
+        else:
+            missing_pages.append(sp)
+
+    if not src_page_names:
+        pages_score = 100 if has_target else 0
+    elif has_target and not matched_pages and tgt_canvas_pages:
+        pages_score = min(100, round(100 * min(len(tgt_canvas_pages), len(src_page_names)) / len(src_page_names)))
+    else:
+        pages_score = round(100 * len(matched_pages) / len(src_page_names)) if src_page_names else 100
+
+    matching = match_visuals(source_visual_spec, target_doc)
+    src_data_visuals = matching["src_data_visuals"]
+    src_slicers = matching["src_slicers"]
+    tgt_data_widgets = matching["tgt_data_widgets"]
+    tgt_filter_widgets = matching["tgt_filter_widgets"]
+    matched_visuals = matching["matched"]
+    substituted_visuals = matching["substituted"]
+    missing_visuals = matching["missing"]
+    unbuildable_limits = matching["unbuildable_limits"]
+    fidelity_gaps = list(dict.fromkeys(gap for sv, tw in matching["pairs"] for gap in _widget_fidelity_gaps(sv, tw)))
 
     if not src_data_visuals:
         visuals_score = 100 if has_target else 0

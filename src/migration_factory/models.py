@@ -160,6 +160,11 @@ class TableMappingRule(BaseModel):
     has_uc_comments: bool = True
     has_pk_fk: bool = True
     model_scoped: bool = False
+    match_method: str = "manual"
+    confidence: float = 1.0
+    approval_status: str = "approved"
+    decided_by: str = ""
+    decided_at: str = ""
 
 
 class PlatformAccount(BaseModel):

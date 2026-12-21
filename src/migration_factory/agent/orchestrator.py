@@ -179,6 +179,9 @@ class AgentMigratorIQ:
             uc_schema=schema,
             uc_table=view,
             model_scoped=True,
+            match_method="gold_build",
+            approval_status="approved",
+            decided_by=str(plan.get("approved_by") or ""),
         )
 
     def _rescan(self, plan: dict[str, Any]) -> dict[str, Any]:

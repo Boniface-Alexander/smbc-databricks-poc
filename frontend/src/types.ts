@@ -174,6 +174,12 @@ export interface ColumnAvailability {
   data_type: string;
   available: boolean;
   is_calculated?: boolean;
+  pbi_data_type?: string;
+  type_check?: 'compatible' | 'incompatible' | 'unknown';
+  type_reason?: string;
+  nullable?: boolean | null;
+  comment?: string | null;
+  tags?: Record<string, string | null>;
 }
 
 export interface TableAvailability {
@@ -185,6 +191,13 @@ export interface TableAvailability {
   available_columns: number;
   missing_columns: number;
   columns: ColumnAvailability[];
+  row_status?: 'has_rows' | 'empty' | 'unknown';
+  last_altered?: string | null;
+  age_days?: number | null;
+  stale?: boolean;
+  table_comment?: string | null;
+  table_tags?: Record<string, string | null>;
+  table_type?: string | null;
 }
 
 export interface ReportAvailability {
@@ -205,6 +218,16 @@ export interface ReportAvailability {
   tables: TableAvailability[];
   page_count?: number | null;
   migration_flags?: MigrationFlag[];
+  type_mismatches?: { table: string; column: string; pbi_type: string; databricks_type: string; reason: string }[];
+  data_quality?: {
+    tables_checked: number;
+    populated: number;
+    empty: number;
+    unknown: number;
+    stale?: number;
+    max_age_days?: number;
+    type_mismatches: number;
+  };
   verdict?: Verdict;
   path?: number | null;
   wave?: number | null;
@@ -216,7 +239,28 @@ export interface MigrationFlag {
   message: string;
 }
 
+export interface SemanticModelReadiness {
+  model_id: string;
+  model_name: string;
+  report_count: number;
+  reports: { report_id: string; report_name: string; status: ReportAvailability['status'] }[];
+  status: ReportAvailability['status'];
+  missing_tables: string[];
+  missing_columns: string[];
+}
+
+export interface RemediationImpact {
+  gap: string;
+  kind: 'table' | 'column';
+  unlocks: number;
+  affects: number;
+  reports: string[];
+  models: string[];
+}
+
 export interface DataAvailabilityResponse {
+  semantic_models?: SemanticModelReadiness[];
+  remediation_impact?: RemediationImpact[];
   project_id: string;
   scope?: 'schema' | 'catalog';
   target_catalog: string;
@@ -262,6 +306,18 @@ export interface TableMappingRule {
   uc_verified: boolean;
   has_uc_comments: boolean;
   has_pk_fk: boolean;
+  model_scoped?: boolean;
+  match_method?: string;
+  confidence?: number;
+  approval_status?: 'pending' | 'approved' | 'rejected';
+  decided_by?: string;
+  decided_at?: string;
+}
+
+export interface MappingTypeCheck {
+  status: 'compatible' | 'incompatible' | 'missing_table' | 'unchecked';
+  checked_columns: number;
+  issues: string[];
 }
 
 export interface ManifestRecord {
@@ -336,6 +392,7 @@ export interface MigrationItemRecord {
 }
 
 export interface MigrationRunRecord {
+  execution_mode?: ExecutionModeLabel;
   run_id: string;
   project_id: string;
   manifest_id: string;
@@ -428,7 +485,13 @@ export interface ProjectReadiness {
   };
 }
 
+export interface ExecutionModeLabel {
+  code: 'workspace_importbi' | 'genie_exec' | 'direct_lakeview_api';
+  label: string;
+}
+
 export interface RunProgress {
+  execution_mode?: ExecutionModeLabel;
   run_id: string;
   status: 'staging' | 'ready' | 'failed';
   percent: number;
@@ -507,6 +570,7 @@ export interface ValidationReportResponse {
   dataset_count: number;
   gap_notes: string[];
   genie_polish_prompt: string;
+  execution_mode?: ExecutionModeLabel;
   has_source_pdf: boolean;
   source_pdf_url: string | null;
   has_source_screenshot: boolean;
@@ -526,3 +590,38 @@ export interface ValidationReportResponse {
   polish_job?: (GenieCliJob & { attached_images?: string[] }) | null;
 }
 
+
+export interface LiveSyncItem {
+  item_id: string;
+  report_name: string;
+  synced: boolean;
+  dashboard_id: string;
+  dashboard_name: string;
+  synced_at: string;
+  url: string;
+}
+
+export interface LiveSyncStatus {
+  run_id: string;
+  since: string;
+  checked_at: string;
+  total: number;
+  synced: number;
+  percent: number;
+  items: LiveSyncItem[];
+}
+
+export interface SecurityCheck {
+  code: string;
+  title: string;
+  status: 'pass' | 'review' | 'fail';
+  detail: string;
+}
+
+export interface SecurityChecksResponse {
+  run_id: string;
+  item_id: string;
+  report_name: string;
+  schemas: string[];
+  checks: SecurityCheck[];
+}

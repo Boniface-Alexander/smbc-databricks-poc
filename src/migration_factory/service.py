@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,9 +13,36 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _LAKEVIEW_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+
+
+def _column_metadata(metadata: dict[str, dict[str, dict[str, Any]]], schema: str | None, table: str | None, column: str) -> dict[str, Any]:
+    cols = ((metadata.get(schema or "") or {}).get(table or "") or {}).get("columns") or []
+    meta = next((c for c in cols if str(c.get("name")) == column), None)
+    if not meta:
+        return {}
+    return {"nullable": meta.get("nullable"), "comment": meta.get("comment"), "tags": meta.get("tags") or {}}
+
+
+def _parse_ts(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+HISTORY_SCHEMA = "bi_migration_factory_history"
+
+
+def run_execution_mode(proj: Any, used_genie_exec: bool) -> dict[str, str]:
+    if proj is not None and proj.execution_mode == ExecutionMode.DIRECT_AUTOMATED:
+        return {"code": "direct_lakeview_api", "label": "Direct Lakeview API Compiler"}
+    if used_genie_exec:
+        return {"code": "genie_exec", "label": "genie exec"}
+    return {"code": "workspace_importbi", "label": "Databricks Workspace /importBI"}
 
 
 def _is_lakeview_id(val: str | None) -> bool:
@@ -24,14 +52,24 @@ from migration_factory.agent.orchestrator import AgentMigratorIQ
 from migration_factory.config import GENIE_BULK_MAX_FILES, FactorySettings
 from migration_factory.extractors.fabric_extractors import FabricGitExtractor
 from migration_factory.genie.cli_runner import GenieCliRunner, detect_genie_cli
-from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine, slugify
-from migration_factory.live.databricks_client import LiveDatabricksClient
+from migration_factory.genie.two_wave_engine import (
+    TwoWaveGenieEngine,
+    name_key,
+    names_match,
+    slugify,
+)
+from migration_factory.live.databricks_client import (
+    TYPE_INCOMPATIBLE,
+    LiveDatabricksClient,
+    compare_powerbi_type,
+)
 from migration_factory.live.fabric_client import (
     LiveFabricClient,
     LocalFabricGitClient,
     poll_fabric_device_login,
     start_fabric_device_login,
 )
+from migration_factory.live.tenant_scanner import TenantScanner
 from migration_factory.manifest.governance import (
     GovernanceError,
     approval_expiry,
@@ -62,9 +100,19 @@ from migration_factory.models import (
     UsageMetrics,
     ValidationResultRecord,
 )
-from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, card_measures_by_title
-from migration_factory.packager.metric_view_builder import MetricViewSpec, build_metric_view_from_pbit
-from migration_factory.packager.page_description import describe_page_images, page_descriptions_block, page_descriptions_reference
+from migration_factory.packager.lvdash_builder import (
+    build_lvdash_from_pbit,
+    card_measures_by_title,
+)
+from migration_factory.packager.metric_view_builder import (
+    MetricViewSpec,
+    build_metric_view_from_pbit,
+)
+from migration_factory.packager.page_description import (
+    describe_page_images,
+    page_descriptions_block,
+    page_descriptions_reference,
+)
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager, sha256_file
 from migration_factory.packager.release_bundle import build_release_bundle_yaml
 from migration_factory.packager.visual_spec import (
@@ -73,22 +121,25 @@ from migration_factory.packager.visual_spec import (
     render_pdf_bytes_to_pngs,
     render_pdf_to_pngs,
 )
-from migration_factory.platform.discovery import discover_resources, test_account_connection
+from migration_factory.platform.delta_history import DeltaHistorySink
+from migration_factory.platform.discovery import (
+    discover_resources,
+    test_account_connection,
+)
+from migration_factory.platform.readiness_insights import (
+    remediation_impact,
+    semantic_model_view,
+)
 from migration_factory.platform.repository import FactoryRepository
 from migration_factory.platform.vault import SecretVault, mask_secret
 from migration_factory.ports import LayoutBundle, ModelBundle
 from migration_factory.rationalization.scoring import score_cohort
-from migration_factory.rationalization.usage import USAGE_WINDOW_DAYS, aggregate_report_usage
+from migration_factory.rationalization.usage import (
+    USAGE_WINDOW_DAYS,
+    aggregate_report_usage,
+)
 from migration_factory.sanitizer.clean_data import CleanDataSanitizer
 from migration_factory.sanitizer.migration_flags import build_migration_flags
-from migration_factory.validation.medallion_triage import (
-    BaseTables,
-    build_amber_groups,
-    build_etl_checklist,
-    parse_locations,
-    summarise_verdicts,
-    triage_report,
-)
 from migration_factory.validation.extended_parity import (
     build_dax_grouped_query,
     build_dax_kpi_query,
@@ -97,10 +148,31 @@ from migration_factory.validation.extended_parity import (
     compare_slicer_domain,
     extract_parity_targets_from_pbit,
 )
-from migration_factory.validation.parity_engine import ParityValidationEngine, classify_live_parity, select_parity_measure
+from migration_factory.validation.fidelity_fix import apply_fidelity_fixes
+from migration_factory.validation.medallion_triage import (
+    BaseTables,
+    build_amber_groups,
+    build_etl_checklist,
+    parse_locations,
+    summarise_verdicts,
+    triage_report,
+)
+from migration_factory.validation.parity_engine import (
+    ParityValidationEngine,
+    classify_live_parity,
+    select_parity_measure,
+)
 from migration_factory.validation.portfolio import build_portfolio
-from migration_factory.validation.visual_audit import build_structural_visual_audit, run_multimodal_screen_qa
-
+from migration_factory.validation.security_qa import (
+    build_security_checks,
+    model_fingerprint,
+    rls_roles,
+)
+from migration_factory.validation.visual_audit import (
+    build_structural_visual_audit,
+    parse_dashboard,
+    run_multimodal_screen_qa,
+)
 
 PARITY_MAX_KPIS = 10
 
@@ -114,7 +186,7 @@ class MigrationFactoryService:
 
     def __init__(self, settings: FactorySettings) -> None:
         self.settings = settings
-        self.repo = FactoryRepository(settings.sqlite_path)
+        self.repo = FactoryRepository(settings.sqlite_path, settings=settings)
         self.vault = SecretVault(Path(settings.sqlite_path).parent)
         self.packager = PurePythonPbitPackager()
         self.validator = ParityValidationEngine()
@@ -122,6 +194,10 @@ class MigrationFactoryService:
         self.agent = AgentMigratorIQ(self)
         self._model_cache: dict[tuple[str, str], tuple[float, ModelBundle]] = {}
         self._model_cache_lock = threading.Lock()
+        self._tenant_lock = threading.Lock()
+        self._history_lock = threading.Lock()
+        self._history_sinks: dict[tuple[str, str], DeltaHistorySink] = {}
+        self._tenant_jobs: dict[str, dict[str, Any]] = {}
         self._availability_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._availability_progress: dict[str, dict[str, Any]] = {}
         self._availability_progress_lock = threading.Lock()
@@ -177,6 +253,7 @@ class MigrationFactoryService:
         vol_root = (proj.staging_volume_path if proj else "") or ""
         prog["cli_jobs"] = self.cli_runner.get_run_jobs(run_id)
         prog["genie_cli"] = detect_genie_cli()
+        prog["execution_mode"] = self.run_mode(run_id, proj)
         prog["databricks_urls"] = (
             {
                 "workspace_url": f"https://{dbx.host}",
@@ -245,6 +322,72 @@ class MigrationFactoryService:
                 ),
             },
         }
+
+    def _history_sink(self, proj: MigrationProject | None) -> DeltaHistorySink | None:
+        if not self.settings.history_enabled or proj is None:
+            return None
+        target = self.settings.history_target.strip() or (f"{proj.target_catalog}.{HISTORY_SCHEMA}" if proj.target_catalog else "")
+        dbx = self._databricks_client(proj) if target else None
+        if not dbx:
+            return None
+        key = (target, proj.target_warehouse_path)
+        with self._history_lock:
+            cached = self._history_sinks.get(key)
+            if cached is not None:
+                cached.client = dbx
+                return cached
+            try:
+                sink = DeltaHistorySink(dbx, proj.target_warehouse_path, target)
+            except ValueError:
+                return None
+            self._history_sinks[key] = sink
+            return sink
+
+    def _record_history(self, proj: MigrationProject | None, write: Callable[[DeltaHistorySink], str | None]) -> None:
+        def _run() -> None:
+            try:
+                sink = self._history_sink(proj)
+                error = write(sink) if sink else None
+            except Exception as exc:
+                error = str(exc)[:300]
+            if error and proj is not None:
+                self.repo.append_audit("system", "HISTORY_WRITE_FAILED", "project", proj.project_id, "history", {"error": error[:300]})
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def project_history(self, project_id: str, run_id: str = "") -> dict[str, Any]:
+        proj = self.repo.get_project(project_id)
+        if not proj:
+            raise GovernanceError("PROJECT_NOT_FOUND", f"Project '{project_id}' not found.", 404)
+        sink = self._history_sink(proj)
+        if sink is None:
+            return {"source": "unavailable", "target": "", "error": "Delta history is off or no Databricks account is configured.", "scans": [], "readiness": [], "validation": []}
+        scans, scan_error = sink.read_scans(project_id)
+        readiness, readiness_error = sink.read_readiness(project_id)
+        validation, validation_error = sink.read_validation(run_id) if run_id else ([], None)
+        for scan in scans:
+            try:
+                summary = (json.loads(str(scan.pop("payload_json", "") or "{}")) or {}).get("summary") or {}
+            except json.JSONDecodeError:
+                summary = {}
+            scan["summary"] = summary
+        return {
+            "source": "delta",
+            "target": f"{sink.catalog}.{sink.schema}",
+            "error": scan_error or readiness_error or validation_error,
+            "scans": scans,
+            "readiness": readiness,
+            "validation": validation,
+        }
+
+    def _save_validation_results(self, records: list[ValidationResultRecord]) -> None:
+        self.repo.save_validation_results(records)
+        if not records:
+            return
+        run = self.repo.get_run(records[0].run_id)
+        proj = self.repo.get_project(run.project_id) if run else None
+        snapshot = list(records)
+        self._record_history(proj, lambda sink: sink.record_validation(snapshot))
 
     def _fetch_model_cached(
         self,
@@ -763,6 +906,10 @@ class MigrationFactoryService:
                                 uc_verified=matched_uc is not None,
                                 has_uc_comments=bool((matched_uc or {}).get("comment")),
                                 has_pk_fk=bool((matched_uc or {}).get("table_constraints")),
+                                match_method="exact_name" if matched_uc else "name_guess",
+                                confidence=1.0 if matched_uc else 0.3,
+                                approval_status="approved" if matched_uc else "pending",
+                                decided_by="rule: exact name match" if matched_uc else "",
                             )
                     rls_roles = [r.get("name", "") for r in mb.tmsl_bim.get("model", {}).get("roles", [])]
                 except Exception:
@@ -1024,7 +1171,10 @@ class MigrationFactoryService:
         Returns per-report availability status (`ready` | `missing_columns` | `missing_tables` | `error`)
         plus a complete table-by-table and column-by-column breakdown.
         """
-        from migration_factory.packager.metric_view_builder import _camel_to_snake, _norm_key
+        from migration_factory.packager.metric_view_builder import (
+            _camel_to_snake,
+            _norm_key,
+        )
 
         proj = self.repo.get_project(project_id)
         if not proj:
@@ -1051,17 +1201,34 @@ class MigrationFactoryService:
             )
         dbx = self._databricks_client(proj)
         uc_catalog_map: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        uc_metadata: dict[str, dict[str, dict[str, Any]]] = {}
+        metadata_source = ""
         dbx_error: str | None = None
-        if dbx and proj.target_catalog:
+        if dbx and proj.target_catalog and (scan_scope == "catalog" or proj.target_schema):
             try:
-                if scan_scope == "catalog":
+                described = dbx.describe_catalog_metadata(
+                    proj.target_catalog, "" if scan_scope == "catalog" else proj.target_schema, warehouse_http_path=proj.target_warehouse_path
+                )
+                if isinstance(described, dict) and isinstance(described.get("schemas"), dict) and described["schemas"]:
+                    uc_metadata = described["schemas"]
+                    metadata_source = str(described.get("source") or "")
+                    uc_catalog_map = {
+                        sch: {
+                            tname: [(str(c["name"]), str(c.get("full_data_type") or c.get("data_type") or "STRING").upper()) for c in table.get("columns") or []]
+                            for tname, table in tables.items()
+                        }
+                        for sch, tables in uc_metadata.items()
+                    }
+                elif scan_scope == "catalog":
                     uc_catalog_map = dbx.list_catalog_table_columns(proj.target_catalog)
-                elif proj.target_schema:
+                else:
                     uc_catalog_map = {
                         proj.target_schema: dbx.list_schema_table_columns(proj.target_catalog, proj.target_schema)
                     }
             except Exception as exc:
                 dbx_error = str(exc)
+            uc_catalog_map.pop(HISTORY_SCHEMA, None)
+            uc_metadata.pop(HISTORY_SCHEMA, None)
         elif not dbx:
             dbx_error = "No target Databricks account configured for this project."
 
@@ -1076,10 +1243,10 @@ class MigrationFactoryService:
             )
 
         mappings_by_key: dict[tuple[str, str], TableMappingRule] = {
-            (m.source_model_id, m.pbi_table.lower()): m for m in self.repo.get_mappings(project_id)
+            (m.source_model_id, m.pbi_table.lower()): m for m in self.repo.get_mappings(project_id) if m.approval_status == "approved"
         }
         mappings_by_table: dict[str, TableMappingRule] = {
-            m.pbi_table.lower(): m for m in self.repo.get_mappings(project_id) if not m.model_scoped
+            m.pbi_table.lower(): m for m in self.repo.get_mappings(project_id) if not m.model_scoped and m.approval_status == "approved"
         }
 
         def _match_in_schema(sch_name: str, mid: str, pbi_tbl: str) -> tuple[str | None, dict[str, str]]:
@@ -1272,11 +1439,16 @@ class MigrationFactoryService:
                         mc = _match_uc_col(cname, uc_cols, renames) if matched_tbl else None
                         if mc:
                             t_avail_cols += 1
+                            type_status, type_reason = compare_powerbi_type(str(c.get("dataType") or ""), mc[1])
                             col_rows.append(
                                 {
                                     "pbi_column": cname,
                                     "dbx_column": mc[0],
                                     "data_type": mc[1],
+                                    "pbi_data_type": str(c.get("dataType") or ""),
+                                    "type_check": type_status,
+                                    "type_reason": type_reason,
+                                    **_column_metadata(uc_metadata, matched_sch, matched_tbl, mc[0]),
                                     "available": True,
                                     "is_calculated": is_calc_col,
                                 }
@@ -1307,11 +1479,16 @@ class MigrationFactoryService:
                         avail_tables += 1
                         t_status = "available"
 
+                    table_meta = ((uc_metadata.get(matched_sch or "") or {}).get(matched_tbl or "") or {}) if matched_tbl else {}
                     table_reports.append(
                         {
                             "pbi_table": tname,
                             "dbx_schema": matched_sch,
                             "dbx_table": matched_tbl,
+                            "table_comment": table_meta.get("comment"),
+                            "table_tags": table_meta.get("tags") or {},
+                            "table_type": table_meta.get("table_type"),
+                            "last_altered": table_meta.get("last_altered"),
                             "status": t_status,
                             "total_columns": t_total_cols,
                             "available_columns": t_avail_cols,
@@ -1341,6 +1518,12 @@ class MigrationFactoryService:
                     "report_name": rname,
                     "model_id": mid,
                     "model_name": m_name,
+                    "type_mismatches": [
+                        {"table": t["pbi_table"], "column": c["pbi_column"], "pbi_type": c.get("pbi_data_type"), "databricks_type": c["data_type"], "reason": c.get("type_reason")}
+                        for t in table_reports
+                        for c in t["columns"]
+                        if c.get("type_check") == TYPE_INCOMPATIBLE
+                    ],
                     "matched_schema": preferred_schema if avail_tables > 0 else None,
                     "status": r_status,
                     "can_proceed": can_proceed,
@@ -1373,7 +1556,9 @@ class MigrationFactoryService:
 
         base_tables, medallion_errors = self._load_base_tables(dbx, proj)
         layers_configured = bool(proj.silver_locations or proj.bronze_locations)
-        report_results = [triage_report(_inspect_one(r), base_tables, layers_configured) for r in target_reports]
+        inspected = [_inspect_one(r) for r in target_reports]
+        self._attach_data_quality(dbx, proj, inspected)
+        report_results = [triage_report(r, base_tables, layers_configured) for r in inspected]
         label_by_report = self._attach_migration_flags(client, ws_id, report_results, fetched_models)
 
         # Merge into persisted per-project availability so single-report re-checks keep other reports intact
@@ -1403,6 +1588,7 @@ class MigrationFactoryService:
             "target_catalog": proj.target_catalog,
             "target_schema": proj.target_schema,
             "schemas_scanned": sorted(uc_catalog_map.keys()),
+            "metadata_source": metadata_source or "unity_catalog_rest",
             "available_uc_tables": {sch: sorted(tbls.keys()) for sch, tbls in uc_catalog_map.items()},
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "schema_table_count": total_uc_tables,
@@ -1410,13 +1596,62 @@ class MigrationFactoryService:
             "sensitivity_label_scan": "checked" if label_by_report is not None else "unavailable",
             "medallion_configured": layers_configured,
             "medallion_errors": medallion_errors,
+            "semantic_models": semantic_model_view(final_reports),
+            "remediation_impact": remediation_impact(final_reports),
             "etl_checklist": build_etl_checklist(final_reports),
             "amber_groups": build_amber_groups(final_reports),
             "summary": summary,
             "reports": final_reports,
         }
         self.repo.save_availability(project_id, payload)
+        history_payload = {k: v for k, v in payload.items() if k != "available_uc_tables"}
+        self._record_history(
+            proj,
+            lambda sink: sink.record_scan(project_id, "data_availability", scan_scope, history_payload) or sink.record_readiness(project_id, final_reports),
+        )
         return payload
+
+    def _attach_data_quality(self, dbx: LiveDatabricksClient | None, proj: MigrationProject, reports: list[dict[str, Any]]) -> None:
+        fqns = sorted(
+            {
+                f"{proj.target_catalog}.{t['dbx_schema']}.{t['dbx_table']}"
+                for r in reports
+                for t in r.get("tables") or []
+                if t.get("dbx_table") and t.get("dbx_schema")
+            }
+        )
+        stats: dict[str, dict[str, Any]] = {}
+        if dbx and fqns:
+            try:
+                result = dbx.check_table_data(fqns, warehouse_http_path=proj.target_warehouse_path)
+                stats = {k: v for k, v in result.items() if isinstance(v, dict)} if isinstance(result, dict) else {}
+            except Exception as exc:
+                stats = {fqn: {"row_status": "unknown", "has_rows": None, "last_altered": None, "error": str(exc)[:200]} for fqn in fqns}
+        max_age_days = self.settings.freshness_max_age_days
+        now = datetime.now(timezone.utc)
+        for report in reports:
+            counts = {"has_rows": 0, "empty": 0, "unknown": 0}
+            stale = 0
+            for table in report.get("tables") or []:
+                if not (table.get("dbx_table") and table.get("dbx_schema")):
+                    continue
+                stat = stats.get(f"{proj.target_catalog}.{table['dbx_schema']}.{table['dbx_table']}") or {"row_status": "unknown"}
+                table["row_status"] = stat.get("row_status") if stat.get("row_status") in counts else "unknown"
+                table["last_altered"] = stat.get("last_altered") or table.get("last_altered")
+                age_days = (now - _parse_ts(str(table["last_altered"]))).days if table.get("last_altered") else None
+                table["age_days"] = age_days if age_days is not None and age_days < 36500 else None
+                table["stale"] = table["age_days"] is not None and table["age_days"] > max_age_days
+                stale += 1 if table["stale"] else 0
+                counts[table["row_status"]] = counts.get(table["row_status"], 0) + 1
+            report["data_quality"] = {
+                "tables_checked": sum(counts.values()),
+                "populated": counts["has_rows"],
+                "empty": counts["empty"],
+                "unknown": counts["unknown"],
+                "stale": stale,
+                "max_age_days": max_age_days,
+                "type_mismatches": len(report.get("type_mismatches") or []),
+            }
 
     @staticmethod
     def _load_base_tables(dbx: LiveDatabricksClient | None, proj: MigrationProject) -> tuple[BaseTables, list[str]]:
@@ -1568,7 +1803,47 @@ class MigrationFactoryService:
     def get_mappings(self, project_id: str) -> list[TableMappingRule]:
         return self.repo.get_mappings(project_id)
 
+    def mapping_type_checks(self, project_id: str) -> dict[str, dict[str, Any]]:
+        saved = self.repo.get_availability(project_id) or {}
+        checks: dict[str, dict[str, Any]] = {}
+        for report in saved.get("reports") or []:
+            for table in report.get("tables") or []:
+                key = f"{report.get('model_id')}|{str(table.get('pbi_table') or '').lower()}"
+                cols = [c for c in table.get("columns") or [] if c.get("available")]
+                bad = [f"{c['pbi_column']}: {c.get('pbi_data_type')} vs {c.get('data_type')}" for c in cols if c.get("type_check") == TYPE_INCOMPATIBLE]
+                checked = [c for c in cols if c.get("type_check")]
+                checks[key] = {
+                    "status": "incompatible" if bad else ("compatible" if checked else ("missing_table" if table.get("status") == "missing" else "unchecked")),
+                    "checked_columns": len(checked),
+                    "issues": bad,
+                }
+        return checks
+
+    def decide_mapping(self, project_id: str, source_model_id: str, pbi_table: str, decision: str, actor: str, correlation_id: str) -> list[TableMappingRule]:
+        if decision not in ("approved", "rejected"):
+            raise GovernanceError("INVALID_DECISION", "Decision must be 'approved' or 'rejected'.", 400)
+        rules = self.repo.get_mappings(project_id)
+        rule = next((r for r in rules if r.source_model_id == source_model_id and r.pbi_table == pbi_table), None)
+        if not rule:
+            raise GovernanceError("MAPPING_NOT_FOUND", f"No mapping for '{pbi_table}' in model '{source_model_id}'.", 404)
+        decided = rule.model_copy(update={"approval_status": decision, "decided_by": actor, "decided_at": datetime.now(timezone.utc).isoformat()})
+        self.repo.save_mappings(project_id, [decided])
+        self.repo.append_audit(actor, f"MAPPING_{decision.upper()}", "project", project_id, correlation_id, {"source_model_id": source_model_id, "pbi_table": pbi_table, "match_method": rule.match_method, "confidence": rule.confidence})
+        return self.repo.get_mappings(project_id)
+
     def update_mappings(self, project_id: str, rules: list[TableMappingRule], actor: str, correlation_id: str) -> list[TableMappingRule]:
+        existing = {(r.source_model_id, r.pbi_table): r for r in self.repo.get_mappings(project_id)}
+        normalised: list[TableMappingRule] = []
+        for rule in rules:
+            before = existing.get((rule.source_model_id, rule.pbi_table))
+            target_changed = before is None or (before.uc_catalog, before.uc_schema, before.uc_table, before.column_renames) != (rule.uc_catalog, rule.uc_schema, rule.uc_table, rule.column_renames)
+            if before is not None and not target_changed:
+                normalised.append(rule.model_copy(update={"approval_status": before.approval_status, "decided_by": before.decided_by, "decided_at": before.decided_at, "match_method": before.match_method, "confidence": before.confidence}))
+            elif rule.match_method == "ai_suggested":
+                normalised.append(rule.model_copy(update={"approval_status": "pending", "decided_by": "", "decided_at": ""}))
+            else:
+                normalised.append(rule.model_copy(update={"match_method": "manual", "confidence": 1.0, "approval_status": "approved", "decided_by": actor, "decided_at": datetime.now(timezone.utc).isoformat()}))
+        rules = normalised
         self.repo.save_mappings(project_id, rules)
         self.repo.append_audit(actor, "MAPPINGS_UPDATED", "project", project_id, correlation_id, {"rule_count": len(rules)})
         return self.repo.get_mappings(project_id)
@@ -1858,7 +2133,7 @@ class MigrationFactoryService:
             extraction/upload, 3-way bounded PDF export semaphore, and per-report fault isolation.
         """
         now = datetime.now(timezone.utc)
-        mappings = self.repo.get_mappings(proj.project_id)
+        mappings = [m for m in self.repo.get_mappings(proj.project_id) if m.approval_status == "approved"]
         sanitizer = CleanDataSanitizer(dim_date_table=proj.dim_date_table)
         uc_vol_root = proj.staging_volume_path or f"/Volumes/{proj.target_catalog}/{proj.target_schema}/staging"
         genie = TwoWaveGenieEngine(self.settings.staging_root, uc_vol_root, dashboard_folder=self.settings.dashboard_folder)
@@ -2139,6 +2414,7 @@ class MigrationFactoryService:
                                 "upload_error": upload_error,
                                 "volume_status": volume_status_msg,
                                 "stripped_auto_dates": len(san.stripped_local_date_tables),
+                                "source_model_fingerprint": model_fingerprint(m_bundle.tmsl_bim),
                                 "pdf_filename": pdf_filename,
                                 "pdf_byte_size": pdf_byte_size,
                                 "pdf_uploaded_to_uc": pdf_uploaded_uc,
@@ -2512,7 +2788,7 @@ class MigrationFactoryService:
                     updated_at=now,
                 )
             )
-            self.repo.save_validation_results(
+            self._save_validation_results(
                 [
                     ValidationResultRecord(
                         evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
@@ -2576,7 +2852,7 @@ class MigrationFactoryService:
         if dbx:
             try:
                 existing_dashboards = {
-                    slugify(str(d.get("display_name") or "")): str(d["dashboard_id"])
+                    name_key(str(d.get("display_name") or "")): str(d["dashboard_id"])
                     for d in dbx.list_lakeview_dashboards()
                     if d.get("dashboard_id")
                 }
@@ -2696,7 +2972,7 @@ class MigrationFactoryService:
                 check_status = CheckStatus.REVIEW
 
                 if dbx:
-                    prev_id = existing_dashboards.get(slug, "")
+                    prev_id = existing_dashboards.get(name_key(rmeta["name"]), "")
                     prev_json = ""
                     if prev_id:
                         cand = dbx.get_lakeview_dashboard(prev_id)
@@ -2763,7 +3039,7 @@ class MigrationFactoryService:
                         updated_at=now,
                     )
                 )
-                self.repo.save_validation_results(
+                self._save_validation_results(
                     [
                         ValidationResultRecord(
                             evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
@@ -2805,7 +3081,7 @@ class MigrationFactoryService:
                         updated_at=now,
                     )
                 )
-                self.repo.save_validation_results(
+                self._save_validation_results(
                     [
                         ValidationResultRecord(
                             evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
@@ -2896,7 +3172,7 @@ class MigrationFactoryService:
                 validated_metric_views.append(mv_fqn)
                 integrity_status, integrity_summary = self._artifact_integrity(item, "Staged .tmdl bundle")
 
-                self.repo.save_validation_results(
+                self._save_validation_results(
                     [
                         ValidationResultRecord(
                             evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
@@ -3083,6 +3359,7 @@ class MigrationFactoryService:
                         "upload_error": upload_error,
                         "volume_status": volume_status_msg,
                         "stripped_auto_dates": len(san.stripped_local_date_tables),
+                        "source_model_fingerprint": model_fingerprint(m_bundle.tmsl_bim),
                         "pdf_filename": pdf_filename,
                         "pdf_byte_size": pdf_byte_size,
                         "pdf_uploaded_to_uc": pdf_uploaded_uc,
@@ -3158,12 +3435,20 @@ class MigrationFactoryService:
                 key=lambda d: str(d.get("update_time") or d.get("create_time") or ""),
                 reverse=True,
             )
-            dash_by_name = {slugify(str(d.get("display_name") or "")): d for d in reversed(live_dashboards_sorted)}
             has_open_reviews = False
 
             for item in [i for i in run.items if i.batch_id == batch_id]:
-                target_slug = slugify(item.display_name)
-                matched = dash_by_name.get(target_slug)
+                target_slug = name_key(item.display_name)
+                matched = next(
+                    (
+                        d for d in live_dashboards_sorted
+                        if name_key(str(d.get("display_name") or "")) == target_slug
+                    ),
+                    None,
+                ) or next(
+                    (d for d in live_dashboards_sorted if names_match(item.display_name, str(d.get("display_name") or ""))),
+                    None,
+                )
                 found = matched is not None
                 similar_names = (
                     []
@@ -3171,13 +3456,13 @@ class MigrationFactoryService:
                     else [
                         str(d.get("display_name") or "")
                         for d in live_dashboards_sorted
-                        if target_slug in slugify(str(d.get("display_name") or ""))
+                        if target_slug in name_key(str(d.get("display_name") or ""))
                     ][:3]
                 )
                 integrity_status, integrity_summary = self._artifact_integrity(item, "Sanitized .pbit")
                 if not found or integrity_status != CheckStatus.PASS:
                     has_open_reviews = True
-                self.repo.save_validation_results(
+                self._save_validation_results(
                     [
                         ValidationResultRecord(
                             evidence_id=f"ev_{uuid.uuid4().hex[:10]}",
@@ -3248,6 +3533,325 @@ class MigrationFactoryService:
         for b in pending:
             run = self.complete_batch_and_advance(run_id, b.batch_id, actor, notes, correlation_id)
         return run
+
+    def run_mode(self, run_id: str, proj: MigrationProject | None) -> dict[str, str]:
+        return self.run_modes([(run_id, proj)])[run_id]
+
+    def run_modes(self, runs: list[tuple[str, MigrationProject | None]]) -> dict[str, dict[str, str]]:
+        cli_runs = {
+            e.resource_id if e.action == "GENIE_CLI_PARALLEL_STARTED" else str(e.payload.get("run_id") or "")
+            for e in self.repo.list_audit(limit=5000)
+            if e.action in ("GENIE_CLI_PARALLEL_STARTED", "GENIE_CLI_BATCH_STARTED")
+        }
+        return {
+            run_id: run_execution_mode(proj, run_id in cli_runs or bool(self.cli_runner.get_run_jobs(run_id)))
+            for run_id, proj in runs
+        }
+
+    def _report_item(self, run_id: str, item_id: str) -> tuple[MigrationRunRecord, MigrationProject, MigrationItemRecord]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+        return run, proj, item
+
+    @staticmethod
+    def _staged_model_bim(item: MigrationItemRecord) -> dict[str, Any] | None:
+        if not item.artifact_path or not Path(item.artifact_path).is_file():
+            return None
+        try:
+            with zipfile.ZipFile(item.artifact_path) as zf:
+                raw = zf.read("DataModelSchema")
+        except (KeyError, zipfile.BadZipFile):
+            return None
+        for encoding in ("utf-16-le", "utf-8-sig", "utf-8"):
+            try:
+                return json.loads(raw.decode(encoding).lstrip("\ufeff"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return None
+
+    def _item_source_model(
+        self, run: MigrationRunRecord, proj: MigrationProject, item: MigrationItemRecord, reports: list[dict[str, Any]] | None = None
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        artifact = next((af for b in run.batches for af in b.artifact_files if af.get("item_id") == item.item_id), {})
+        staged_fp = str(artifact.get("source_model_fingerprint") or "")
+        try:
+            kind, client, cfg = self._source_client(proj)
+            listing = reports if reports is not None else client.list_reports(proj.source_workspace_id)
+            report = next((r for r in listing if r.get("report_id") == item.source_id), None)
+            if not report or not report.get("model_id"):
+                return staged_fp, None, "the source report or its semantic model was not found in the Power BI workspace"
+            if kind == "fabric_git":
+                return staged_fp, FabricGitExtractor(cfg["local_repo_path"]).fetch_model(proj.source_workspace_id, report["model_id"]).tmsl_bim, ""
+            assert isinstance(client, LiveFabricClient)
+            return staged_fp, client.fetch_model_definition(proj.source_workspace_id, report["model_id"], str(report.get("model_name") or "")).tmsl_bim, ""
+        except Exception as exc:
+            return staged_fp, None, str(exc)[:240]
+
+    def run_source_drift(self, run_id: str) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        try:
+            _, client, _ = self._source_client(proj)
+            listing: list[dict[str, Any]] | None = client.list_reports(proj.source_workspace_id)
+        except Exception:
+            listing = None
+        items: dict[str, dict[str, Any]] = {}
+        for item in [i for i in run.items if i.asset_type == "report"]:
+            staged_fp, current_bim, error = self._item_source_model(run, proj, item, listing)
+            current_fp = model_fingerprint(current_bim) if current_bim else ""
+            if not staged_fp:
+                status, detail = "unknown", "No fingerprint was recorded at staging; re-stage to track drift."
+            elif not current_fp:
+                status, detail = "unknown", f"Could not read the current source model: {error}"
+            elif staged_fp != current_fp:
+                status, detail = "stale", "STALE_SOURCE: the Power BI semantic model changed after migration."
+            else:
+                status, detail = "current", "Source model matches the staged version."
+            items[item.item_id] = {"status": status, "detail": detail}
+        return {"run_id": run_id, "checked_at": datetime.now(timezone.utc).isoformat(), "items": items}
+
+    def _security_signoff(self, item_id: str) -> dict[str, Any] | None:
+        event = next(
+            (e for e in self.repo.list_audit(limit=5000) if e.action == "SECURITY_SIGNOFF" and e.resource_id == item_id),
+            None,
+        )
+        return {"actor": event.actor, "at": event.occurred_at.isoformat(), "note": event.payload.get("note", "")} if event else None
+
+    def get_item_security_checks(self, run_id: str, item_id: str) -> dict[str, Any]:
+        run, proj, item = self._report_item(run_id, item_id)
+        staged_fp, current_bim, drift_error = self._item_source_model(run, proj, item)
+        roles_source = current_bim or self._staged_model_bim(item)
+        dbx = self._databricks_client(proj)
+        schemas: list[str] = []
+        if dbx and _is_lakeview_id(item.target_object_id):
+            live = dbx.get_lakeview_dashboard(str(item.target_object_id)) or {}
+            for ds in parse_dashboard(live.get("serialized_dashboard")).get("datasets") or []:
+                sql = "".join(str(x) for x in ds.get("queryLines") or []) or str(ds.get("query") or "")
+                for cat, sch in re.findall(r"`?([A-Za-z0-9_]+)`?\.`?([A-Za-z0-9_]+)`?\.`?[A-Za-z0-9_]+`?", sql):
+                    if f"{cat}.{sch}" not in schemas:
+                        schemas.append(f"{cat}.{sch}")
+        schema_fqn = schemas[0] if schemas else f"{proj.target_catalog}.{proj.target_schema}"
+        grants: list[dict[str, str]] | None = None
+        grants_error = "no Databricks connection"
+        uc_row_filters: list[str] | None = None
+        if dbx:
+            cat, _, sch = schema_fqn.partition(".")
+            try:
+                grants = []
+                for securable, target in (("SCHEMA", f"`{cat}`.`{sch}`"), ("CATALOG", f"`{cat}`")):
+                    rows = dbx.execute_sql(proj.target_warehouse_path, f"SHOW GRANTS ON {securable} {target}")
+                    grants.extend(
+                        {
+                            "principal": str(r.get("Principal") or r.get("principal") or ""),
+                            "privilege": str(r.get("ActionType") or r.get("action_type") or "").upper(),
+                            "securable": securable.lower(),
+                        }
+                        for r in rows
+                    )
+            except Exception as exc:
+                grants = None
+                grants_error = str(exc)[:240]
+            try:
+                rows = dbx.execute_sql(proj.target_warehouse_path, f"SELECT * FROM `{cat}`.information_schema.row_filters")
+                uc_row_filters = sorted(
+                    {
+                        ".".join(str(v) for k, v in r.items() if k.endswith(("_catalog", "_schema", "_name")) and k.startswith(("table", "target")))
+                        for r in rows
+                        if sch in {str(v) for v in r.values()}
+                    }
+                )
+            except Exception:
+                uc_row_filters = None
+        checks = build_security_checks(
+            roles=rls_roles(roles_source) if roles_source else None,
+            roles_error=drift_error or "the staged report has no model schema",
+            uc_row_filters=uc_row_filters,
+            grants=grants,
+            grants_error=grants_error,
+            schema_fqn=schema_fqn,
+            embed_credentials=self.settings.publish_embed_credentials,
+            staged_fingerprint=staged_fp,
+            current_fingerprint=model_fingerprint(current_bim) if current_bim else "",
+            drift_error=drift_error,
+            signoff=self._security_signoff(item_id),
+        )
+        return {"run_id": run_id, "item_id": item_id, "report_name": item.display_name, "schemas": schemas or [schema_fqn], "checks": checks}
+
+    def signoff_item_security(self, run_id: str, item_id: str, actor: str, note: str, correlation_id: str) -> dict[str, Any]:
+        self._report_item(run_id, item_id)
+        self.repo.append_audit(actor, "SECURITY_SIGNOFF", "item", item_id, correlation_id, {"run_id": run_id, "note": note})
+        return {"signoff": self._security_signoff(item_id)}
+
+    def build_evidence_pack(self, run_id: str, item_id: str) -> tuple[str, bytes]:
+        run, proj, item = self._report_item(run_id, item_id)
+        files: dict[str, bytes] = {}
+
+        def _json(name: str, value: Any) -> None:
+            files[name] = json.dumps(value, indent=2, default=str).encode("utf-8")
+
+        report = self.get_item_validation_report(run_id, item_id)
+        _json("validation_report.json", report)
+        try:
+            _json("security_checks.json", self.get_item_security_checks(run_id, item_id))
+        except Exception as exc:
+            _json("security_checks.json", {"error": str(exc)[:300]})
+        _json(
+            "validation_evidence.json",
+            [e.model_dump(mode="json") for e in self.repo.list_validation_results(run_id) if e.item_id == item_id or e.asset_name == item.display_name],
+        )
+        _json(
+            "audit_events.json",
+            [e.model_dump(mode="json") for e in self.repo.list_audit(limit=5000) if e.resource_id in (run_id, item_id) or e.payload.get("run_id") == run_id],
+        )
+        _json("rollback_snapshots.json", [s for s in self.repo.list_rollback_snapshots(run_id, include_payload=False) if s.get("item_id") == item_id])
+        _json("item.json", item.model_dump(mode="json"))
+        _json("project.json", proj.model_dump(mode="json", exclude={"source_account_id", "target_account_id"}))
+        dbx = self._databricks_client(proj)
+        if dbx and _is_lakeview_id(item.target_object_id):
+            live = dbx.get_lakeview_dashboard(str(item.target_object_id)) or {}
+            if live.get("serialized_dashboard"):
+                files["live_dashboard.lvdash.json"] = json.dumps(parse_dashboard(live["serialized_dashboard"]), indent=2).encode("utf-8")
+        if item.artifact_path and Path(item.artifact_path).is_file():
+            staged = Path(item.artifact_path)
+            for extra in [staged, staged.with_suffix(".pdf"), staged.parent / f"{staged.stem}_visual_spec.json", staged.parent / f"{staged.stem}_pages.md"]:
+                if extra.is_file():
+                    files[f"source/{extra.name}"] = extra.read_bytes()
+        _json("manifest.json", {
+            "run_id": run_id,
+            "item_id": item_id,
+            "report_name": item.display_name,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(files.items())},
+        })
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, data in files.items():
+                zf.writestr(name, data)
+        return f"evidence_pack_{slugify(item.display_name)}_{run_id}.zip", buffer.getvalue()
+
+    def tenant_overview(self, account_id: str = "", refresh: bool = False) -> dict[str, Any]:
+        fabric_rows = [r for r in self.repo.list_account_rows("fabric")]
+        row = next((r for r in fabric_rows if r["account_id"] == account_id), None) if account_id else (fabric_rows[0] if fabric_rows else None)
+        if not row:
+            raise GovernanceError("ACCOUNT_NOT_CONFIGURED", "Add a Microsoft Fabric account in Accounts & Settings to scan the tenant.", 400)
+        key = row["account_id"]
+        with self._tenant_lock:
+            job = self._tenant_jobs.get(key)
+            if job and (job["status"] == "running" or not refresh):
+                return {"account_id": key, "account_name": row["name"], **job}
+            self._tenant_jobs[key] = {"status": "running", "started_at": datetime.now(timezone.utc).isoformat(), "result": None}
+
+        def _scan() -> None:
+            try:
+                _, cfg, sec = self._resolve_account(key)
+                result = TenantScanner.from_fabric_client(LiveFabricClient(cfg, sec)).scan()
+                state = {"status": "done", "result": result}
+            except Exception as exc:
+                state = {"status": "done", "result": {"status": "error", "error": {"code": "scan_failed", "message": str(exc)[:300], "remediation": []}, "notes": [], "totals": {"domains": 0, "workspaces": 0, "semanticModels": 0, "reports": 0}, "domains": []}}
+            with self._tenant_lock:
+                self._tenant_jobs[key] = {**self._tenant_jobs.get(key, {}), **state, "finished_at": datetime.now(timezone.utc).isoformat()}
+
+        threading.Thread(target=_scan, daemon=True).start()
+        with self._tenant_lock:
+            return {"account_id": key, "account_name": row["name"], **self._tenant_jobs[key]}
+
+    def live_sync_status(self, run_id: str, since: str = "") -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        dbx = self._databricks_client(proj)
+        if not dbx:
+            raise GovernanceError("NO_DATABRICKS_ACCOUNT", "No target Databricks account is configured for this project.", 409)
+        since_key = since.strip() or run.created_at.isoformat()
+        dashboards = [
+            d for d in dbx.list_lakeview_dashboards()
+            if d.get("dashboard_id") and str(d.get("lifecycle_state") or "ACTIVE") == "ACTIVE"
+        ]
+        dashboards.sort(key=lambda d: str(d.get("update_time") or d.get("create_time") or ""), reverse=True)
+        reports = [i for i in run.items if i.asset_type == "report"]
+        items: list[dict[str, Any]] = []
+        for item in reports:
+            match = next(
+                (
+                    d for d in dashboards
+                    if (item.target_object_id and d.get("dashboard_id") == item.target_object_id)
+                    or names_match(item.display_name, str(d.get("display_name") or ""))
+                ),
+                None,
+            )
+            changed_at = str((match or {}).get("update_time") or (match or {}).get("create_time") or "")
+            synced = bool(match) and (not since_key or _parse_ts(changed_at) >= _parse_ts(since_key))
+            items.append(
+                {
+                    "item_id": item.item_id,
+                    "report_name": item.display_name,
+                    "synced": synced,
+                    "dashboard_id": str(match["dashboard_id"]) if match else "",
+                    "dashboard_name": str(match.get("display_name") or "") if match else "",
+                    "synced_at": changed_at if synced else "",
+                    "url": f"https://{dbx.host}/dashboardsv3/{match['dashboard_id']}" if match else "",
+                }
+            )
+        synced_count = sum(1 for i in items if i["synced"])
+        return {
+            "run_id": run_id,
+            "since": since_key,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "total": len(items),
+            "synced": synced_count,
+            "percent": round(100 * synced_count / len(items)) if items else 0,
+            "items": items,
+        }
+
+    def apply_item_fidelity_fixes(self, run_id: str, item_id: str, actor: str, correlation_id: str) -> dict[str, Any]:
+        run = self.repo.get_run(run_id)
+        if not run:
+            raise GovernanceError("RUN_NOT_FOUND", f"Run '{run_id}' not found.", 404)
+        proj = self.repo.get_project(run.project_id)
+        assert proj is not None
+        item = next((i for i in run.items if i.item_id == item_id), None)
+        if not item:
+            raise GovernanceError("ITEM_NOT_FOUND", f"Item '{item_id}' not found.", 404)
+        target_id = item.target_object_id or ""
+        dbx = self._databricks_client(proj)
+        if not dbx or not _is_lakeview_id(target_id):
+            raise GovernanceError("NO_LIVE_DASHBOARD", f"'{item.display_name}' has no live Databricks dashboard yet.", 409)
+        if not item.artifact_path or not Path(item.artifact_path).exists():
+            raise GovernanceError("NO_SOURCE_REPORT", f"The Power BI source of '{item.display_name}' is not staged.", 409)
+        live = dbx.get_lakeview_dashboard(target_id)
+        previous = str((live or {}).get("serialized_dashboard") or "")
+        if not previous:
+            raise GovernanceError("NO_LIVE_DASHBOARD", f"Dashboard `{target_id}` could not be read.", 502)
+        vspec = extract_visual_spec_from_pbit(item.artifact_path, report_name=item.display_name)
+        result = apply_fidelity_fixes(vspec, parse_dashboard(previous))
+        summary = {"dashboard_id": target_id, "changes": result["changes"], "not_applied": result["not_applied"], "updated": False}
+        if result["changes"]:
+            ok, detail = dbx.restore_lakeview_dashboard(target_id, json.dumps(result["doc"]), proj.target_warehouse_path)
+            if not ok:
+                raise GovernanceError("DATABRICKS_DEPLOY_FAILED", detail, 502)
+            self.repo.save_rollback_snapshot(
+                run_id=run_id,
+                item_id=item_id,
+                asset_type="dashboard",
+                display_name=item.display_name,
+                target_object_id=target_id,
+                action_taken="updated",
+                previous_payload=previous,
+            )
+            summary["updated"] = True
+        self.repo.append_audit(actor, "FIDELITY_FIXES_APPLIED", "item", item_id, correlation_id, summary)
+        return summary
 
     def _collect_item_image_paths(
         self,
@@ -3337,13 +3941,12 @@ class MigrationFactoryService:
             uc_prefix = f"{proj.target_catalog}.{proj.target_schema}" if (proj.target_catalog and proj.target_schema) else proj.target_catalog
 
             for it in batch_items:
-                want_slug = slugify(it.display_name)
                 matched = next(
                     (
                         d
                         for d in dashboards
                         if (it.target_object_id and d.get("dashboard_id") == it.target_object_id)
-                        or slugify(str(d.get("display_name") or "")).startswith(want_slug)
+                        or names_match(it.display_name, str(d.get("display_name") or ""))
                     ),
                     None,
                 )
@@ -3698,7 +4301,10 @@ class MigrationFactoryService:
                     )
 
                 # --- EXPANDED PARITY: Slicers & Global Filters (Distinct Option Domain Parity) ---
-                from migration_factory.packager.lvdash_builder import _match_uc_col, _match_uc_table
+                from migration_factory.packager.lvdash_builder import (
+                    _match_uc_col,
+                    _match_uc_table,
+                )
 
                 for sl in parity_targets["slicers"][:3]:
                     uc_t = _match_uc_table(sl["entity"], uc_tables)
@@ -3751,7 +4357,7 @@ class MigrationFactoryService:
                 )
 
         if new_results:
-            self.repo.save_validation_results(new_results)
+            self._save_validation_results(new_results)
         self.repo.append_audit(actor, "LIVE_NUMERIC_PARITY_EXECUTED", "run", run_id, correlation_id, {"checks": len(new_results)})
         return self.repo.list_validation_results(run_id)
 
@@ -3824,6 +4430,7 @@ class MigrationFactoryService:
         report["vision_qa"] = vision_qa
         report["genie_cli"] = detect_genie_cli()
         report["polish_job"] = self.cli_runner.get_batch_job(f"polish_{item_id}")
+        report["execution_mode"] = self.run_mode(run_id, proj)
         report["genie_polish_prompt"] = self._build_polish_request(run, item, report)[0]
         report["target_dashboard_url"] = (
             f"https://{dbx.host}/dashboardsv3/{report['target_dashboard_id']}" if dbx and report.get("target_dashboard_id") else ""
@@ -4232,7 +4839,7 @@ class MigrationFactoryService:
                     target_catalog=proj.target_catalog,
                     target_schema=proj.target_schema,
                     dim_date_table=proj.dim_date_table,
-                    mappings=self.repo.get_mappings(proj.project_id),
+                    mappings=[m for m in self.repo.get_mappings(proj.project_id) if m.approval_status == "approved"],
                     report_names=report_names or [item.display_name],
                     visual_briefs=visual_briefs,
                     pdf_filenames=pdf_filenames,
@@ -4314,7 +4921,7 @@ class MigrationFactoryService:
                 previous_json = str(existing_obj["serialized_dashboard"])
         if not existing_id:
             for d in dbx.list_lakeview_dashboards():
-                if slugify(str(d.get("display_name") or "")) == slugify(item.display_name) and d.get("dashboard_id"):
+                if name_key(str(d.get("display_name") or "")) == name_key(item.display_name) and d.get("dashboard_id"):
                     cand = dbx.get_lakeview_dashboard(str(d["dashboard_id"]))
                     if cand and cand.get("serialized_dashboard"):
                         existing_id = str(d["dashboard_id"])

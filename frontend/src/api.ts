@@ -6,7 +6,9 @@ import type {
   GenieCliInfo,
   GenieCliJob,
   GoldBuildPlan,
+  LiveSyncStatus,
   ManifestRecord,
+  MappingTypeCheck,
   MigrationProject,
   MigrationRunRecord,
   PlatformAccount,
@@ -14,12 +16,26 @@ import type {
   PreflightResponse,
   ProjectReadiness,
   RunProgress,
+  SecurityChecksResponse,
   TableMappingRule,
   ValidationReportResponse,
   ValidationResultRecord,
 } from './types';
 
+import type { TenantOverview } from './components/EnterpriseOverview';
+
 const BASE = '/api/v1/migration-factory';
+
+export class ApiError extends Error {
+  code: string;
+  status: number;
+
+  constructor(message: string, code: string, status: number) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${BASE}${path}`, {
@@ -31,7 +47,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await resp.json();
   if (!resp.ok) {
-    throw new Error(data?.error?.message || `Request failed (${resp.status})`);
+    throw new ApiError(data?.error?.message || `Request failed (${resp.status})`, data?.error?.code || '', resp.status);
   }
   return data as T;
 }
@@ -166,7 +182,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  getMappings: (projectId: string) => request<{ mappings: TableMappingRule[] }>(`/projects/${projectId}/mappings`),
+  getMappings: (projectId: string) =>
+    request<{ mappings: TableMappingRule[]; type_checks?: Record<string, MappingTypeCheck> }>(`/projects/${projectId}/mappings`),
+
+  decideMapping: (projectId: string, sourceModelId: string, pbiTable: string, decision: 'approved' | 'rejected') =>
+    request<{ mappings: TableMappingRule[]; type_checks: Record<string, MappingTypeCheck> }>(`/projects/${projectId}/mappings/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ source_model_id: sourceModelId, pbi_table: pbiTable, decision }),
+    }),
 
   saveMappings: (projectId: string, mappings: TableMappingRule[]) =>
     request<{ mappings: TableMappingRule[] }>(`/projects/${projectId}/mappings`, {
@@ -289,6 +312,46 @@ export const api = {
   deployItemToDatabricks: (runId: string, itemId: string) =>
     request<{ dashboard_id: string; display_name: string; url: string; action?: string }>(
       `/runs/${runId}/items/${itemId}/deploy-databricks`,
+      { method: 'POST' }
+    ),
+
+  liveSyncStatus: (runId: string, since: string) =>
+    request<LiveSyncStatus>(`/runs/${runId}/live-sync-status${since ? `?since=${encodeURIComponent(since)}` : ''}`),
+
+  getSecurityChecks: (runId: string, itemId: string) =>
+    request<SecurityChecksResponse>(`/runs/${runId}/items/${itemId}/security-checks`),
+
+  signoffSecurity: (runId: string, itemId: string, note: string) =>
+    request<{ signoff: { actor: string; at: string; note: string } | null }>(`/runs/${runId}/items/${itemId}/security-signoff`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+
+  evidencePackUrl: (runId: string, itemId: string) => `${BASE}/runs/${runId}/items/${itemId}/evidence-pack`,
+
+  tenantOverview: (refresh: boolean) =>
+    request<{ account_id: string; account_name: string; status: 'running' | 'done'; result: TenantOverview | null }>(
+      `/enterprise/overview${refresh ? '?refresh=1' : ''}`
+    ),
+
+  sourceDrift: (runId: string) =>
+    request<{ run_id: string; checked_at: string; items: Record<string, { status: 'current' | 'stale' | 'unknown'; detail: string }> }>(
+      `/runs/${runId}/source-drift`
+    ),
+
+  projectHistory: (projectId: string, runId?: string) =>
+    request<{
+      source: 'delta' | 'unavailable';
+      target: string;
+      error: string | null;
+      scans: { run_kind: string; scope: string; scanned_at: string; summary: Record<string, number> }[];
+      readiness: { report_id: string; report_name: string; readiness_state: string; missing_tables: number; missing_columns: number; scanned_at: string }[];
+      validation: { evidence_id: string; item_id: string; asset_name: string; check_code: string; status: string; summary: string; executed_at: string }[];
+    }>(`/projects/${projectId}/history${runId ? `?run_id=${runId}` : ''}`),
+
+  applyFidelityFixes: (runId: string, itemId: string) =>
+    request<{ dashboard_id: string; changes: string[]; not_applied: string[]; updated: boolean }>(
+      `/runs/${runId}/items/${itemId}/apply-fidelity-fixes`,
       { method: 'POST' }
     ),
 

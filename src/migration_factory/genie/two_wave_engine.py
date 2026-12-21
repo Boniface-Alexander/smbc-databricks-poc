@@ -12,6 +12,15 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
 
 
+def name_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def names_match(report_name: str, dashboard_name: str) -> bool:
+    key, candidate = name_key(report_name), name_key(dashboard_name)
+    return bool(key) and (candidate == key or (candidate.startswith(key) and candidate[len(key):].isdigit()))
+
+
 def extra_rules(
     first_rule_no: int,
     source_workspace: str = "",
@@ -98,11 +107,13 @@ class TwoWaveGenieEngine:
             f"{visual_section}"
             f"Rules:\n"
             f"1. Create governed Unity Catalog Metric View(s) (`mv_<slug>`) and bind date logic to `{dim_date_table}`.\n"
-            f"2. Build each AI/BI Dashboard matching its `.pbit` report name and preserving all visible page tabs, slicers, and filters.\n"
+            f"2. Build each AI/BI Dashboard matching its `.pbit` report name and preserving all visible page tabs, slicers, and filters. ALWAYS use 3-part fully-qualified Unity Catalog names (`{target_catalog}.{target_schema}.<table>`) in every dataset SQL query (NEVER unqualified table names like `FROM employee`, because the warehouse default catalog may differ).\n"
             f"{pdf_rule}"
-            f"4. Apply the Power BI color palette to `uiSettings.theme.visualizationColors`.\n"
-            f"5. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
-            f"{extra_rules(6, source_workspace, screenshot_paths, self.dashboard_folder)}"
+            f"4. Apply exact Power BI series hex colors to `uiSettings.theme.visualizationColors` AND match the canvas/card background (`canvasBackgroundColor`, `widgetBackgroundColor`) from the reference screenshot/PDF and `*_visual_spec.json` — do NOT leave Databricks default blue/light theme when Power BI uses a custom palette or dark canvas.\n"
+            f"5. Chronological date/month sorting: NEVER sort Month/Quarter/Weekday axes alphabetically (e.g. Apr, Aug, Dec). Always order chronologically by `MonthNumber` / `MONTH(date)` / date key.\n"
+            f"6. Exact DAX & metric formulas: Read the real DAX definitions inside `.pbit/DataModelSchema` for every measure — especially filtered `CALCULATE` (e.g., `TermDate IS NULL` vs `NOT NULL`) and time-intelligence (`SAMEPERIODLASTYEAR`, `DATEADD`, `SPLY`, `YoY % Change`). Never substitute plain raw `COUNT`/`SUM` when DAX applies a filter or year-over-year ratio; format `%` measures as percentages (`0.0%` / `0.00%`) and enable data labels on bar/column charts.\n"
+            f"7. Skip hidden Power BI tooltip pages and document any unsupported visual gaps."
+            f"{extra_rules(8, source_workspace, screenshot_paths, self.dashboard_folder)}"
         )
 
     def generate_wave1_prompt(

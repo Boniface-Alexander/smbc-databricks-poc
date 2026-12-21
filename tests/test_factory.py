@@ -14,10 +14,10 @@ from starlette.testclient import TestClient
 
 from migration_factory.agent.gold_builder import plan_gold_build
 from migration_factory.config import FactorySettings
-from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine
+from migration_factory.genie.two_wave_engine import TwoWaveGenieEngine, name_key, names_match
 from migration_factory.manifest.governance import GovernanceError
 from migration_factory.live.fabric_client import MinIntervalThrottle
-from migration_factory.models import CheckStatus, ExecutionMode, ReadinessState, SelectionMode, SourceMode
+from migration_factory.models import CheckStatus, ExecutionMode, ReadinessState, SelectionMode, SourceMode, TableMappingRule
 from migration_factory.packager.pbit_builder import PurePythonPbitPackager
 from migration_factory.rationalization.scoring import hash_actor_id
 from migration_factory.sanitizer.clean_data import CleanDataSanitizer
@@ -87,6 +87,7 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             staging_root=str(base / "staging"),
             release_git_dir=str(base / "release"),
             allow_self_approval=False,
+            history_enabled=False,
         )
         self.settings.enforce_security_invariants()
         self.svc = MigrationFactoryService(self.settings)
@@ -672,6 +673,37 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertIn("Page 1 '", polish)
         self.assertIn("Save every dashboard in the workspace folder `/Workspace/Shared/bi-migration-factory`", w2_after.generated_prompt)
 
+        self.assertEqual(validation["execution_mode"]["code"], "workspace_importbi")
+        security = self.svc.get_item_security_checks(run.run_id, wave2_item.item_id)
+        by_code = {c["code"]: c["status"] for c in security["checks"]}
+        self.assertEqual(by_code["STALE_SOURCE"], "pass")
+        self.assertEqual(by_code["SIGNOFF"], "review")
+        self.svc.signoff_item_security(run.run_id, wave2_item.item_id, "security@bank.com", "verified", "req_clr_sec")
+        signed = {c["code"]: c for c in self.svc.get_item_security_checks(run.run_id, wave2_item.item_id)["checks"]}
+        self.assertEqual((signed["SIGNOFF"]["status"], signed["SIGNOFF"]["signoff"]["actor"]), ("pass", "security@bank.com"))
+
+        pack_name, pack = self.svc.build_evidence_pack(run.run_id, wave2_item.item_id)
+        self.assertTrue(pack_name.startswith("evidence_pack_sales_exec_"))
+        with zipfile.ZipFile(io.BytesIO(pack)) as zf:
+            pack_names = set(zf.namelist())
+            pack_manifest = json.loads(zf.read("manifest.json"))
+        self.assertTrue({"validation_report.json", "security_checks.json", "audit_events.json", "source/sales_exec.pbit"} <= pack_names)
+        self.assertEqual(set(pack_manifest["files"]), pack_names - {"manifest.json"})
+
+        from unittest.mock import MagicMock
+
+        fake_dbx = MagicMock()
+        fake_dbx.host = "dbc.example.com"
+        fake_dbx.list_lakeview_dashboards.return_value = [
+            {"dashboard_id": "a" * 32, "display_name": "SalesExec", "update_time": "2026-12-21T10:00:00Z", "lifecycle_state": "ACTIVE"}
+        ]
+        self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
+        synced = self.svc.live_sync_status(run.run_id, "2026-12-21T09:59:00Z")
+        self.assertEqual((synced["synced"], synced["total"], synced["percent"]), (1, 1, 100))
+        self.assertEqual(synced["items"][0]["url"], f"https://dbc.example.com/dashboardsv3/{'a' * 32}")
+        waiting = self.svc.live_sync_status(run.run_id, "2026-12-21T10:05:00Z")
+        self.assertEqual((waiting["synced"], waiting["items"][0]["synced"]), (0, False))
+
     def test_direct_automated_compiles_metric_view_and_binds_dashboard(self) -> None:
         from migration_factory.packager.lvdash_builder import build_lvdash_from_pbit, card_measures_by_title
         from migration_factory.packager.metric_view_builder import build_metric_view_from_pbit
@@ -984,7 +1016,10 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         )
 
         fake_dbx = MagicMock()
-        gold_schema = {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "DOUBLE"), ("COL_DATE", "TIMESTAMP"), ("MARGIN_PCT", "DOUBLE")]}
+        gold_schema = {"sales_fact": [("ProductID", "BIGINT"), ("Revenue", "STRING"), ("COL_DATE", "TIMESTAMP"), ("MARGIN_PCT", "DOUBLE")]}
+        fake_dbx.check_table_data.return_value = {
+            "prod_gold.sales_analytics.sales_fact": {"row_status": "has_rows", "has_rows": True, "last_altered": "2020-01-01T00:00:00Z", "error": None}
+        }
         catalogs = {
             "prod_gold": {"sales_analytics": gold_schema, "other_schema": {"missing_table": [("Id", "BIGINT")]}},
             "prod_bronze": {"raw": {"sales_fact": [("ProductID", "BIGINT"), ("MissingCol", "DOUBLE")]}},
@@ -1010,6 +1045,35 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(by_name["Rep_Model_Tbls"]["status"], "missing_tables")
         self.assertFalse(by_name["Rep_Model_Tbls"]["can_proceed"])
         self.assertEqual(by_name["Rep_Model_Tbls"]["missing_tables"], 1)
+        self.assertEqual([(m["table"], m["column"]) for m in by_name["Rep_Model_Ready"]["type_mismatches"]], [("SalesFact", "Revenue")])
+        self.assertEqual(
+            by_name["Rep_Model_Ready"]["data_quality"],
+            {"tables_checked": 1, "populated": 1, "empty": 0, "unknown": 0, "stale": 1, "max_age_days": 7, "type_mismatches": 1},
+        )
+        self.assertEqual({m["model_name"]: m["status"] for m in res["semantic_models"]}, {"Model_Ready": "ready", "Model_Cols": "missing_columns", "Model_Tbls": "missing_tables"})
+        self.assertEqual(
+            [(i["gap"], i["unlocks"], i["affects"]) for i in res["remediation_impact"]],
+            [("MissingTable", 1, 1), ("SalesFact.MissingCol", 1, 1)],
+        )
+        mapping_checks = self.svc.mapping_type_checks(proj.project_id)
+        self.assertEqual(mapping_checks[f"{by_name['Rep_Model_Ready']['model_id']}|salesfact"]["status"], "incompatible")
+        ready_model = by_name["Rep_Model_Ready"]["model_id"]
+        suggested = TableMappingRule(
+            source_model_id=ready_model, pbi_table="SalesFact", uc_catalog="prod_gold", uc_schema="sales_analytics", uc_table="sales_fact_v2",
+            match_method="ai_suggested", confidence=0.72, approval_status="approved",
+        )
+        saved = self.svc.update_mappings(proj.project_id, [suggested], "engineer@bank.com", "req_map_1")
+        self.assertEqual((saved[0].approval_status, saved[0].confidence), ("pending", 0.72))
+        approved = self.svc.decide_mapping(proj.project_id, ready_model, "SalesFact", "approved", "lead@bank.com", "req_map_2")
+        self.assertEqual((approved[0].approval_status, approved[0].decided_by), ("approved", "lead@bank.com"))
+        manual = self.svc.update_mappings(proj.project_id, [approved[0].model_copy(update={"uc_table": "sales_fact", "match_method": "manual"})], "engineer@bank.com", "req_map_3")
+        self.assertEqual((manual[0].match_method, manual[0].approval_status), ("manual", "approved"))
+        with self.assertRaises(GovernanceError):
+            self.svc.decide_mapping(proj.project_id, ready_model, "SalesFact", "maybe", "lead@bank.com", "req_map_4")
+        resuggested = self.svc.update_mappings(
+            proj.project_id, [manual[0].model_copy(update={"uc_table": "sales_fact_v3", "match_method": "ai_suggested", "approval_status": "approved"})], "agent", "req_map_5"
+        )
+        self.assertEqual(resuggested[0].approval_status, "pending")
 
         self.assertEqual(by_name["Rep_Model_Ready"]["page_count"], 16)
         self.assertEqual(
@@ -1188,8 +1252,14 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
             screenshot_paths=["/Volumes/c/s/v/screenshots/report_page01.png"],
             source_workspace="Finance WS",
         )
-        self.assertIn("\n6. If the Power BI connector is connected", live_prompt)
-        self.assertIn("\n7. Validate each dashboard's layout and numbers", live_prompt)
+        self.assertIn("\n8. If the Power BI connector is connected", live_prompt)
+        self.assertIn("\n9. Validate each dashboard's layout and numbers", live_prompt)
+        self.assertIn("Always order chronologically by `MonthNumber`", live_prompt)
+        self.assertEqual(name_key("PerformanceAnalyzerExportReport"), name_key("Performance Analyzer Export Report"))
+        self.assertEqual(
+            [names_match("Sales", n) for n in ("Sales", "sales 2026-12-21 10:00", "Sales Overview")],
+            [True, True, False],
+        )
 
         portfolio = self.svc.get_portfolio(proj.project_id)
         self.assertEqual(
@@ -1428,6 +1498,7 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
 
         from migration_factory.genie.cli_runner import GenieCliRunner
         from migration_factory.packager.visual_spec import extract_visual_spec, format_visual_spec_for_prompt
+        from migration_factory.validation.fidelity_fix import apply_fidelity_fixes, lakeview_format
         from migration_factory.validation.visual_audit import build_structural_visual_audit
 
         report_json = {
@@ -1574,6 +1645,44 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
                 "Set the series colours of 'Revenue LY and Revenue TY by Month' on page 'Summary': Revenue LY = #E6E6E6.",
                 "Turn on data labels for 'Revenue LY and Revenue TY by Month' on page 'Summary'.",
             ],
+        )
+        built = {
+            "pages": [
+                {
+                    "displayName": "Summary",
+                    "layout": [
+                        {
+                            "widget": {
+                                "spec": {
+                                    "widgetType": "bar",
+                                    "frame": {"title": "Revenue LY and Revenue TY by Month"},
+                                    "encodings": {
+                                        "x": {"fieldName": "Month", "scale": {"type": "categorical"}},
+                                        "y": {"scale": {"type": "quantitative"}, "fields": [{"fieldName": "revenue_ty", "displayName": "Revenue TY"}, {"fieldName": "revenue_ly", "displayName": "Revenue LY"}]},
+                                    },
+                                    "mark": {"colors": ["#111111", "#222222"]},
+                                }
+                            }
+                        }
+                    ],
+                },
+                {"displayName": "Bad Hires", "layout": []},
+            ]
+        }
+        fixed = apply_fidelity_fixes(spec, built)
+        fixed_spec = fixed["doc"]["pages"][0]["layout"][0]["widget"]["spec"]
+        self.assertEqual(fixed_spec["mark"]["colors"], ["#111111", "#E6E6E6"])
+        self.assertEqual(fixed_spec["encodings"]["y"]["format"]["type"], "number-currency")
+        self.assertEqual(built["pages"][0]["layout"][0]["widget"]["spec"]["mark"]["colors"], ["#111111", "#222222"])
+        refixed = build_structural_visual_audit(report_name="Employee Hiring", source_visual_spec=spec, target_serialized_dashboard=fixed["doc"], parity_records=[])
+        self.assertFalse([g for g in refixed["gap_notes"] if g.startswith(("Format the values", "Set the series colours"))])
+        self.assertEqual(
+            (lakeview_format("#,0", None), lakeview_format("0.0%", "auto (compact, e.g. 22M)"), lakeview_format("\\$#,0;(\\$#,0)", "auto (compact, e.g. 22M)")),
+            (
+                {"type": "number-plain", "abbreviation": "none", "decimalPlaces": {"type": "exact", "places": 0}},
+                {"type": "number-percent", "decimalPlaces": {"type": "exact", "places": 1}},
+                {"type": "number-currency", "currencyCode": "USD", "abbreviation": "compact", "decimalPlaces": {"type": "exact", "places": 0}, "negativeSign": "accounting"},
+            ),
         )
         self.assertEqual(spec["canvas_background_color"], "#3B3B3B")
         v0, v1 = spec["pages"][0]["visuals"]

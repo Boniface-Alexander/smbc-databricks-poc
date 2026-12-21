@@ -9,8 +9,15 @@ command:
 env:
   - name: MIGRATION_FACTORY_ENV
     value: "dev"
-  - name: MIGRATION_FACTORY_STORAGE
-    value: "lakebase"
+  - name: MIGRATION_FACTORY_STORAGE_BACKEND
+    value: "sqlite"
+  # To keep runs across redeploys, attach a Lakebase database resource to the app, then use:
+  # - name: MIGRATION_FACTORY_STORAGE_BACKEND
+  #   value: "lakebase"
+  # - name: MIGRATION_FACTORY_LAKEBASE_INSTANCE_NAME
+  #   value: "<instance-name>"
+  - name: MIGRATION_FACTORY_ENCRYPTION_KEY
+    valueFrom: vault-key
   - name: MIGRATION_FACTORY_STAGING_ROOT
     value: "/Volumes/migration_factory/staging"
 

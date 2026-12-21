@@ -173,6 +173,12 @@ def _series_colors(single_visual: dict[str, Any], selects: dict[str, dict[str, s
                 colors[values[0].strip("'")] = hex_color
         elif not selector:
             colors["(all data points)"] = hex_color
+    projections = single_visual.get("projections") or {}
+    series_refs = [str((p or {}).get("queryRef") or "") for role in ("Y", "Y2", "Values", "Data") for p in projections.get(role) or []]
+    legend_refs = [p for role in ("Series", "Legend") for p in projections.get(role) or []]
+    measure_names = [selects[ref]["property"] for ref in series_refs if ref in selects]
+    if "(all data points)" in colors and measure_names and not legend_refs and all(name in colors for name in measure_names):
+        del colors["(all data points)"]
     return colors
 
 

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +13,118 @@ import httpx
 
 from migration_factory.live.http import HttpSession, TokenCache
 
+TYPE_COMPATIBLE = "compatible"
+TYPE_INCOMPATIBLE = "incompatible"
+TYPE_UNKNOWN = "unknown"
+
+ROWS_PRESENT = "has_rows"
+ROWS_EMPTY = "empty"
+ROWS_UNKNOWN = "unknown"
+
+_DBX_TYPE_FAMILIES: dict[str, str] = {
+    "TINYINT": "integer",
+    "BYTE": "integer",
+    "SMALLINT": "integer",
+    "SHORT": "integer",
+    "INT": "integer",
+    "INTEGER": "integer",
+    "BIGINT": "integer",
+    "LONG": "integer",
+    "DECIMAL": "decimal",
+    "DEC": "decimal",
+    "NUMERIC": "decimal",
+    "FLOAT": "float",
+    "REAL": "float",
+    "DOUBLE": "float",
+    "STRING": "string",
+    "VARCHAR": "string",
+    "CHAR": "string",
+    "BOOLEAN": "boolean",
+    "DATE": "date",
+    "TIMESTAMP": "timestamp",
+    "TIMESTAMP_NTZ": "timestamp",
+    "TIMESTAMP_LTZ": "timestamp",
+    "BINARY": "binary",
+    "ARRAY": "complex",
+    "MAP": "complex",
+    "STRUCT": "complex",
+    "VARIANT": "complex",
+    "OBJECT": "complex",
+    "INTERVAL": "interval",
+    "VOID": "null",
+    "NULL": "null",
+}
+
+_PBI_ACCEPTED_FAMILIES: dict[str, frozenset[str]] = {
+    "int64": frozenset({"integer", "decimal"}),
+    "double": frozenset({"integer", "decimal", "float"}),
+    "decimal": frozenset({"integer", "decimal", "float"}),
+    "string": frozenset({"string"}),
+    "datetime": frozenset({"date", "timestamp"}),
+    "boolean": frozenset({"boolean"}),
+    "binary": frozenset({"binary"}),
+}
+
+_PBI_FIXED_DECIMAL_SCALE = 4
+
 
 def _quote_id(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _split_fqn(fqn: str) -> tuple[str, str, str] | None:
+    raw = fqn.strip()
+    parts = re.findall(r"`((?:[^`]|``)*)`|([^.`]+)", raw)
+    names = [quoted.replace("``", "`") if quoted else bare.strip() for quoted, bare in parts]
+    if len(names) != 3 or not all(names):
+        return None
+    return names[0], names[1], names[2]
+
+
+def _truthy(value: Any) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes"}
+
+
+def _decimal_scale(databricks_type: str) -> int | None:
+    match = re.search(r"\(\s*\d+\s*(?:,\s*(\d+)\s*)?\)", databricks_type)
+    if not match:
+        return None
+    return int(match.group(1) or 0)
+
+
+def compare_powerbi_type(powerbi_type: str, databricks_type: str) -> tuple[str, str]:
+    pbi = (powerbi_type or "").strip().lower()
+    dbx = (databricks_type or "").strip()
+    base = re.split(r"[(<\s]", dbx.upper(), maxsplit=1)[0] if dbx else ""
+    family = _DBX_TYPE_FAMILIES.get(base)
+    accepted = _PBI_ACCEPTED_FAMILIES.get(pbi)
+    if accepted is None:
+        return TYPE_UNKNOWN, f"Power BI type '{powerbi_type}' has no fixed Databricks mapping."
+    if family is None:
+        return TYPE_UNKNOWN, f"Databricks type '{databricks_type}' is not recognised."
+    if family not in accepted:
+        return TYPE_INCOMPATIBLE, f"Power BI {powerbi_type} cannot hold Databricks {dbx} ({family} values)."
+    scale = _decimal_scale(dbx) if family == "decimal" else None
+    if pbi == "int64" and family == "decimal" and scale:
+        return TYPE_INCOMPATIBLE, f"Power BI int64 would drop the {scale} fractional digit(s) of {dbx}."
+    if pbi == "decimal" and family == "decimal" and scale is not None and scale > _PBI_FIXED_DECIMAL_SCALE:
+        return TYPE_COMPATIBLE, f"Power BI fixed decimal keeps {_PBI_FIXED_DECIMAL_SCALE} decimal places; {dbx} values will be rounded."
+    if pbi == "decimal" and family == "float":
+        return TYPE_COMPATIBLE, f"Databricks {dbx} is floating point; Power BI fixed decimal rounds to {_PBI_FIXED_DECIMAL_SCALE} places."
+    if pbi == "datetime" and family == "date":
+        return TYPE_COMPATIBLE, f"Databricks {dbx} has no time part; Power BI dateTime shows midnight."
+    return TYPE_COMPATIBLE, f"Power BI {powerbi_type} matches Databricks {dbx}."
+
+
+def _epoch_ms_to_iso(value: Any) -> str | None:
+    try:
+        return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 class LiveDatabricksClient:
@@ -76,7 +189,14 @@ class LiveDatabricksClient:
                 out.append({"value": hp, "label": f"{w.get('name', wid)} ({w.get('state', 'SQL')})"})
         return out
 
-    def execute_sql(self, warehouse_http_path: str, statement: str, catalog: str = "", schema: str = "") -> list[dict[str, Any]]:
+    def execute_sql(
+        self,
+        warehouse_http_path: str,
+        statement: str,
+        catalog: str = "",
+        schema: str = "",
+        max_wait_s: float = 300.0,
+    ) -> list[dict[str, Any]]:
         warehouse_id = warehouse_http_path.rstrip("/").split("/")[-1]
         payload: dict[str, Any] = {
             "warehouse_id": warehouse_id,
@@ -97,12 +217,37 @@ class LiveDatabricksClient:
         )
         resp.raise_for_status()
         data = resp.json()
+        statement_id = str(data.get("statement_id") or "")
+        statement_url = f"https://{self.host}/api/2.0/sql/statements/{statement_id}"
+        deadline = time.monotonic() + max_wait_s
+        while str((data.get("status") or {}).get("state") or "") in {"PENDING", "RUNNING"}:
+            if not statement_id or time.monotonic() >= deadline:
+                if statement_id:
+                    try:
+                        self._http.post(f"{statement_url}/cancel", headers=self._headers(), timeout=10.0)
+                    except Exception:
+                        pass
+                raise TimeoutError(f"SQL statement did not finish within {int(max_wait_s)}s")
+            time.sleep(1.5)
+            poll = self._http.get(statement_url, headers=self._headers(), timeout=30.0)
+            poll.raise_for_status()
+            data = poll.json()
         state = str((data.get("status") or {}).get("state") or "")
         if state == "FAILED":
             err = ((data.get("status") or {}).get("error") or {}).get("message") or "SQL statement failed"
             raise RuntimeError(err)
+        if state in {"CANCELED", "CLOSED"}:
+            raise RuntimeError(f"SQL statement {state.lower()}")
         cols = [c["name"] for c in ((data.get("manifest") or {}).get("schema") or {}).get("columns") or []]
-        rows = (data.get("result") or {}).get("data_array") or []
+        result = data.get("result") or {}
+        rows = list(result.get("data_array") or [])
+        next_link = result.get("next_chunk_internal_link")
+        while next_link:
+            chunk = self._http.get(f"https://{self.host}{next_link}", headers=self._headers(), timeout=45.0)
+            chunk.raise_for_status()
+            body = chunk.json()
+            rows.extend(body.get("data_array") or [])
+            next_link = body.get("next_chunk_internal_link")
         return [dict(zip(cols, row)) for row in rows]
 
     def list_catalogs(self) -> list[dict[str, str]]:
@@ -368,11 +513,317 @@ class LiveDatabricksClient:
             return []
 
     def list_schema_table_columns(self, catalog: str, schema: str) -> dict[str, list[tuple[str, str]]]:
-        """
-        Fast bulk fetch of `{table_name: [(col_name, data_type_upper), ...]}` for a Unity Catalog schema.
-        Uses UC REST API `columns` directly when available (1 HTTP call), falling back to parallel
-        SQL `DESCRIBE TABLE` only for tables without inline column metadata.
-        """
+        try:
+            fast = self._information_schema_tables(catalog, schema)
+        except Exception:
+            fast = {}
+        if fast:
+            return next(iter(self._legacy_column_shape(fast).values()))
+        return self._list_schema_table_columns_rest(catalog, schema)
+
+    def list_catalog_table_columns(self, catalog: str) -> dict[str, dict[str, list[tuple[str, str]]]]:
+        try:
+            fast = self._information_schema_tables(catalog)
+        except Exception:
+            fast = {}
+        if fast:
+            return self._legacy_column_shape(fast)
+        return self._list_catalog_table_columns_rest(catalog)
+
+    def describe_catalog_metadata(self, catalog: str, schema: str = "", warehouse_http_path: str = "") -> dict[str, Any]:
+        try:
+            schemas = self._information_schema_tables(catalog, schema, warehouse_http_path)
+        except Exception as exc:
+            schemas = {}
+            fast_error = str(exc)[:300]
+        else:
+            fast_error = ""
+        if schemas:
+            tag_errors = self._attach_information_schema_tags(schemas, catalog, schema, warehouse_http_path)
+            return {
+                "catalog": catalog,
+                "source": "information_schema",
+                "tags_available": not tag_errors,
+                "errors": tag_errors,
+                "schemas": schemas,
+            }
+        return {
+            "catalog": catalog,
+            "source": "unity_catalog_rest",
+            "tags_available": False,
+            "errors": [fast_error] if fast_error else [],
+            "schemas": self._rest_catalog_metadata(catalog, schema),
+        }
+
+    def check_table_data(
+        self,
+        tables: list[str],
+        warehouse_http_path: str = "",
+        batch_size: int = 50,
+    ) -> dict[str, dict[str, Any]]:
+        report: dict[str, dict[str, Any]] = {
+            fqn: {"row_status": ROWS_UNKNOWN, "has_rows": None, "last_altered": None, "error": None} for fqn in tables
+        }
+        parsed: dict[str, tuple[str, str, str]] = {}
+        for fqn in report:
+            parts = _split_fqn(fqn)
+            if parts is None:
+                report[fqn]["error"] = "Not a catalog.schema.table name."
+            else:
+                parsed[fqn] = parts
+        if not parsed:
+            return report
+        try:
+            hp = warehouse_http_path or self._resolve_warehouse_http_path()
+        except Exception as exc:
+            for fqn in parsed:
+                report[fqn]["error"] = str(exc)[:300]
+            return report
+        names = list(parsed)
+        size = max(1, batch_size)
+        for start in range(0, len(names), size):
+            batch = names[start : start + size]
+            self._fill_freshness(hp, batch, parsed, report)
+            self._fill_row_presence(hp, batch, parsed, report)
+        return report
+
+    def _fill_freshness(
+        self,
+        hp: str,
+        batch: list[str],
+        parsed: dict[str, tuple[str, str, str]],
+        report: dict[str, dict[str, Any]],
+    ) -> None:
+        predicates = " OR ".join(
+            f"(table_catalog = {_sql_str(c.lower())} AND table_schema = {_sql_str(s.lower())} AND table_name = {_sql_str(t.lower())})"
+            for c, s, t in (parsed[fqn] for fqn in batch)
+        )
+        try:
+            rows = self.execute_sql(
+                hp,
+                "SELECT table_catalog, table_schema, table_name, last_altered "
+                f"FROM system.information_schema.tables WHERE {predicates}",
+                max_wait_s=45.0,
+            )
+        except Exception:
+            return
+        altered = {
+            (str(r.get("table_catalog") or "").lower(), str(r.get("table_schema") or "").lower(), str(r.get("table_name") or "").lower()): r.get("last_altered")
+            for r in rows
+        }
+        for fqn in batch:
+            c, s, t = parsed[fqn]
+            value = altered.get((c.lower(), s.lower(), t.lower()))
+            report[fqn]["last_altered"] = str(value) if value is not None else None
+
+    def _fill_row_presence(
+        self,
+        hp: str,
+        batch: list[str],
+        parsed: dict[str, tuple[str, str, str]],
+        report: dict[str, dict[str, Any]],
+    ) -> None:
+        statement = " UNION ALL ".join(
+            f"SELECT {_sql_str(fqn)} AS fqn, EXISTS(SELECT 1 FROM {'.'.join(_quote_id(p) for p in parsed[fqn])}) AS has_rows"
+            for fqn in batch
+        )
+        try:
+            rows = self.execute_sql(hp, statement, max_wait_s=45.0)
+        except Exception as exc:
+            table_specific = any(k in str(exc).upper() for k in ("PERMISSION_DENIED", "TABLE_OR_VIEW_NOT_FOUND", "INSUFFICIENT_PERMISSIONS", "DOES NOT HAVE"))
+            if len(batch) == 1 or not table_specific:
+                for fqn in batch:
+                    report[fqn]["error"] = str(exc)[:300]
+                return
+            middle = len(batch) // 2
+            self._fill_row_presence(hp, batch[:middle], parsed, report)
+            self._fill_row_presence(hp, batch[middle:], parsed, report)
+            return
+        for r in rows:
+            fqn = str(r.get("fqn") or "")
+            if fqn in report:
+                present = _truthy(r.get("has_rows"))
+                report[fqn]["has_rows"] = present
+                report[fqn]["row_status"] = ROWS_PRESENT if present else ROWS_EMPTY
+
+    def _information_schema_tables(
+        self, catalog: str, schema: str = "", warehouse_http_path: str = ""
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        hp = warehouse_http_path or self._resolve_warehouse_http_path()
+        cat = _sql_str(catalog.lower())
+        schema_filter = f" AND s.schema_name = {_sql_str(schema.lower())}" if schema else ""
+        rows = self.execute_sql(
+            hp,
+            "SELECT s.schema_name AS table_schema, t.table_name, t.table_type, t.comment AS table_comment, t.last_altered, "
+            "c.column_name, c.ordinal_position, c.data_type, c.full_data_type, c.is_nullable, c.comment AS column_comment "
+            "FROM system.information_schema.schemata s "
+            f"LEFT JOIN system.information_schema.tables t ON t.table_catalog = {cat} "
+            "AND t.table_schema = s.schema_name "
+            f"LEFT JOIN system.information_schema.columns c ON c.table_catalog = {cat} "
+            "AND c.table_schema = t.table_schema AND c.table_name = t.table_name "
+            f"WHERE s.catalog_name = {cat} AND s.schema_name <> 'information_schema'{schema_filter} "
+            "ORDER BY s.schema_name, t.table_name, c.ordinal_position",
+            max_wait_s=45.0,
+        )
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for r in rows:
+            sch = str(r.get("table_schema") or "")
+            if not sch:
+                continue
+            tables = out.setdefault(sch, {})
+            tname = str(r.get("table_name") or "")
+            if not tname:
+                continue
+            table = tables.setdefault(
+                tname,
+                {
+                    "table_type": r.get("table_type"),
+                    "comment": r.get("table_comment"),
+                    "last_altered": str(r["last_altered"]) if r.get("last_altered") is not None else None,
+                    "tags": {},
+                    "columns": [],
+                },
+            )
+            cname = str(r.get("column_name") or "")
+            if not cname:
+                continue
+            nullable_raw = r.get("is_nullable")
+            table["columns"].append(
+                {
+                    "name": cname,
+                    "data_type": str(r.get("data_type") or r.get("full_data_type") or "STRING").upper(),
+                    "full_data_type": str(r.get("full_data_type") or r.get("data_type") or "string"),
+                    "nullable": None if nullable_raw is None else str(nullable_raw).upper() == "YES",
+                    "comment": r.get("column_comment"),
+                    "ordinal_position": int(r["ordinal_position"]) if r.get("ordinal_position") is not None else None,
+                    "tags": {},
+                }
+            )
+        return out
+
+    def _attach_information_schema_tags(
+        self,
+        schemas: dict[str, dict[str, dict[str, Any]]],
+        catalog: str,
+        schema: str,
+        warehouse_http_path: str,
+    ) -> list[str]:
+        hp = warehouse_http_path or self._resolve_warehouse_http_path()
+        where = f"WHERE catalog_name = {_sql_str(catalog.lower())}"
+        if schema:
+            where += f" AND schema_name = {_sql_str(schema.lower())}"
+        statements = {
+            "table_tags": f"SELECT schema_name, table_name, tag_name, tag_value FROM system.information_schema.table_tags {where}",
+            "column_tags": f"SELECT schema_name, table_name, column_name, tag_name, tag_value FROM system.information_schema.column_tags {where}",
+        }
+
+        def _run(item: tuple[str, str]) -> tuple[str, list[dict[str, Any]] | None, str]:
+            view, sql = item
+            try:
+                return view, self.execute_sql(hp, sql, max_wait_s=45.0), ""
+            except Exception as exc:
+                return view, None, f"{view} unreadable: {str(exc)[:200]}"
+
+        errors: list[str] = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_run, statements.items()))
+        for view, rows, error in results:
+            if rows is None:
+                errors.append(error)
+                continue
+            for r in rows:
+                table = schemas.get(str(r.get("schema_name") or ""), {}).get(str(r.get("table_name") or ""))
+                if table is None:
+                    continue
+                tag_name = str(r.get("tag_name") or "")
+                if view == "table_tags":
+                    table["tags"][tag_name] = r.get("tag_value")
+                    continue
+                for col in table["columns"]:
+                    if col["name"] == str(r.get("column_name") or ""):
+                        col["tags"][tag_name] = r.get("tag_value")
+        return errors
+
+    @staticmethod
+    def _legacy_column_shape(
+        schemas: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, dict[str, list[tuple[str, str]]]]:
+        return {
+            sch: {tname: [(c["name"], c["data_type"]) for c in table["columns"]] for tname, table in tables.items()}
+            for sch, tables in schemas.items()
+        }
+
+    def _rest_catalog_metadata(self, catalog: str, schema: str = "") -> dict[str, dict[str, dict[str, Any]]]:
+        schemas = [schema] if schema else [s["value"] for s in self.list_schemas(catalog) if s.get("value")]
+        if not schemas:
+            return {}
+
+        def _scan(sch: str) -> tuple[str, dict[str, dict[str, Any]]]:
+            try:
+                raw_tables = self.list_tables(catalog, sch)
+            except Exception:
+                return sch, {}
+            tables: dict[str, dict[str, Any]] = {}
+            for t in raw_tables:
+                tname = str(t.get("name") or "").strip()
+                if not tname:
+                    continue
+                raw_cols = t.get("columns") or []
+                if raw_cols:
+                    columns = [
+                        {
+                            "name": str(c.get("name")),
+                            "data_type": str(c.get("type_name") or c.get("type_text") or "STRING").upper(),
+                            "full_data_type": str(c.get("type_text") or c.get("type_name") or "string"),
+                            "nullable": c.get("nullable"),
+                            "comment": c.get("comment"),
+                            "ordinal_position": c.get("position"),
+                            "tags": {},
+                        }
+                        for c in raw_cols
+                        if str(c.get("name") or "").strip()
+                    ]
+                else:
+                    columns = [
+                        {
+                            "name": cn,
+                            "data_type": dt,
+                            "full_data_type": dt.lower(),
+                            "nullable": None,
+                            "comment": None,
+                            "ordinal_position": pos,
+                            "tags": {},
+                        }
+                        for pos, (cn, dt) in enumerate(self._describe_table_columns(catalog, sch, tname))
+                    ]
+                tables[tname] = {
+                    "table_type": t.get("table_type"),
+                    "comment": t.get("comment"),
+                    "last_altered": _epoch_ms_to_iso(t.get("updated_at")),
+                    "tags": {},
+                    "columns": columns,
+                }
+            return sch, tables
+
+        with ThreadPoolExecutor(max_workers=min(6, len(schemas))) as pool:
+            return dict(pool.map(_scan, schemas))
+
+    def _describe_table_columns(self, catalog: str, schema: str, table: str) -> list[tuple[str, str]]:
+        try:
+            hp = self._resolve_warehouse_http_path()
+            rows = self.execute_sql(hp, f"DESCRIBE TABLE {_quote_id(catalog)}.{_quote_id(schema)}.{_quote_id(table)}")
+        except Exception:
+            return []
+        parsed: list[tuple[str, str]] = []
+        for r in rows:
+            cn = str(r.get("col_name") or "").strip()
+            dt = str(r.get("data_type") or "STRING").strip().upper()
+            if not cn or cn.startswith("#"):
+                break
+            parsed.append((cn, dt))
+        return parsed
+
+    def _list_schema_table_columns_rest(self, catalog: str, schema: str) -> dict[str, list[tuple[str, str]]]:
         tables = self.list_tables(catalog, schema)
         result: dict[str, list[tuple[str, str]]] = {}
         missing_col_tables: list[str] = []
@@ -395,36 +846,16 @@ class LiveDatabricksClient:
                 missing_col_tables.append(tname)
 
         if missing_col_tables:
-            from concurrent.futures import ThreadPoolExecutor
-
-            def _desc(tn: str) -> tuple[str, list[tuple[str, str]]]:
-                try:
-                    hp = self._resolve_warehouse_http_path()
-                    rows = self.execute_sql(hp, f"DESCRIBE TABLE {_quote_id(catalog)}.{_quote_id(schema)}.{_quote_id(tn)}")
-                    parsed: list[tuple[str, str]] = []
-                    for r in rows:
-                        cn = str(r.get("col_name") or "").strip()
-                        dt = str(r.get("data_type") or "STRING").strip().upper()
-                        if not cn or cn.startswith("#"):
-                            break
-                        parsed.append((cn, dt))
-                    return tn, parsed
-                except Exception:
-                    return tn, []
-
             with ThreadPoolExecutor(max_workers=min(6, len(missing_col_tables))) as pool:
-                for tn, parsed in pool.map(_desc, missing_col_tables):
+                for tn, parsed in zip(
+                    missing_col_tables,
+                    pool.map(lambda tn: self._describe_table_columns(catalog, schema, tn), missing_col_tables),
+                ):
                     result[tn] = parsed
 
         return result
 
-    def list_catalog_table_columns(self, catalog: str) -> dict[str, dict[str, list[tuple[str, str]]]]:
-        """
-        Scans all accessible schemas in a Unity Catalog catalog in parallel and returns
-        `{schema_name: {table_name: [(col_name, data_type_upper), ...]}}`.
-        """
-        from concurrent.futures import ThreadPoolExecutor
-
+    def _list_catalog_table_columns_rest(self, catalog: str) -> dict[str, dict[str, list[tuple[str, str]]]]:
         schemas = [s["value"] for s in self.list_schemas(catalog) if s.get("value")]
         out: dict[str, dict[str, list[tuple[str, str]]]] = {}
         if not schemas:
@@ -432,7 +863,7 @@ class LiveDatabricksClient:
 
         def _scan_schema(sch: str) -> tuple[str, dict[str, list[tuple[str, str]]]]:
             try:
-                return sch, self.list_schema_table_columns(catalog, sch)
+                return sch, self._list_schema_table_columns_rest(catalog, sch)
             except Exception:
                 return sch, {}
 

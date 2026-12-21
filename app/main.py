@@ -375,7 +375,23 @@ async def update_report_override(request: Request) -> Response:
 async def get_mappings(request: Request) -> Response:
     rid = _req_id(request)
     project_id = request.path_params["project_id"]
-    return _json({"mappings": [m.model_dump(mode="json") for m in service.get_mappings(project_id)]}, rid)
+    return _json(
+        {"mappings": [m.model_dump(mode="json") for m in service.get_mappings(project_id)], "type_checks": service.mapping_type_checks(project_id)},
+        rid,
+    )
+
+
+async def decide_mapping(request: Request) -> Response:
+    rid = _req_id(request)
+    project_id = request.path_params["project_id"]
+    body = await request.json()
+    try:
+        saved = service.decide_mapping(
+            project_id, str(body.get("source_model_id") or ""), str(body.get("pbi_table") or ""), str(body.get("decision") or ""), _actor(request), rid
+        )
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+    return _json({"mappings": [m.model_dump(mode="json") for m in saved], "type_checks": service.mapping_type_checks(project_id)}, rid)
 
 
 async def put_mappings(request: Request) -> Response:
@@ -443,7 +459,9 @@ async def list_runs(request: Request) -> Response:
     rid = _req_id(request)
     project_id = request.query_params.get("project_id")
     runs = service.repo.list_runs(project_id)
-    return _json({"runs": [r.model_dump(mode="json") for r in runs]}, rid)
+    projects = {p.project_id: p for p in service.list_projects()}
+    modes = service.run_modes([(r.run_id, projects.get(r.project_id)) for r in runs])
+    return _json({"runs": [{**r.model_dump(mode="json"), "execution_mode": modes[r.run_id]} for r in runs]}, rid)
 
 
 async def start_run(request: Request) -> Response:
@@ -476,6 +494,70 @@ async def get_run_progress(request: Request) -> Response:
     rid = _req_id(request)
     try:
         return _json(service.get_run_progress(request.path_params["run_id"]), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_item_security_checks(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.get_item_security_checks(request.path_params["run_id"], request.path_params["item_id"]), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def signoff_item_security(request: Request) -> Response:
+    rid = _req_id(request)
+    body = await request.json() if (await request.body()) else {}
+    try:
+        return _json(
+            service.signoff_item_security(request.path_params["run_id"], request.path_params["item_id"], _actor(request), str(body.get("note") or ""), rid),
+            rid,
+        )
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def download_evidence_pack(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        filename, data = service.build_evidence_pack(request.path_params["run_id"], request.path_params["item_id"])
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+    return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+async def get_tenant_overview(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(
+            service.tenant_overview(request.query_params.get("account_id", ""), request.query_params.get("refresh") == "1"),
+            rid,
+        )
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_source_drift(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.run_source_drift(request.path_params["run_id"]), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_project_history(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.project_history(request.path_params["project_id"], request.query_params.get("run_id", "")), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
+async def get_live_sync_status(request: Request) -> Response:
+    rid = _req_id(request)
+    try:
+        return _json(service.live_sync_status(request.path_params["run_id"], request.query_params.get("since", "")), rid)
     except GovernanceError as exc:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
@@ -669,6 +751,16 @@ async def deploy_item_to_databricks(request: Request) -> Response:
         return _error(exc.code, exc.message, rid, exc.status_code)
 
 
+async def apply_item_fidelity_fixes(request: Request) -> Response:
+    rid = _req_id(request)
+    run_id = request.path_params["run_id"]
+    item_id = request.path_params["item_id"]
+    try:
+        return _json(service.apply_item_fidelity_fixes(run_id, item_id, _actor(request), rid), rid)
+    except GovernanceError as exc:
+        return _error(exc.code, exc.message, rid, exc.status_code)
+
+
 async def rollback_item(request: Request) -> Response:
     rid = _req_id(request)
     run_id = request.path_params["run_id"]
@@ -794,14 +886,19 @@ routes: list[Any] = [
     Route(f"{PREFIX}/gold-builds/{{plan_id}}/rollback", rollback_gold_build, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/reports/{{report_id}}/override", update_report_override, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", get_mappings, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/mappings/decision", decide_mapping, methods=["POST"]),
     Route(f"{PREFIX}/projects/{{project_id}}/mappings", put_mappings, methods=["PUT"]),
     Route(f"{PREFIX}/manifests", list_manifests, methods=["GET"]),
     Route(f"{PREFIX}/manifests", freeze_manifest, methods=["POST"]),
     Route(f"{PREFIX}/manifests/{{manifest_id}}/approve", approve_manifest, methods=["POST"]),
+    Route(f"{PREFIX}/enterprise/overview", get_tenant_overview, methods=["GET"]),
     Route(f"{PREFIX}/runs", list_runs, methods=["GET"]),
     Route(f"{PREFIX}/runs", start_run, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}", get_run, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/progress", get_run_progress, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/live-sync-status", get_live_sync_status, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/source-drift", get_source_drift, methods=["GET"]),
+    Route(f"{PREFIX}/projects/{{project_id}}/history", get_project_history, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/reconcile-all", reconcile_all_batches, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/run-all-genie-cli", run_all_genie_cli, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/parity-check", run_live_parity, methods=["POST"]),
@@ -810,6 +907,9 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs/{{run_id}}/batches/{{batch_id}}/download-zip", download_batch_zip, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/artifact", download_artifact, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/pdf", download_item_pdf, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/security-checks", get_item_security_checks, methods=["GET"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/security-signoff", signoff_item_security, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/evidence-pack", download_evidence_pack, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/attach-pdf", attach_item_pdf, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/validation-report", get_item_validation_report, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/visual-qa", submit_item_visual_qa, methods=["POST"]),
@@ -817,6 +917,7 @@ routes: list[Any] = [
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/polish-genie-cli", polish_item_genie_cli, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/polish-status", get_item_polish_status, methods=["GET"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/deploy-databricks", deploy_item_to_databricks, methods=["POST"]),
+    Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/apply-fidelity-fixes", apply_item_fidelity_fixes, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/items/{{item_id}}/rollback", rollback_item, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/rollback", rollback_run, methods=["POST"]),
     Route(f"{PREFIX}/runs/{{run_id}}/snapshots", list_snapshots, methods=["GET"]),

@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "pyproject.toml").is_file() else Path.cwd()
+DATA_ROOT = REPO_ROOT / ".factory_data"
 
 # Genie Code /importBI accepts between 2 and 100 files in one bulk run.
 GENIE_BULK_MAX_FILES = 100
@@ -14,21 +19,33 @@ class FactorySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MIGRATION_FACTORY_", extra="ignore")
 
     env: str = Field(default="dev", description="dev | test | prod")
-    storage_backend: str = Field(default="sqlite", description="sqlite | lakebase")
+    storage_backend: Literal["sqlite", "lakebase"] = Field(default="sqlite", description="sqlite | lakebase")
     database_url: str = Field(
         default="",
-        description="Postgres/Lakebase DSN when storage_backend=lakebase",
+        description="Postgres/Lakebase DSN when storage_backend=lakebase; empty uses the PG* variables of the app's Lakebase resource",
+    )
+    lakebase_endpoint: str = Field(
+        default="",
+        description="Lakebase Autoscaling endpoint (projects/<p>/branches/<b>/endpoints/<e>) used to mint the OAuth password",
+    )
+    lakebase_instance_name: str = Field(
+        default="",
+        description="Lakebase Provisioned instance name used to mint the OAuth password",
+    )
+    lakebase_schema: str = Field(
+        default="migration_factory",
+        description="Postgres schema that holds the factory tables",
     )
     sqlite_path: str = Field(
-        default=str(Path(".factory_data") / "migration_factory.db"),
+        default=str(DATA_ROOT / "migration_factory.db"),
         description="Local SQLite database for standalone dev/POC",
     )
     staging_root: str = Field(
-        default=str(Path(".factory_data") / "staging"),
+        default=str(DATA_ROOT / "staging"),
         description="UC Volume path (/Volumes/...) in Databricks or local dir in dev",
     )
     release_git_dir: str = Field(
-        default=str(Path(".factory_data") / "release_repo"),
+        default=str(DATA_ROOT / "release_repo"),
         description="Local export path for promoted Metric View YAML and .lvdash.json",
     )
     actor_hash_salt: str = Field(
@@ -49,6 +66,12 @@ class FactorySettings(BaseSettings):
         default="/Workspace/Shared/bi-migration-factory",
         description="Workspace folder Genie Code saves migrated dashboards in; the app's identity needs edit access to it",
     )
+    history_target: str = Field(
+        default="",
+        description="catalog.schema that receives scan, readiness and validation history as Delta tables; empty uses each project's target schema",
+    )
+    history_enabled: bool = Field(default=True)
+    freshness_max_age_days: int = Field(default=7, ge=1, description="A matched Unity Catalog table not modified for longer than this is flagged stale")
     default_batch_size: int = Field(default=50, ge=2, le=GENIE_BULK_MAX_FILES)
     publish_embed_credentials: bool = Field(
         default=False,

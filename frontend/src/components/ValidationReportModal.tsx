@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Download, ExternalLink, Sparkles, Terminal, Upload, X } from 'lucide-react';
 import { api } from '../api';
-import type { GenieCliJob, ValidationReportResponse } from '../types';
+import type { GenieCliJob, SecurityChecksResponse, ValidationReportResponse } from '../types';
 
 interface ValidationReportModalProps {
   runId: string;
@@ -21,10 +21,56 @@ export const ValidationReportModal: React.FC<ValidationReportModalProps> = ({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'visuals' | 'parity' | 'screens'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'visuals' | 'parity' | 'screens' | 'security'>('overview');
   const [polishJob, setPolishJob] = useState<(GenieCliJob & { attached_images?: string[] }) | null>(null);
   const [customPolishNotes, setCustomPolishNotes] = useState('');
   const [polishing, setPolishing] = useState(false);
+  const [security, setSecurity] = useState<SecurityChecksResponse | null>(null);
+  const [securityLoading, setSecurityLoading] = useState(false);
+  const [signingOff, setSigningOff] = useState(false);
+  const [fixing, setFixing] = useState(false);
+
+  async function loadSecurity() {
+    setSecurityLoading(true);
+    try {
+      setSecurity(await api.getSecurityChecks(runId, itemId));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to load security checks');
+    } finally {
+      setSecurityLoading(false);
+    }
+  }
+
+  async function handleSignoff() {
+    setSigningOff(true);
+    try {
+      await api.signoffSecurity(runId, itemId, 'RLS/OLS access policies verified');
+      await loadSecurity();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Security sign-off failed');
+    } finally {
+      setSigningOff(false);
+    }
+  }
+
+  useEffect(() => {
+    if (activeTab === 'security' && !security && !securityLoading) loadSecurity();
+  }, [activeTab]);
+  const [fixResult, setFixResult] = useState<{ changes: string[]; not_applied: string[]; updated: boolean } | null>(null);
+
+  async function handleApplyFidelityFixes() {
+    setFixing(true);
+    setError(null);
+    try {
+      const res = await api.applyFidelityFixes(runId, itemId);
+      setFixResult(res);
+      setReport(await api.getValidationReport(runId, itemId));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to apply formats and colours');
+    } finally {
+      setFixing(false);
+    }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -185,10 +231,21 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                 Overall Accuracy: {report.overall_accuracy_score}%
               </span>
             )}
+            {report?.execution_mode && <span className="sb-badge info">Mode: {report.execution_mode.label}</span>}
             {report && (
               <button type="button" className="sb-btn-secondary" style={{ height: 30, fontSize: 12 }} onClick={exportHtmlReport}>
                 <Download size={13} /> Export HTML
               </button>
+            )}
+            {report && (
+              <a
+                className="sb-btn-primary"
+                style={{ height: 30, fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none' }}
+                href={api.evidencePackUrl(runId, itemId)}
+                download
+              >
+                <Download size={13} /> Evidence Pack (.zip)
+              </a>
             )}
             <button type="button" className="sb-btn-secondary" style={{ height: 30, padding: '0 8px' }} onClick={onClose}>
               <X size={14} />
@@ -210,6 +267,9 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
             </button>
             <button type="button" className={`sb-seg-tab ${activeTab === 'screens' ? 'active' : ''}`} onClick={() => setActiveTab('screens')}>
               Screen Comparison &amp; AI QA
+            </button>
+            <button type="button" className={`sb-seg-tab ${activeTab === 'security' ? 'active' : ''}`} onClick={() => setActiveTab('security')}>
+              Security &amp; RLS
             </button>
           </div>
         </div>
@@ -267,6 +327,53 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                 </div>
               </div>
 
+              {activeTab === 'security' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {securityLoading && !security && <div className="sb-empty">Reading source roles, Unity Catalog grants and source drift…</div>}
+                  {security && (
+                    <>
+                      <div className="sb-helper">
+                        Checked schema(s): <span className="sb-mono">{security.schemas.join(', ')}</span>
+                      </div>
+                      {security.checks.map((c) => (
+                        <div
+                          key={c.code}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 12,
+                            padding: '10px 12px',
+                            border: '1px solid var(--sb-border)',
+                            borderRadius: 8,
+                            background: c.code === 'SIGNOFF' ? 'var(--sb-surface-muted)' : undefined,
+                          }}
+                        >
+                          <div>
+                            <strong style={{ fontSize: 12.5 }}>{c.title}</strong>
+                            <div className="sb-helper" style={{ marginTop: 2 }}>{c.detail}</div>
+                          </div>
+                          {c.code === 'SIGNOFF' && c.status !== 'pass' ? (
+                            <button type="button" className="sb-btn-primary" style={{ height: 28, fontSize: 12 }} onClick={handleSignoff} disabled={signingOff}>
+                              <CheckCircle2 size={12} /> {signingOff ? 'Signing off…' : 'Approve Security Check'}
+                            </button>
+                          ) : (
+                            <span className={`sb-badge ${c.status === 'pass' ? 'pass' : c.status === 'fail' ? 'fail' : 'review'}`}>
+                              {c.status === 'pass' ? 'Verified ✓' : c.status === 'fail' ? 'Action Required' : 'Review Required'}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                      <div>
+                        <button type="button" className="sb-btn-secondary" style={{ height: 28, fontSize: 12 }} onClick={loadSecurity} disabled={securityLoading}>
+                          {securityLoading ? 'Re-checking…' : 'Re-check'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               {activeTab === 'overview' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                   {report.gap_notes.length === 0 ? (
@@ -292,6 +399,17 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                         1-Click Genie Code Visual &amp; Accuracy Polish
                       </span>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {report.target_dashboard_id && (
+                          <button
+                            type="button"
+                            className="sb-btn-primary"
+                            style={{ height: 28, fontSize: 11.5 }}
+                            onClick={handleApplyFidelityFixes}
+                            disabled={fixing}
+                          >
+                            <CheckCircle2 size={12} /> {fixing ? 'Applying formats & colours…' : 'Apply Power BI formats & colours'}
+                          </button>
+                        )}
                         {report.genie_cli?.installed && (
                           <button
                             type="button"
@@ -349,6 +467,20 @@ ${report.parity.checks.map((c) => `<tr><td>${esc(c.check_code)} · ${esc(c.check
                         </>
                       )}
                     </div>
+                    {fixResult && (
+                      <div style={{ fontSize: 12, marginBottom: 8 }}>
+                        {fixResult.updated
+                          ? `Applied ${fixResult.changes.length} format/colour fix(es) to the live dashboard (snapshot saved for rollback).`
+                          : 'The live dashboard already has every format and colour the app can set.'}
+                        {fixResult.not_applied.length > 0 && (
+                          <ul style={{ margin: '4px 0 0 16px' }}>
+                            {fixResult.not_applied.map((n) => (
+                              <li key={n}>{n}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                     <input
                       className="sb-input"
                       style={{ height: 32, fontSize: 12, marginBottom: report.genie_polish_prompt || polishJob ? 10 : 0 }}

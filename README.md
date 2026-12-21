@@ -21,3 +21,17 @@ python3 -m unittest discover -s tests -v
 ```bash
 databricks bundle deploy --target dev -f resources/databricks.yml
 ```
+
+## Databricks App resources
+
+`app/app.yaml` reads these app resources, so add them to the app (Compute → Apps → Edit → App resources) before deploying:
+
+| Resource key | Type | Purpose |
+|---|---|---|
+| `sql-warehouse` | SQL warehouse (Can use) | Catalog scans, row and freshness checks, grants, Delta history |
+| `vault-key` | Secret (`bi-migration-factory` / `vault-key`) | `MIGRATION_FACTORY_ENCRYPTION_KEY` for saved-account secrets; without it, accounts cannot be decrypted after a redeploy |
+| `fabric-tenant-id`, `fabric-client-id`, `fabric-client-secret`, `fabric-workspace-id` | Secrets | Fabric service principal for "Import from environment" |
+
+Optional, to keep runs across redeploys: attach a Lakebase database resource, then set `MIGRATION_FACTORY_STORAGE_BACKEND=lakebase` and `MIGRATION_FACTORY_LAKEBASE_INSTANCE_NAME` (or `MIGRATION_FACTORY_LAKEBASE_ENDPOINT` for an autoscaling project) in `app.yaml`.
+
+Scan, readiness and validation history is also written to Delta tables in `<target catalog>.bi_migration_factory_history` (override with `MIGRATION_FACTORY_HISTORY_TARGET`, turn off with `MIGRATION_FACTORY_HISTORY_ENABLED=false`). The app's identity needs `CREATE SCHEMA` on the catalog, or the schema must already exist with `CREATE TABLE` and `MODIFY` granted.

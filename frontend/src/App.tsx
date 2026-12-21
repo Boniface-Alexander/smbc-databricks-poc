@@ -15,8 +15,11 @@ import {
   Sparkles,
   Sun,
   Trash2,
+  Network,
 } from 'lucide-react';
 import { api } from './api';
+import { EnterpriseOverview } from './components/EnterpriseOverview';
+import type { TenantOverview } from './components/EnterpriseOverview';
 import { SettingsPage } from './components/SettingsPage';
 import { WizardView } from './components/WizardView';
 import type { AuditEventRecord, GenieCliInfo, MigrationProject, MigrationRunRecord, PlatformAccount } from './types';
@@ -30,7 +33,18 @@ type NavTab =
   | 'workspaces'
   | 'readiness'
   | 'validation'
+  | 'enterprise'
   | 'settings';
+
+async function loadTenantOverview(signal: AbortSignal, refresh: boolean): Promise<TenantOverview> {
+  let res = await api.tenantOverview(refresh);
+  while (res.status === 'running' || !res.result) {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    if (signal.aborted) throw new Error('Tenant scan view closed.');
+    res = await api.tenantOverview(false);
+  }
+  return res.result;
+}
 
 export default function App() {
   const [collapsed, setCollapsed] = useState(false);
@@ -123,6 +137,7 @@ export default function App() {
     handoff: 'Genie Command Center',
     runs: 'Runs & Batches',
     validation: 'BI-Truth Parity & Rollback',
+    enterprise: 'Enterprise BI Overview',
     settings: 'Accounts & Settings',
   };
 
@@ -171,6 +186,10 @@ export default function App() {
           <button className={`sb-nav-item ${activeTab === 'workspaces' ? 'active' : ''}`} onClick={() => openWizardAt(2, 'workspaces')}>
             <Database size={16} />
             {!collapsed && <span>Connect &amp; Readiness</span>}
+          </button>
+          <button className={`sb-nav-item ${activeTab === 'enterprise' ? 'active' : ''}`} onClick={() => setActiveTab('enterprise')}>
+            <Network size={16} />
+            {!collapsed && <span>Enterprise BI Overview</span>}
           </button>
           <button className={`sb-nav-item ${activeTab === 'runs' ? 'active' : ''}`} onClick={() => setActiveTab('runs')}>
             <Layers size={16} />
@@ -321,6 +340,8 @@ export default function App() {
               onOpenSettings={() => setActiveTab('settings')}
             />
           )}
+
+          {activeTab === 'enterprise' && <EnterpriseOverview load={loadTenantOverview} />}
 
           {activeTab === 'settings' && (
             <SettingsPage
@@ -555,6 +576,7 @@ export default function App() {
                       <tr>
                         <th>Run ID</th>
                         <th>Flow</th>
+                        <th>Mode</th>
                         <th>Batches</th>
                         <th>Items</th>
                         <th>State</th>
@@ -570,6 +592,7 @@ export default function App() {
                               {r.batches.some((b) => b.wave === 1) ? 'Shared-Model' : 'Single-Pass'}
                             </span>
                           </td>
+                          <td>{r.execution_mode ? <span className="sb-badge info">{r.execution_mode.label}</span> : '—'}</td>
                           <td>{r.batches.length} batch{r.batches.length === 1 ? '' : 'es'}</td>
                           <td>{r.items.length}</td>
                           <td>
