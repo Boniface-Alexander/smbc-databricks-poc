@@ -121,6 +121,8 @@ def describe_format(pbi_format: str | None) -> str | None:
         return None
     head = pbi_format.split(";")[0].replace("\\", "")
     decimals = len(head.split(".")[1].rstrip("%")) if "." in head else 0
+    if decimals > 4:
+        return None
     if "%" in head:
         return f"percent, {decimals} decimal(s)"
     if "$" in head or "€" in head or "£" in head:

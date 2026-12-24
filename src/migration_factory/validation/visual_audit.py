@@ -90,14 +90,25 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
     encoding_blob = json.dumps(encodings).lower()
     label = f"'{target.get('title') or source['title']}' on page '{source['page']}'"
     gaps: list[str] = []
-    formatted = [b for b in bp.get("bindings") or [] if b.get("format") and b.get("role") in ("Y", "Y2", "Values", "Data", "X", "Size", "TargetValue")]
+    target_fields = _widget_field_names(widget)
+    page_fields = set(target.get("page_fields") or ())
+
+    def same_field(b: dict[str, Any]) -> bool:
+        keys = {_norm(b.get("label")), _norm(str(b.get("field") or "").split("[")[-1].rstrip("]"))}
+        return not target_fields or bool(keys & target_fields) or not (keys & page_fields)
+
+    formatted = [b for b in bp.get("bindings") or [] if b.get("format") and b.get("role") in ("Y", "Y2", "Values", "Data", "X", "Size", "TargetValue") and same_field(b)]
     if formatted and '"format"' not in encoding_blob:
         gaps.append(f"Format the values of {label}: " + "; ".join(f"{b['label']} as {b['format']}" for b in formatted[:4]) + (f", display units {bp['display_units']}" if bp.get("display_units") else "") + ".")
     numeric_values = [
         b for b in bp.get("bindings") or []
-        if b.get("role") in ("Y", "Values", "Data") and (b.get("kind") == "measure" or b.get("aggregation")) and not b.get("is_text") and not str(b.get("format") or "").startswith("date")
+        if b.get("role") in ("Y", "Values", "Data") and (b.get("kind") == "measure" or b.get("aggregation")) and not b.get("is_text") and not str(b.get("format") or "").startswith("date") and same_field(b)
     ]
-    is_percent = "number-percent" in encoding_blob or any(str(b.get("format") or "").startswith("percent") for b in numeric_values)
+    is_percent = (
+        "number-percent" in encoding_blob
+        or any(str(b.get("format") or "").startswith("percent") for b in numeric_values)
+        or "%" in str(target.get("title") or "")
+    )
     if numeric_values and not is_percent and (bp.get("display_units") or "").startswith("auto") and target.get("lakeview_type") == "counter" and "compact" not in encoding_blob:
         gaps.append(f"Show {label} in compact units (e.g. 22M), never truncated with an ellipsis.")
     missing_colors = {name: hex_ for name, hex_ in (bp.get("series_colors") or {}).items() if hex_.lower() not in json.dumps(widget).lower()}
@@ -111,8 +122,6 @@ def _widget_fidelity_gaps(source: dict[str, Any], target: dict[str, Any]) -> lis
     if bp.get("data_labels") is True and target.get("lakeview_type") != "counter" and not label_encoding.get("show"):
         gaps.append(f"Turn on data labels for {label}.")
     extras = bp.get("extras") or {}
-    if extras.get("sentiment_colors") and target.get("lakeview_type") == "waterfall" and '"color"' not in encoding_blob:
-        gaps.append(f"Colour {label} with a colour scale split at zero (decreases red, increases green), the closest AI/BI equivalent of Power BI's waterfall colours.")
     if extras.get("row_hierarchy") and target.get("lakeview_type") != "pivot":
         gaps.append(f"Rebuild {label} as a pivot with rows {' > '.join(extras['row_hierarchy'])}, formatted values and a grand total.")
     return gaps
@@ -130,9 +139,13 @@ def _platform_limits(source: dict[str, Any]) -> list[str]:
         limits.append(f"{where}: AI/BI has no gauge; shown as a counter with a target.")
     if extras.get("data_bar_columns"):
         limits.append(f"{where}: AI/BI pivots have no data bars; colour scales are the closest equivalent.")
-    if isinstance(extras.get("sentiment_colors"), str):
-        limits.append(f"{where}: AI/BI waterfalls take a colour scale, not fixed increase/decrease/total colours.")
+    if extras.get("sentiment_colors"):
+        limits.append(f"{where}: AI/BI waterfalls cannot colour increases and decreases separately, so Power BI's increase/decrease/total colours are not reproduced.")
     return limits
+
+
+def _widget_field_names(widget: dict[str, Any]) -> set[str]:
+    return {_norm(re.sub(r"^\w+\((.*)\)$", r"\1", f)) for f in re.findall(r'"fieldName"\s*:\s*"([^"]+)"', json.dumps(widget))}
 
 
 def _widget_fields(widget: dict[str, Any]) -> set[str]:
@@ -193,6 +206,11 @@ def match_visuals(source_visual_spec: dict[str, Any], target_doc: dict[str, Any]
             else:
                 tgt_data_widgets.append({"page": pg_name, "title": title, "lakeview_type": cat, "widget": w, "layout_item": item})
 
+    page_fields: dict[str, set[str]] = {}
+    for tw in tgt_data_widgets:
+        page_fields.setdefault(tw["page"], set()).update(_widget_field_names(tw.get("widget") or {}))
+    for tw in tgt_data_widgets:
+        tw["page_fields"] = page_fields.get(tw["page"], set())
     remaining_tgt = list(tgt_data_widgets)
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     matched_visuals: list[dict[str, str]] = []
@@ -225,7 +243,14 @@ def match_visuals(source_visual_spec: dict[str, Any], target_doc: dict[str, Any]
             extra_values = sum(1 for b in (sv.get("blueprint") or {}).get("bindings") or [] if b.get("role") == "Data") - 1
             if exp_t == "counter" and extra_values > 0:
                 for _ in range(extra_values):
-                    more = next((i for i, w in enumerate(remaining_tgt) if w["lakeview_type"] == "counter" and _same_page(sv["page"], w["page"])), None)
+                    source_props = {_norm(str(b.get("field") or "").split("[")[-1].rstrip("]")) for b in (sv.get("blueprint") or {}).get("bindings") or [] if b.get("role") == "Data"}
+                    more = next(
+                        (
+                            i for i, w in enumerate(remaining_tgt)
+                            if w["lakeview_type"] == "counter" and _same_page(sv["page"], w["page"]) and source_props & _widget_field_names(w.get("widget") or {})
+                        ),
+                        None,
+                    )
                     if more is None:
                         break
                     pairs.append((sv, remaining_tgt.pop(more)))

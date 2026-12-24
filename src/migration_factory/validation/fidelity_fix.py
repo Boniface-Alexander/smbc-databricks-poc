@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from typing import Any
 
@@ -41,6 +42,8 @@ def lakeview_format(pbi_format: str | None, display_units: str | None) -> dict[s
     if re.search(r"[dmy]", re.sub(r"[#0.,%$€£()\s-]", "", head), re.IGNORECASE):
         return None
     decimals = len(re.sub(r"[^0#]", "", head.split(".")[1])) if "." in head else 0
+    if decimals > 4:
+        return None
     places = {"type": "exact", "places": decimals}
     if "%" in head:
         return {"type": "number-percent", "decimalPlaces": places}
@@ -85,15 +88,26 @@ def _combo_layers(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return [layer for layer in layers if isinstance(layer, dict)]
 
 
-def _apply_formats(spec: dict[str, Any], bp: dict[str, Any], is_counter: bool) -> list[str]:
+def _apply_formats(spec: dict[str, Any], bp: dict[str, Any], is_counter: bool, page_fields: set[str] | None = None) -> list[str]:
+    page_fields = page_fields or set()
     bindings = [b for b in bp.get("bindings") or [] if b.get("role") in _VALUE_ROLES and not b.get("is_text")]
     display_units = bp.get("display_units")
     applied: list[str] = []
     for slot in _value_slots(spec):
+        fields = {_norm(_inner_field(slot.get("fieldName")))} | {_norm(_inner_field(f.get("fieldName"))) for f in slot.get("fields") or [] if isinstance(f, dict)}
+        fields |= {_norm(_inner_field(((layer.get("encodings") or {}).get("value") or {}).get("fieldName"))) for layer in slot.get("layers") or []}
+        fields.discard("")
         names = _slot_names(slot) | {_norm((layer.get("encodings") or {}).get("value", {}).get("displayName")) for layer in slot.get("layers") or []}
-        binding = next((b for b in bindings if _names_match(b["label"], names)), None)
-        if binding is None and len({b.get("pbi_format") for b in bindings}) == 1 and bindings:
-            binding = bindings[0]
+        def _keys(b: dict[str, Any]) -> set[str]:
+            return {_norm(b["label"]), _norm(str(b.get("field") or "").split("[")[-1].rstrip("]"))}
+
+        binding = next((b for b in bindings if _keys(b) & fields), None)
+        if binding is None:
+            elsewhere = [b for b in bindings if _keys(b) & page_fields]
+            usable = [b for b in bindings if b not in elsewhere]
+            binding = next((b for b in usable if _names_match(b["label"], names)), None)
+            if binding is None and len({b.get("pbi_format") for b in usable}) == 1 and usable and not elsewhere:
+                binding = usable[0]
         if binding is None:
             continue
         wanted = lakeview_format(binding.get("pbi_format"), display_units if is_counter or display_units else None)
@@ -179,11 +193,13 @@ def apply_fidelity_fixes(source_visual_spec: dict[str, Any], target_doc: dict[st
         if not bp or not isinstance(spec, dict):
             continue
         where = f"'{tw.get('title') or sv['title']}' on page '{sv['page']}'"
-        formats = _apply_formats(spec, bp, tw.get("lakeview_type") == "counter")
-        if formats:
+        before = json.dumps(spec, sort_keys=True)
+        formats = _apply_formats(spec, bp, tw.get("lakeview_type") == "counter", set(tw.get("page_fields") or ()))
+        after_formats = json.dumps(spec, sort_keys=True)
+        if formats and after_formats != before:
             changes.append(f"{where}: {', '.join(formats)}")
         applied, unresolved = _apply_colors(spec, bp.get("series_colors") or {})
-        if applied:
+        if applied and json.dumps(spec, sort_keys=True) != after_formats:
             changes.append(f"{where}: colours for {', '.join(applied)}")
         if unresolved:
             not_applied.append(f"{where}: no series named {', '.join(unresolved)} on the dashboard widget")

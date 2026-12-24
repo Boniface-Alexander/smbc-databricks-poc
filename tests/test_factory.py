@@ -695,8 +695,9 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         fake_dbx = MagicMock()
         fake_dbx.host = "dbc.example.com"
         fake_dbx.list_lakeview_dashboards.return_value = [
-            {"dashboard_id": "a" * 32, "display_name": "SalesExec", "update_time": "2026-12-21T10:00:00Z", "lifecycle_state": "ACTIVE"}
+            {"dashboard_id": "a" * 32, "display_name": "SalesExec", "create_time": "2026-12-18T09:00:00Z", "lifecycle_state": "ACTIVE"}
         ]
+        fake_dbx.get_lakeview_dashboard.return_value = {"update_time": "2026-12-21T10:00:00Z"}
         self.svc._databricks_client = lambda _p: fake_dbx  # type: ignore[method-assign]
         synced = self.svc.live_sync_status(run.run_id, "2026-12-21T09:59:00Z")
         self.assertEqual((synced["synced"], synced["total"], synced["percent"]), (1, 1, 100))
@@ -1676,6 +1677,30 @@ class TestExtendedParityAuditAndCatalogVolumes(unittest.TestCase):
         self.assertEqual(built["pages"][0]["layout"][0]["widget"]["spec"]["mark"]["colors"], ["#111111", "#222222"])
         refixed = build_structural_visual_audit(report_name="Employee Hiring", source_visual_spec=spec, target_serialized_dashboard=fixed["doc"], parity_records=[])
         self.assertFalse([g for g in refixed["gap_notes"] if g.startswith(("Format the values", "Set the series colours"))])
+        sibling = {
+            "pages": [
+                {
+                    "displayName": "Summary",
+                    "layout": [
+                        {"widget": {"name": "w_sales", "spec": {"widgetType": "counter", "frame": {"title": "Sales"}, "encodings": {"value": {"fieldName": "revenue_ly", "displayName": "Revenue LY"}}}}},
+                        {
+                            "widget": {
+                                "name": "w_margin",
+                                "spec": {
+                                    "widgetType": "bar",
+                                    "frame": {"title": "Revenue LY and Revenue TY by Month"},
+                                    "encodings": {"x": {"fieldName": "Month", "scale": {"type": "categorical"}}, "y": {"fieldName": "margin", "displayName": "Revenue LY", "scale": {"type": "quantitative"}}},
+                                },
+                            }
+                        },
+                    ],
+                },
+                {"displayName": "Bad Hires", "layout": []},
+            ]
+        }
+        sibling_fixed = apply_fidelity_fixes(spec, sibling)["doc"]["pages"][0]["layout"][1]["widget"]["spec"]
+        self.assertNotIn("format", sibling_fixed["encodings"]["y"])
+        self.assertIsNone(lakeview_format("\\$#,0.###############;(\\$#,0.###############)", "auto (compact, e.g. 22M)"))
         self.assertEqual(
             (lakeview_format("#,0", None), lakeview_format("0.0%", "auto (compact, e.g. 22M)"), lakeview_format("\\$#,0;(\\$#,0)", "auto (compact, e.g. 22M)")),
             (

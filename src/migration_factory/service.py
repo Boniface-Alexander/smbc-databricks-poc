@@ -3790,6 +3790,9 @@ class MigrationFactoryService:
                 ),
                 None,
             )
+            if match and not match.get("update_time"):
+                detail = dbx.get_lakeview_dashboard(str(match["dashboard_id"])) or {}
+                match = {**match, "update_time": detail.get("update_time")}
             changed_at = str((match or {}).get("update_time") or (match or {}).get("create_time") or "")
             synced = bool(match) and (not since_key or _parse_ts(changed_at) >= _parse_ts(since_key))
             items.append(

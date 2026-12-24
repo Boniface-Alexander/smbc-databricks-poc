@@ -107,7 +107,11 @@ def compare_powerbi_type(powerbi_type: str, databricks_type: str) -> tuple[str, 
     if family is None:
         return TYPE_UNKNOWN, f"Databricks type '{databricks_type}' is not recognised."
     if family not in accepted:
-        return TYPE_INCOMPATIBLE, f"Power BI {powerbi_type} cannot hold Databricks {dbx} ({family} values)."
+        if pbi == "string":
+            return TYPE_INCOMPATIBLE, f"Power BI treats this column as text but Databricks stores {dbx}; leading zeros are lost and it sorts and filters as numbers, not text."
+        if family == "string":
+            return TYPE_INCOMPATIBLE, f"Power BI treats this column as {powerbi_type} but Databricks stores text ({dbx}); sums, number formats and numeric sorting will not work until it is cast."
+        return TYPE_INCOMPATIBLE, f"Power BI {powerbi_type} and Databricks {dbx} hold different kinds of values ({family}); cast the column to match."
     scale = _decimal_scale(dbx) if family == "decimal" else None
     if pbi == "int64" and family == "decimal" and scale:
         return TYPE_INCOMPATIBLE, f"Power BI int64 would drop the {scale} fractional digit(s) of {dbx}."
