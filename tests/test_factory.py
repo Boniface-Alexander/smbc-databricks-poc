@@ -942,8 +942,18 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.assertEqual(sorted(e.status for e in compared_kpi), [CheckStatus.FAIL, CheckStatus.PASS])
         self.assertEqual(sorted(e.status for e in compared_chart), [CheckStatus.FAIL, CheckStatus.PASS])
 
-        promo = self.svc.promote_run(run.run_id, "engineer@bank.com", "req_mv_6")
-        exported_mv_files = [f for f in promo["exported_files"] if "/metric_views/" in f and f.endswith(".sql")]
+        with self.assertRaises(GovernanceError) as ctx:
+            self.svc.promote_run(run.run_id, "engineer@bank.com", "req_mv_6_blocked")
+        self.assertEqual(ctx.exception.code, "PROMOTION_BLOCKED_BY_FAILED_CHECKS")
+
+        promo = self.svc.promote_run(
+            run.run_id,
+            "engineer@bank.com",
+            "req_mv_6",
+            force_override=True,
+            override_reason="Expected parity mismatch in unit test",
+        )
+        exported_mv_files = [f for f in promo["exported_files"] if "/metric_views/" in f.replace("\\", "/") and f.endswith(".sql")]
         bundle_yaml = Path(next(f for f in promo["exported_files"] if f.endswith("databricks.yml"))).read_text(encoding="utf-8")
         self.assertIn(f"name: bi-migration-release-{run.run_id}", bundle_yaml)
         self.assertIn("file_path: ./dashboards/sales_exec.lvdash.json", bundle_yaml)

@@ -192,6 +192,8 @@ class MigrationProject(BaseModel):
     target_account_id: str = ""
     target_catalog: str
     target_schema: str
+    target_folder: str = "/Shared/bi-migration-factory"
+    dashboard_permissions: list[dict[str, str]] = Field(default_factory=list)
     target_warehouse_path: str = "/sql/1.0/warehouses/smbc_serverless_s"
     staging_volume_path: str = "/Volumes/semabridge_dev/migration_factory/staging"
     dim_date_table: str = "prod_gold.common.dim_date"
