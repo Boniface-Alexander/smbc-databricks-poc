@@ -130,6 +130,7 @@ from migration_factory.platform.readiness_insights import (
     remediation_impact,
     semantic_model_view,
 )
+from migration_factory.platform.report_usage import report_field_usage
 from migration_factory.platform.repository import FactoryRepository
 from migration_factory.platform.vault import SecretVault, mask_secret
 from migration_factory.ports import LayoutBundle, ModelBundle
@@ -194,6 +195,7 @@ class MigrationFactoryService:
         self.agent = AgentMigratorIQ(self)
         self._model_cache: dict[tuple[str, str], tuple[float, ModelBundle]] = {}
         self._model_cache_lock = threading.Lock()
+        self._layout_cache: dict[tuple[str, str], tuple[float, LayoutBundle]] = {}
         self._tenant_lock = threading.Lock()
         self._history_lock = threading.Lock()
         self._history_sinks: dict[tuple[str, str], DeltaHistorySink] = {}
@@ -413,6 +415,30 @@ class MigrationFactoryService:
         with self._model_cache_lock:
             self._model_cache[cache_key] = (time.time(), mb)
         return mb
+
+    def _fetch_layout_cached(
+        self,
+        proj: MigrationProject,
+        kind: str,
+        client: LiveFabricClient | LocalFabricGitClient,
+        cfg: dict[str, Any],
+        report_id: str,
+        report_name: str,
+        model_id: str,
+    ) -> LayoutBundle:
+        cache_key = (proj.source_workspace_id, report_id)
+        with self._model_cache_lock:
+            hit = self._layout_cache.get(cache_key)
+            if hit and (time.time() - hit[0]) < self._model_cache_ttl_s:
+                return hit[1]
+        if kind == "fabric_git":
+            lb = FabricGitExtractor(cfg["local_repo_path"]).fetch_report_layout(proj.source_workspace_id, report_id)
+        else:
+            assert isinstance(client, LiveFabricClient)
+            lb = client.fetch_report_layout(proj.source_workspace_id, report_id, report_name, model_id)
+        with self._model_cache_lock:
+            self._layout_cache[cache_key] = (time.time(), lb)
+        return lb
 
     # --- Internal credential resolvers ---
     def _resolve_account(self, account_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
@@ -1361,6 +1387,22 @@ class MigrationFactoryService:
                 m_id, mb, merr = _load_model(items_m[0])
                 fetched_models[m_id] = (mb, merr)
 
+        fetched_layouts: dict[str, LayoutBundle | None] = {}
+        if not dbx_error and target_reports:
+            if _track_progress:
+                self._update_avail_progress(project_id, percent=93, stage=f"Reading which tables and columns {len(target_reports)} report(s) use…")
+
+            def _load_layout(rep_row: dict[str, Any]) -> tuple[str, LayoutBundle | None]:
+                r_id = rep_row["report_id"]
+                try:
+                    return r_id, self._fetch_layout_cached(proj, kind, client, cfg, r_id, str(rep_row.get("name") or r_id), report_model_map[r_id][0])
+                except Exception:
+                    return r_id, None
+
+            with ThreadPoolExecutor(max_workers=min(4, len(target_reports))) as pool:
+                for r_id, lb in pool.map(_load_layout, target_reports):
+                    fetched_layouts[r_id] = lb
+
         def _inspect_one(rep: dict[str, Any]) -> dict[str, Any]:
             rid = rep["report_id"]
             rname = str(rep.get("name") or rid)
@@ -1396,11 +1438,15 @@ class MigrationFactoryService:
                     str(r.get("toTable") or "").lower() for r in rels
                 }
 
+                layout = fetched_layouts.get(rid)
+                usage = report_field_usage(layout.report_json, layout.pbir_parts, model_node) if layout else None
+                unused_tables: list[str] = []
                 cand_pbi_tables = [
                     str(t.get("name") or "").strip()
                     for t in (model_node.get("tables") or [])
                     if str(t.get("name") or "").strip()
                     and not str(t.get("name") or "").startswith(("LocalDateTable_", "DateTableTemplate_"))
+                    and (usage is None or str(t.get("name") or "").strip() in usage)
                 ]
                 preferred_schema = _pick_best_schema(mid, rname, cand_pbi_tables)
 
@@ -1418,6 +1464,9 @@ class MigrationFactoryService:
                     part_types = {str((p.get("source") or {}).get("type") or "").lower() for p in (tbl.get("partitions") or [])}
                     is_param_only = bool(part_types) and part_types == {"calculated"} and tname.lower() not in rel_tables
 
+                    if usage is not None and tname not in usage:
+                        unused_tables.append(tname)
+                        continue
                     raw_cols = [
                         c
                         for c in (tbl.get("columns") or [])
@@ -1425,6 +1474,7 @@ class MigrationFactoryService:
                         and not str(c.get("name") or "").startswith("RowNumber")
                         and str(c.get("type") or "").lower() != "rownumber"
                     ]
+                    needed_cols = raw_cols if usage is None else [c for c in raw_cols if str(c.get("name") or "").strip() in usage[tname]]
                     # Skip disconnected parameter-only tables that aren't in Databricks (e.g. What-If slider tables)
                     matched_sch, matched_tbl, renames = _match_uc_tbl(mid, tname, preferred_schema)
                     if (is_param_only or not raw_cols) and not matched_tbl:
@@ -1433,7 +1483,7 @@ class MigrationFactoryService:
                     uc_cols = uc_catalog_map.get(matched_sch or "", {}).get(matched_tbl or "", []) if matched_tbl else []
                     col_rows: list[dict[str, Any]] = []
                     t_avail_cols = 0
-                    for c in raw_cols:
+                    for c in needed_cols:
                         cname = str(c.get("name") or "").strip()
                         is_calc_col = str(c.get("type") or "").lower() in ("calculated", "calculatedtablecolumn")
                         mc = _match_uc_col(cname, uc_cols, renames) if matched_tbl else None
@@ -1535,6 +1585,8 @@ class MigrationFactoryService:
                     "missing_columns": missing_cols,
                     "error": None,
                     "tables": table_reports,
+                    "check_scope": "model" if usage is None else "report",
+                    "unused_tables": sorted(unused_tables, key=str.lower),
                 }
             except Exception as exc:
                 return {
@@ -1889,11 +1941,13 @@ class MigrationFactoryService:
         retired_ids = [r["report_id"] for r in all_reports.values() if r["retired"]]
         blockers = [r["name"] for r in active_reports if r["readiness"] == ReadinessState.NEEDS_GOLD_VIEW.value]
         if blockers:
-            raise GovernanceError(
-                "M_QUERY_GOLD_VIEW_REQUIRED",
-                f"Materialize UC Gold Views first for: {', '.join(blockers)}.",
-                409,
-            )
+            active_reports = [r for r in active_reports if r["readiness"] != ReadinessState.NEEDS_GOLD_VIEW.value]
+            if not active_reports:
+                raise GovernanceError(
+                    "M_QUERY_GOLD_VIEW_REQUIRED",
+                    f"Materialize UC Gold Views first for: {', '.join(blockers)}.",
+                    409,
+                )
 
         dedup_models = sorted({r["model_id"] for r in active_reports if r.get("model_id")})
         canonical_payload = {
@@ -1932,7 +1986,7 @@ class MigrationFactoryService:
             "manifest",
             manifest.manifest_id,
             correlation_id,
-            {"sha256": digest, "models": len(dedup_models), "reports": len(manifest.report_ids)},
+            {"sha256": digest, "models": len(dedup_models), "reports": len(manifest.report_ids), "excluded_reports": avail_blocked + blockers},
         )
         return manifest
 

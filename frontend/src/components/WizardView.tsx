@@ -555,7 +555,12 @@ export const WizardView: React.FC<WizardProps> = ({
     try {
       const mf = await api.freezeManifest(activeProject.project_id, selectedReportIds);
       setManifest(mf);
-      setNotice(`Manifest ${mf.manifest_id} frozen (SHA-256 ${mf.sha256.slice(0, 16)}…).`);
+      const included = new Set(mf.report_ids);
+      const excluded = (preflight?.reports || []).filter((r) => selectedReportIds.includes(r.report_id) && !included.has(r.report_id)).map((r) => r.name);
+      setNotice(
+        `Manifest ${mf.manifest_id} frozen with ${mf.report_ids.length} report(s) (SHA-256 ${mf.sha256.slice(0, 16)}…).` +
+          (excluded.length ? ` Left out because their data is not ready: ${excluded.join(', ')}.` : '')
+      );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to freeze manifest');
     } finally {
@@ -2522,6 +2527,13 @@ export const WizardView: React.FC<WizardProps> = ({
                             ) : (
                               <div className="sb-avail-banner err">
                                 <strong>Error inspecting report:</strong> {inspectedAvail.error || 'Unknown error'}
+                              </div>
+                            )}
+
+                            {inspectedAvail.check_scope === 'report' && (inspectedAvail.unused_tables?.length ?? 0) > 0 && (
+                              <div style={{ fontSize: 12, marginBottom: 10, color: 'var(--sb-text-muted)' }}>
+                                Checked only the tables and columns this report uses. Not used by this report, so not checked:{' '}
+                                {inspectedAvail.unused_tables?.join(', ')}.
                               </div>
                             )}
 

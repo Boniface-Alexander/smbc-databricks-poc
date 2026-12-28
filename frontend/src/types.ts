@@ -216,6 +216,8 @@ export interface ReportAvailability {
   missing_columns: number;
   error: string | null;
   tables: TableAvailability[];
+  check_scope?: 'report' | 'model';
+  unused_tables?: string[];
   page_count?: number | null;
   migration_flags?: MigrationFlag[];
   type_mismatches?: { table: string; column: string; pbi_type: string; databricks_type: string; reason: string }[];

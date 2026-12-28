@@ -1229,7 +1229,25 @@ class TestMigrationFactoryLivePipeline(unittest.TestCase):
         self.svc._availability_cache.clear()
         saved = self.svc.get_saved_availability(proj.project_id)
         self.assertIsNotNone(saved)
-        mf_tbls = self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Tbls"], "engineer@bank.com", "req_av_cat_mf")
+        real_preflight = self.svc.evaluate_preflight
+
+        def _gold_view_preflight(project_id: str) -> dict:
+            pf = real_preflight(project_id)
+            for r in pf["reports"]:
+                if r["report_id"] == "Rep_Model_Tbls":
+                    r["readiness"] = "needs_gold_view"
+            return pf
+
+        self.svc.evaluate_preflight = _gold_view_preflight  # type: ignore[method-assign]
+        try:
+            mf_mixed = self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Ready", "Rep_Model_Tbls"], "engineer@bank.com", "req_av_gold_mixed")
+            with self.assertRaises(GovernanceError) as gold_ctx:
+                self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Tbls"], "engineer@bank.com", "req_av_gold_only")
+        finally:
+            self.svc.evaluate_preflight = real_preflight  # type: ignore[method-assign]
+        self.assertEqual(mf_mixed.report_ids, ["Rep_Model_Ready"])
+        self.assertEqual(gold_ctx.exception.code, "M_QUERY_GOLD_VIEW_REQUIRED")
+        mf_tbls =self.svc.freeze_manifest(proj.project_id, ["Rep_Model_Tbls"], "engineer@bank.com", "req_av_cat_mf")
         self.svc.approve_manifest(mf_tbls.manifest_id, mf_tbls.sha256, mf_tbls.target_catalog, mf_tbls.target_schema, "approver@bank.com", "ok", "req_av_cat_apr")
         run_cat = self.svc.start_run(mf_tbls.manifest_id, "engineer@bank.com", "idem_av_cat_1", "req_av_cat_run")
         w2_b = next(b for b in run_cat.batches if b.wave == 2)
