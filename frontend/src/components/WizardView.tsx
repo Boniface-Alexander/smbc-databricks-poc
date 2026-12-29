@@ -2371,7 +2371,9 @@ export const WizardView: React.FC<WizardProps> = ({
                                                       : ''
                                                   }
                                                 >
-                                                  {av.data_quality.populated}/{av.data_quality.tables_checked} tables populated
+                                                  {av.data_quality.unknown === av.data_quality.tables_checked
+                                                    ? 'Row counts not readable'
+                                                    : `${av.data_quality.populated}/${av.data_quality.tables_checked - av.data_quality.unknown} tables populated${av.data_quality.unknown > 0 ? ` · ${av.data_quality.unknown} not readable` : ''}`}
                                                   {av.data_quality.empty > 0 ? ` · ${av.data_quality.empty} empty` : ''}
                                                 </span>
                                               )}

@@ -8,6 +8,8 @@ from typing import Any
 _COLUMN_REF = re.compile(r"(?:'((?:[^']|'')+)'|([A-Za-z_][\w]*))\s*\[([^\]]+)\]")
 _BARE_REF = re.compile(r"(?<![\w'\]])\[([^\]]+)\]")
 _SKIP_TABLE_PREFIXES = ("LocalDateTable_", "DateTableTemplate_")
+_DAX_NOISE = re.compile(r"'(?:[^']|'')*'|/\*.*?\*/|//[^\n]*|--[^\n]*|\"(?:[^\"]|\"\")*\"", re.DOTALL)
+_DAX_VAR = re.compile(r"\bVAR\s+([A-Za-z_]\w*)", re.IGNORECASE)
 
 
 def _decode(node: Any) -> Any:
@@ -151,7 +153,9 @@ def report_field_usage(report_json: dict[str, Any] | None, pbir_parts: dict[str,
     table_pattern = re.compile(rf"'({quoted_names})'|(?<![\[\w'])({plain_names})\b(?!\s*[\[(])", re.IGNORECASE)
 
     while pending:
-        home, text = measures[pending.popleft()]
+        home, raw_text = measures[pending.popleft()]
+        text = _DAX_NOISE.sub(lambda m: m.group(0) if m.group(0).startswith("'") else " ", raw_text)
+        variables = {name.lower() for name in _DAX_VAR.findall(text)}
         _use(home)
         for quoted, plain, column in _COLUMN_REF.findall(text):
             table = (quoted.replace("''", "'") if quoted else plain)
@@ -165,8 +169,9 @@ def report_field_usage(report_json: dict[str, Any] | None, pbir_parts: dict[str,
                     pending.append(key)
             elif key in columns_of.get(home, {}):
                 _use(home, name)
-        for quoted, plain in table_pattern.findall(re.sub(r"\[[^\]]*\]", " ", re.sub(r'"[^"]*"', " ", text))):
-            _use((quoted or plain).replace("''", "'"))
+        for quoted, plain in table_pattern.findall(re.sub(r"\[[^\]]*\]", " ", text)):
+            if quoted or plain.lower() not in variables:
+                _use((quoted or plain).replace("''", "'"))
 
     graph: dict[str, set[tuple[str, str, str]]] = {}
     for rel in model_node.get("relationships") or []:

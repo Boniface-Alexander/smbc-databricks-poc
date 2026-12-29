@@ -17,6 +17,7 @@ MODEL = {
             "measures": [
                 {"name": "Total Sales", "expression": "SUM(Sales[Amount])"},
                 {"name": "Sales LY", "expression": ["CALCULATE([Total Sales],", " SAMEPERIODLASTYEAR('Date'[Date]))"]},
+                {"name": "Store Note", "expression": "VAR Store = 1 // not the Store table\nRETURN [Total Sales] & \"Store\""},
             ],
         },
         {"name": "Product", "columns": [{"name": "ProductKey"}, {"name": "SubcategoryKey"}, {"name": "Name"}]},
@@ -58,7 +59,7 @@ class ReportFieldUsageTests(unittest.TestCase):
             "sections": [
                 {
                     "visualContainers": [
-                        _visual([_column("c", "Category"), _measure("s", "Sales LY")], {"c": "Subcategory", "s": "Sales"}),
+                        _visual([_column("c", "Category"), _measure("s", "Sales LY"), _measure("s", "Store Note")], {"c": "Subcategory", "s": "Sales"}),
                         _visual([level], {"d": "Date"}),
                     ]
                 }
