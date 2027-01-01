@@ -25,58 +25,46 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from migration_factory.packager.compiler_core import (
+    DropRecord,
+    camel_to_snake,
+    dax_to_sql_agg_checked,
+    filter_active_relationships,
+    is_many_to_many_relationship,
+    match_uc_col_checked,
+    match_uc_table_checked,
+    norm_key,
+    parse_literal_checked,
+    resolve_dax_expression,
+    safe_id,
+)
 from migration_factory.packager.metric_view_builder import MetricViewSpec
+from migration_factory.packager.pbix_model_reader import read_pbix_model
 from migration_factory.packager.visual_blueprint import page_order_key
 from migration_factory.packager.visual_spec import extract_visual_spec_from_pbit
 
 
 def _safe_id(s: str, fallback: str = "id") -> str:
-    clean = re.sub(r"[^a-zA-Z0-9_]+", "_", s.strip()).strip("_").lower()
-    return clean or fallback
+    return safe_id(s, fallback)
 
 
 def _camel_to_snake(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
-    return re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+    return camel_to_snake(name)
 
 
 def _norm_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    return norm_key(name)
 
 
 def _match_uc_table(pbi_table: str, uc_tables: list[str]) -> str:
     """Maps Power BI table names (e.g. 'SalesFact') to Databricks UC table names (e.g. 'sales_fact')."""
-    if not uc_tables:
-        return _camel_to_snake(pbi_table)
-    by_exact = {t.lower(): t for t in uc_tables}
-    if pbi_table.lower() in by_exact:
-        return by_exact[pbi_table.lower()]
-    snake = _camel_to_snake(pbi_table)
-    if snake in by_exact:
-        return by_exact[snake]
-    by_norm = {_norm_key(t): t for t in uc_tables}
-    for cand in (pbi_table, f"dim_{pbi_table}", f"col_{pbi_table}"):
-        if _norm_key(cand) in by_norm:
-            return by_norm[_norm_key(cand)]
-    return snake
+    table_name, _ = match_uc_table_checked(pbi_table, uc_tables)
+    return table_name
 
 
 def _match_uc_col(pbi_col: str, uc_cols: list[tuple[str, str]] | None) -> tuple[str, str]:
-    if not uc_cols:
-        return pbi_col, "string"
-    by_exact = {c.lower(): (c, t) for c, t in uc_cols}
-    if pbi_col.lower() in by_exact:
-        return by_exact[pbi_col.lower()]
-    snake = _camel_to_snake(pbi_col)
-    if snake in by_exact:
-        return by_exact[snake]
-    by_norm = {_norm_key(c): (c, t) for c, t in uc_cols}
-    spelled_out = pbi_col.replace("%", " pct ")
-    for cand in (pbi_col, spelled_out, f"col_{pbi_col}", f"col_{spelled_out}"):
-        if _norm_key(cand) in by_norm:
-            return by_norm[_norm_key(cand)]
-    return pbi_col, "string"
+    col_name, col_type, _ = match_uc_col_checked(pbi_col, uc_cols)
+    return col_name, col_type
 
 
 def _resolve_dax_expression(
@@ -85,30 +73,8 @@ def _resolve_dax_expression(
     connected_tables: set[str] | None = None,
     depth: int = 0,
 ) -> tuple[str, str | None]:
-    """
-    Recursively expands DAX measure references (e.g. `CALCULATE([Total Units])` -> `SUM([Units])`
-    or `KPI[KPI01]` referencing `[Total Category Volume]`) and returns `(expanded_expr, inferred_fact_entity)`.
-    """
-    expr = dax_expr.strip()
-    if depth >= 4 or not expr:
-        return expr, None
-
-    # First check if a referenced measure belongs to a connected fact table (handles helper-table IF(SUM(KPI[KPI])=3, [Total Category Volume]))
-    for m_ref in re.findall(r"\[([^\]]+)\]", expr):
-        hit = measures_by_name.get(m_ref.strip().lower())
-        if hit:
-            sub_ent, sub_expr = hit
-            if not connected_tables or sub_ent in connected_tables:
-                resolved, deep_ent = _resolve_dax_expression(sub_expr, measures_by_name, connected_tables, depth + 1)
-                if re.search(r"\b(SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(", resolved, re.IGNORECASE):
-                    return resolved, (deep_ent or sub_ent)
-
-    # Direct column aggregation present
-    if re.search(r"\b(SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(", expr, re.IGNORECASE):
-        m_tbl = re.search(r"(?:SUM|AVERAGE|DISTINCTCOUNT|COUNTA?|MIN|MAX)\s*\(\s*'?([A-Za-z0-9_ ]+)'?\[", expr, re.IGNORECASE)
-        return expr, (m_tbl.group(1).strip() if m_tbl else None)
-
-    return expr, None
+    resolved, ent, _ = resolve_dax_expression(dax_expr, measures_by_name, connected_tables, depth)
+    return resolved, ent
 
 
 def _dax_to_sql_agg(
@@ -119,33 +85,14 @@ def _dax_to_sql_agg(
     connected_tables: set[str] | None = None,
 ) -> tuple[str, str]:
     """Translates DAX aggregation measures (including nested measure refs) into Databricks SQL."""
-    expanded, _ = _resolve_dax_expression(dax_expr, measures_by_name or {}, connected_tables)
-    expr = expanded.strip()
-    patterns: list[tuple[str, str]] = [
-        (r"SUM\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "SUM"),
-        (r"AVERAGE\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "AVG"),
-        (r"DISTINCTCOUNT\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "COUNT_DISTINCT"),
-        (r"COUNTA?\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "COUNT"),
-        (r"MIN\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "MIN"),
-        (r"MAX\s*\(\s*(?:'?([A-Za-z0-9_ ]+)'?)?\[([^\]]+)\]\s*\)", "MAX"),
-    ]
-    for pat, fn in patterns:
-        m = re.search(pat, expr, re.IGNORECASE)
-        if m:
-            raw_col = m.group(2).strip()
-            col_name, _ = _match_uc_col(raw_col, table_cols)
-            if fn == "COUNT_DISTINCT":
-                return f"COUNT(DISTINCT {alias}.`{col_name}`)", col_name
-            return f"{fn}({alias}.`{col_name}`)", col_name
-    # Fallback: sum first non-ID numeric measure column
-    if table_cols:
-        num = next(
-            (c for c, t in table_cols if t in ("double", "integer") and not c.lower().endswith(("id", "key", "zip", "year"))),
-            None,
-        ) or next((c for c, t in table_cols if t in ("double", "integer")), None)
-        if num:
-            return f"SUM({alias}.`{num}`)", num
-    return "COUNT(*)", "row_count"
+    sql_agg, col_name, _ = dax_to_sql_agg_checked(
+        dax_expr,
+        alias,
+        table_cols,
+        measures_by_name,
+        connected_tables,
+    )
+    return sql_agg, col_name
 
 
 def _table_column_spec(col_name: str, order: int, col_type: str = "string") -> dict[str, Any]:
@@ -243,22 +190,17 @@ def _extract_select_fields(
 
 def _parse_literal(raw_val: str) -> str | None:
     """Converts a Power BI filter Literal (e.g. \"1L\", \"'Moderation'\", \"true\") into a SQL literal."""
-    s = str(raw_val or "").strip()
-    if not s:
-        return None
-    if s.startswith("'") and s.endswith("'"):
-        inner = s[1:-1].replace("'", "''")
-        return f"'{inner}'"
-    if re.match(r"^-?\d+[LDMldm]?$", s):
-        return re.sub(r"[LDMldm]$", "", s)
-    if re.match(r"^-?\d+\.\d+[DMdm]?$", s):
-        return re.sub(r"[DMdm]$", "", s)
-    if s.lower() in ("true", "false"):
-        return s.lower()
-    return None
+    val, _ = parse_literal_checked(raw_val)
+    return val
 
 
-def _extract_visual_filters(vc: dict[str, Any]) -> list[tuple[str, str, str, list[str]]]:
+def _extract_visual_filters(
+    vc: dict[str, Any],
+    *,
+    drop_ledger: list[DropRecord] | None = None,
+    page_name: str = "",
+    visual_title: str = "",
+) -> list[tuple[str, str, str, list[str]]]:
     """
     Parses simple visual-level Power BI filters (`In` / `Comparison =`) into
     `[(entity, column, op, [sql_literals...]), ...]`.
@@ -270,6 +212,8 @@ def _extract_visual_filters(vc: dict[str, Any]) -> list[tuple[str, str, str, lis
     try:
         flist = json.loads(raw_filters) if isinstance(raw_filters, str) else raw_filters
     except Exception:
+        if drop_ledger is not None:
+            drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason="filter_json_invalid"))
         return out
     if not isinstance(flist, list):
         return out
@@ -295,23 +239,29 @@ def _extract_visual_filters(vc: dict[str, Any]) -> list[tuple[str, str, str, lis
                 for vrow in vals:
                     if isinstance(vrow, list) and vrow:
                         lit = (vrow[0] or {}).get("Literal", {}).get("Value")
-                        parsed = _parse_literal(str(lit or ""))
+                        parsed, err = parse_literal_checked(str(lit or ""))
                         if parsed is not None:
                             sql_vals.append(parsed)
+                        elif drop_ledger is not None and err:
+                            drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"{err}:{ent}.{prop}"))
                 if ent and prop and sql_vals:
                     out.append((ent, prop, "IN", sql_vals))
             elif "Comparison" in cond:
                 cmp = cond["Comparison"]
                 if int(cmp.get("ComparisonKind", -1)) != 0:  # 0 == Equals
+                    if drop_ledger is not None:
+                        drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason="filter_comparison_kind_unsupported"))
                     continue
                 col_node = (cmp.get("Left") or {}).get("Column") or {}
                 src = (((col_node.get("Expression") or {}).get("SourceRef") or {}).get("Source")) or ""
                 ent = f_from.get(src, "")
                 prop = str(col_node.get("Property") or "")
                 lit = (cmp.get("Right") or {}).get("Literal", {}).get("Value")
-                parsed = _parse_literal(str(lit or ""))
-                if ent and prop and parsed is not None:
+                parsed, err = parse_literal_checked(str(lit or ""))
+                if parsed is not None and ent and prop:
                     out.append((ent, prop, "=", [parsed]))
+                elif drop_ledger is not None and err:
+                    drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"{err}:{ent}.{prop}"))
     return out
 
 
@@ -323,18 +273,34 @@ def _build_join_sql(
     schema: str,
     uc_tables: list[str],
     table_columns_map: dict[str, list[tuple[str, str]]],
+    *,
+    drop_ledger: list[DropRecord] | None = None,
+    page_name: str = "",
+    visual_title: str = "",
 ) -> tuple[str, dict[str, str]]:
     """
     Builds a FROM + multi-hop LEFT JOIN SQL clause using BFS shortest-path traversal over
-    DataModelSchema relationships (handles snowflake schemas like SalesFact -> Product -> Category).
+    active, non-M2M DataModelSchema relationships (handles snowflake schemas like SalesFact -> Product -> Category).
     """
     aliases: dict[str, str] = {base_entity: "t0"}
-    base_uc = _match_uc_table(base_entity, uc_tables)
+    base_uc, base_matched = match_uc_table_checked(base_entity, uc_tables)
+    if drop_ledger is not None and uc_tables and not base_matched:
+        drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"table_not_found:{base_entity}"))
     sql_parts = [f"FROM `{catalog}`.`{schema}`.`{base_uc}` AS t0"]
 
-    # Build undirected adjacency list over active relationships
+    # Build undirected adjacency list over active, non-many-to-many relationships
     adj: dict[str, list[tuple[str, str, str]]] = {}
-    for r in relationships:
+    for r in filter_active_relationships(relationships):
+        if is_many_to_many_relationship(r):
+            if drop_ledger is not None:
+                drop_ledger.append(
+                    DropRecord(
+                        page=page_name,
+                        visual=visual_title,
+                        reason=f"many_to_many_relationship_refused:{r.get('fromTable')}->{r.get('toTable')}",
+                    )
+                )
+            continue
         ft = str(r.get("fromTable") or "")
         fc = str(r.get("fromColumn") or "")
         tt = str(r.get("toTable") or "")
@@ -367,16 +333,27 @@ def _build_join_sql(
             continue
         path = _find_path(ent)
         if not path:
+            if drop_ledger is not None:
+                drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"relationship_path_not_found:{base_entity}->{ent}"))
             continue
         for parent_ent, parent_col, nxt_ent, nxt_col in path:
             if nxt_ent in aliases:
                 continue
             al = f"t{len(aliases)}"
             aliases[nxt_ent] = al
-            nxt_uc = _match_uc_table(nxt_ent, uc_tables)
-            parent_uc = _match_uc_table(parent_ent, uc_tables)
-            left_c, _ = _match_uc_col(nxt_col, table_columns_map.get(nxt_uc))
-            right_c, _ = _match_uc_col(parent_col, table_columns_map.get(parent_uc))
+            nxt_uc, nxt_t_ok = match_uc_table_checked(nxt_ent, uc_tables)
+            parent_uc, parent_t_ok = match_uc_table_checked(parent_ent, uc_tables)
+            left_c, _, left_ok = match_uc_col_checked(nxt_col, table_columns_map.get(nxt_uc))
+            right_c, _, right_ok = match_uc_col_checked(parent_col, table_columns_map.get(parent_uc))
+            if drop_ledger is not None:
+                if uc_tables and not nxt_t_ok:
+                    drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"table_not_found:{nxt_ent}"))
+                if uc_tables and not parent_t_ok:
+                    drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"table_not_found:{parent_ent}"))
+                if table_columns_map.get(nxt_uc) and not left_ok:
+                    drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"column_not_found:{nxt_ent}.{nxt_col}"))
+                if table_columns_map.get(parent_uc) and not right_ok:
+                    drop_ledger.append(DropRecord(page=page_name, visual=visual_title, reason=f"column_not_found:{parent_ent}.{parent_col}"))
             sql_parts.append(
                 f"LEFT JOIN `{catalog}`.`{schema}`.`{nxt_uc}` AS {al} "
                 f"ON {al}.`{left_c}` = {aliases[parent_ent]}.`{right_c}`"
@@ -432,7 +409,7 @@ def card_measures_by_title(pbit_path: str | Path) -> dict[str, str]:
     return titles
 
 
-def build_lvdash_from_pbit(
+def compile_lvdash_from_pbit(
     pbit_path: str | Path,
     display_name: str,
     target_catalog: str,
@@ -442,12 +419,13 @@ def build_lvdash_from_pbit(
     table_columns_map: dict[str, list[tuple[str, str]]] | None = None,
     schema_permission_warning: str = "",
     metric_view: MetricViewSpec | None = None,
-) -> str:
+) -> tuple[str, list[dict[str, str]]]:
     """
-    Compiles a full Databricks Lakeview AI/BI Dashboard (.lvdash.json) from a Power BI .pbit file,
-    skipping hidden bookmark layers, preserving Power BI page layout, multi-hop snowflake joins,
-    visual filters, chart types, and Power BI theme colors.
+    Compiles a full Databricks Lakeview AI/BI Dashboard (.lvdash.json) from a Power BI .pbit file
+    and returns `(json_str, drop_ledger)` where `drop_ledger` records every dropped, skipped,
+    truncated, or failed visual/filter/DAX/join item instead of failing silently.
     """
+    drop_ledger: list[DropRecord] = []
     uc_tables = available_uc_tables or []
     cols_map: dict[str, list[tuple[str, str]]] = dict(table_columns_map or {})
     if uc_tables and primary_table_columns and uc_tables[0] not in cols_map:
@@ -464,15 +442,18 @@ def build_lvdash_from_pbit(
     if p.exists():
         try:
             with zipfile.ZipFile(p, "r") as zf:
+                model_node: dict[str, Any] = {}
                 if "DataModelSchema" in zf.namelist():
-                    schema_doc = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                    schema_doc = json.loads(zf.read("DataModelSchema").decode("utf-16-le", errors="strict").lstrip("\ufeff"))
                     model_node = schema_doc.get("model") or {}
-                    relationships = [
-                        r
-                        for r in (model_node.get("relationships") or [])
-                        if not str(r.get("toTable", "")).startswith("LocalDateTable_")
-                        and str(r.get("toTable", "")) != "dim_date"
-                    ]
+                else:
+                    pbix_model = read_pbix_model(p)
+                    if pbix_model is None:
+                        drop_ledger.append(DropRecord(page="*", visual="*", reason="semantic_model_not_readable"))
+                    else:
+                        model_node = pbix_model
+                if model_node:
+                    relationships = filter_active_relationships(model_node.get("relationships") or [])
                     max_measures = -1
                     for tbl in model_node.get("tables") or []:
                         tname = str(tbl.get("name") or "")
@@ -501,12 +482,12 @@ def build_lvdash_from_pbit(
                                 measures_dax[(tname, mname)] = mexpr
                                 measures_by_name[mname.strip().lower()] = (tname, mexpr)
                 if "Report/Layout" in zf.namelist():
-                    layout_doc = json.loads(zf.read("Report/Layout").decode("utf-16-le", errors="ignore").lstrip("\ufeff"))
+                    layout_doc = json.loads(zf.read("Report/Layout").decode("utf-16-le", errors="strict").lstrip("\ufeff"))
                     pbi_sections = [
                         sec for _, sec in sorted(enumerate(layout_doc.get("sections") or []), key=lambda pair: page_order_key(pair[1], pair[0]))
                     ]
-        except Exception:
-            pass
+        except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(f"Failed to parse Power BI template '{p}': {exc}") from exc
 
     datasets: list[dict[str, Any]] = []
     pages_spec: list[dict[str, Any]] = []
@@ -552,6 +533,16 @@ def build_lvdash_from_pbit(
     color_palette = list(visual_spec.get("color_palette") or [])
     slicer_candidates: list[tuple[str, str]] = []  # [(entity, col_name), ...]
     dataset_fields_map: dict[str, set[str]] = {}  # {ds_id: {field_id, ...}}
+
+    if len(pbi_sections) > 6:
+        for extra_sec in pbi_sections[6:]:
+            drop_ledger.append(
+                DropRecord(
+                    page=str(extra_sec.get("displayName") or "Unknown"),
+                    visual="*",
+                    reason="pages_truncated_cap_6",
+                )
+            )
 
     for s_idx, sec in enumerate(pbi_sections[:6]):
         sec_title = str(sec.get("displayName") or f"Page {s_idx + 1}")
@@ -606,6 +597,14 @@ def build_lvdash_from_pbit(
                 charts.append((vc, sv))
             elif vt in SUPPORTED_TABLE:
                 tables_v.append((vc, sv))
+            elif vt and vt not in ("textbox", "image", "basicShape", "actionButton", "shape"):
+                drop_ledger.append(
+                    DropRecord(
+                        page=sec_title,
+                        visual=_extract_visual_title(sv, vt),
+                        reason=f"unsupported_visual_type:{vt}",
+                    )
+                )
 
         # Sort visuals in natural Power BI visual reading order: top-to-bottom (row band), left-to-right
         cards.sort(key=lambda pair: (round(float(pair[0].get("y") or 0) / 40.0), float(pair[0].get("x") or 0)))
@@ -617,10 +616,17 @@ def build_lvdash_from_pbit(
         # Helper to compile one visual into a Dataset + Lakeview Widget
         def compile_visual(vc: dict[str, Any], sv: dict[str, Any], v_idx: int) -> tuple[dict[str, Any], dict[str, Any]] | None:
             vt = str(sv.get("visualType") or "")
+            v_title_hint = _extract_visual_title(sv, vt or f"visual_{v_idx}")
             _, cols, meas = _extract_select_fields(sv)
-            v_filters = _extract_visual_filters(vc)
+            v_filters = _extract_visual_filters(
+                vc,
+                drop_ledger=drop_ledger,
+                page_name=sec_title,
+                visual_title=v_title_hint,
+            )
             entities = [e for _, e, _ in meas] + [e for _, e, _ in cols]
             if not entities:
+                drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason="visual_no_entities"))
                 return None
 
             # If a KPI card references a disconnected helper table (e.g. KPI[KPI01]), resolve its underlying fact table!
@@ -653,7 +659,16 @@ def build_lvdash_from_pbit(
             all_needed = [resolved_measure_ent] + entities + filter_entities
 
             from_sql, aliases = _build_join_sql(
-                base_entity, all_needed, relationships, target_catalog, target_schema, uc_tables, cols_map
+                base_entity,
+                all_needed,
+                relationships,
+                target_catalog,
+                target_schema,
+                uc_tables,
+                cols_map,
+                drop_ledger=drop_ledger,
+                page_name=sec_title,
+                visual_title=v_title_hint,
             )
             base_al = aliases[base_entity]
 
@@ -724,8 +739,11 @@ def build_lvdash_from_pbit(
                         target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                         m_al = aliases.get(target_m_ent, base_al)
                         m_uc = _match_uc_table(target_m_ent, uc_tables)
-                        sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                        sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
                         title = _extract_visual_title(sv, m_name)
+                        if dax_err:
+                            drop_ledger.append(DropRecord(page=sec_title, visual=title, reason=dax_err))
+                            title = f"{title} [{dax_err}]"
                 else:
                     c_ent, c_col = cols[0][1], cols[0][2]
                     c_al = aliases.get(c_ent, base_al)
@@ -802,11 +820,14 @@ def build_lvdash_from_pbit(
                         base_uc = _match_uc_table(base_entity, uc_tables)
                         dim_col = next((c for c, t in cols_map.get(base_uc, []) if t == "string"), "")
                 if not dim_col:
+                    drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason="chart_no_dimension_column"))
                     return None
 
                 dim_al = aliases[dim_ent]
                 dim_uc = _match_uc_table(dim_ent, uc_tables)
-                uc_dim_col, _ = _match_uc_col(dim_col, cols_map.get(dim_uc))
+                uc_dim_col, _, dim_col_ok = match_uc_col_checked(dim_col, cols_map.get(dim_uc))
+                if cols_map.get(dim_uc) and not dim_col_ok:
+                    drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=f"column_not_found:{dim_ent}.{dim_col}"))
 
                 # Choose Y measure
                 mv_m_chart: str | None = None
@@ -817,7 +838,9 @@ def build_lvdash_from_pbit(
                     target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                     m_al = aliases.get(target_m_ent, base_al)
                     m_uc = _match_uc_table(target_m_ent, uc_tables)
-                    sql_agg, _ = _dax_to_sql_agg(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    sql_agg, _, dax_err = dax_to_sql_agg_checked(dax, m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
+                    if dax_err and not mv_m_chart:
+                        drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=dax_err))
                     y_label = m_name
                 else:
                     sql_agg = "COUNT(*)"
@@ -861,6 +884,7 @@ def build_lvdash_from_pbit(
                 )
                 is_month_dim = month_no_col is not None and any(tok in uc_dim_col.lower() for tok in ("month", "quarter"))
                 row_limit = 15 if vt in SUPPORTED_BAR_HORIZ else 60 if series_field else 25
+                drop_ledger.append(DropRecord(page=sec_title, visual=title, reason=f"chart_rows_capped_{row_limit}"))
 
                 # Prefer querying the governed Unity Catalog Metric View when dimensions, measure & filters are covered
                 mv_x_dim = _mv_dim(dim_ent, dim_col, uc_dim_col)
@@ -1021,11 +1045,15 @@ def build_lvdash_from_pbit(
                 out_cols: list[tuple[str, str]] = []
                 seen_names: set[str] = set()
 
+                if len(cols) > 4:
+                    drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason="table_columns_truncated_cap_4"))
                 for _, c_ent, c_col in cols[:4]:
                     if c_ent not in aliases:
                         continue
                     c_uc = _match_uc_table(c_ent, uc_tables)
-                    uc_c, c_t = _match_uc_col(c_col, cols_map.get(c_uc))
+                    uc_c, c_t, c_ok = match_uc_col_checked(c_col, cols_map.get(c_uc))
+                    if cols_map.get(c_uc) and not c_ok:
+                        drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=f"column_not_found:{c_ent}.{c_col}"))
                     f_id = _safe_id(uc_c, "col")
                     if f_id in seen_names:
                         continue
@@ -1040,11 +1068,15 @@ def build_lvdash_from_pbit(
                             mv_table_ok = False
 
                 group_count = len(select_exprs)
+                if len(meas) > 3:
+                    drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason="table_measures_truncated_cap_3"))
                 for _, m_ent, m_name in meas[:3]:
                     target_m_ent = resolved_measure_ent if resolved_measure_ent in aliases else m_ent
                     m_al = aliases.get(target_m_ent, base_al)
                     m_uc = _match_uc_table(target_m_ent, uc_tables)
-                    sql_agg, _ = _dax_to_sql_agg(measures_dax.get((m_ent, m_name), ""), m_al, cols_map.get(m_uc), measures_by_name, connected_tables)
+                    sql_agg, _, dax_err = dax_to_sql_agg_checked(measures_dax.get((m_ent, m_name), ""), m_al, cols_map.get(m_uc), measures_by_name, connected_tables, measure_name=m_name)
+                    if dax_err:
+                        drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=dax_err))
                     f_id = _safe_id(m_name, "metric")
                     if f_id in seen_names:
                         continue
@@ -1059,9 +1091,11 @@ def build_lvdash_from_pbit(
                             mv_table_ok = False
 
                 if not select_exprs:
+                    drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason="table_no_select_expressions"))
                     return None
 
                 title = _extract_visual_title(sv, f"{sec_title} — Breakdown Table")
+                drop_ledger.append(DropRecord(page=sec_title, visual=title, reason="table_rows_capped_200"))
                 group_clause = f"\nGROUP BY {', '.join(str(i + 1) for i in range(group_count))}" if group_count > 0 and meas else ""
                 if mv_table_ok and metric_view is not None and mv_select_exprs:
                     mv_w_sql = f"\nWHERE {' AND '.join(mv_where_clauses)}" if mv_where_clauses else ""
@@ -1101,9 +1135,13 @@ def build_lvdash_from_pbit(
                 }
                 return ds, widget
 
+            drop_ledger.append(DropRecord(page=sec_title, visual=v_title_hint, reason=f"unhandled_visual_type:{vt}"))
             return None
 
         # Place KPI cards across top row (up to 6 cards; 1-3 cards get width 2, 4-6 cards fit cleanly)
+        if len(cards) > 6:
+            for _, sv_drop in cards[6:]:
+                drop_ledger.append(DropRecord(page=sec_title, visual=_extract_visual_title(sv_drop, "card"), reason="cards_truncated_cap_6"))
         compiled_cards: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for idx, (vc, sv) in enumerate(cards[:6]):
             res = compile_visual(vc, sv, idx)
@@ -1127,6 +1165,9 @@ def build_lvdash_from_pbit(
             cursor_y += 3
 
         # Group charts into horizontal rows based on Power BI's actual Y position (preserving side-by-side & full-width charts!)
+        if len(charts) > 8:
+            for _, sv_drop in charts[8:]:
+                drop_ledger.append(DropRecord(page=sec_title, visual=_extract_visual_title(sv_drop, "chart"), reason="charts_truncated_cap_8"))
         chart_rows: list[list[tuple[dict[str, Any], dict[str, Any]]]] = []
         for pair in charts[:8]:
             vc_y = float(pair[0].get("y") or 0)
@@ -1167,6 +1208,9 @@ def build_lvdash_from_pbit(
             cursor_y += 6
 
         # Place Tables full-width (width 6, height 6)
+        if len(tables_v) > 2:
+            for _, sv_drop in tables_v[2:]:
+                drop_ledger.append(DropRecord(page=sec_title, visual=_extract_visual_title(sv_drop, "table"), reason="tables_truncated_cap_2"))
         for idx, (vc, sv) in enumerate(tables_v[:2]):
             compiled = compile_visual(vc, sv, 200 + idx)
             if not compiled:
@@ -1198,6 +1242,9 @@ def build_lvdash_from_pbit(
 
     # Compile Power BI slicers into native Lakeview Global Filter widgets (when matching compiled dataset fields)
     filter_layout: list[dict[str, Any]] = []
+    if len(slicer_candidates) > 6:
+        for s_ent, s_col in slicer_candidates[6:]:
+            drop_ledger.append(DropRecord(page="Global Filters", visual=f"{s_ent}.{s_col}", reason="slicers_truncated_cap_6"))
     for f_idx, (s_ent, s_col) in enumerate(slicer_candidates[:6]):
         s_uc = _match_uc_table(s_ent, uc_tables)
         uc_sc, _ = _match_uc_col(s_col, cols_map.get(s_uc))
@@ -1205,6 +1252,8 @@ def build_lvdash_from_pbit(
         matched_ds = [d_id for d_id, flds in dataset_fields_map.items() if field_id in flds]
         if not matched_ds:
             continue
+        if len(matched_ds) > 6:
+            drop_ledger.append(DropRecord(page="Global Filters", visual=uc_sc, reason="filter_datasets_truncated_cap_6"))
         f_queries = []
         f_encodings = []
         for q_i, d_id in enumerate(matched_ds[:6]):
@@ -1247,10 +1296,41 @@ def build_lvdash_from_pbit(
 
     dashboard_doc: dict[str, Any] = {"datasets": datasets, "pages": pages_spec}
     if color_palette:
+        if len(color_palette) > 10:
+            drop_ledger.append(DropRecord(page="Theme", visual="visualizationColors", reason="color_palette_truncated_cap_10"))
         dashboard_doc["uiSettings"] = {
             "theme": {
                 "visualizationColors": color_palette[:10],
                 "widgetHeaderAlignment": "LEFT",
             }
         }
-    return json.dumps(dashboard_doc, indent=2)
+    return json.dumps(dashboard_doc, indent=2), [d.to_dict() for d in drop_ledger]
+
+
+def build_lvdash_from_pbit(
+    pbit_path: str | Path,
+    display_name: str,
+    target_catalog: str,
+    target_schema: str,
+    available_uc_tables: list[str] | None = None,
+    primary_table_columns: list[tuple[str, str]] | None = None,
+    table_columns_map: dict[str, list[tuple[str, str]]] | None = None,
+    schema_permission_warning: str = "",
+    metric_view: MetricViewSpec | None = None,
+) -> str:
+    """
+    Compiles a full Databricks Lakeview AI/BI Dashboard (.lvdash.json) from a Power BI .pbit file,
+    returning the serialized JSON string.
+    """
+    lvdash_json, _ = compile_lvdash_from_pbit(
+        pbit_path=pbit_path,
+        display_name=display_name,
+        target_catalog=target_catalog,
+        target_schema=target_schema,
+        available_uc_tables=available_uc_tables,
+        primary_table_columns=primary_table_columns,
+        table_columns_map=table_columns_map,
+        schema_permission_warning=schema_permission_warning,
+        metric_view=metric_view,
+    )
+    return lvdash_json

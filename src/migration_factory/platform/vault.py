@@ -6,11 +6,14 @@ Never stores credentials in plaintext DB columns or mutates os.environ.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Mapping
 
 from cryptography.fernet import Fernet
+
+logger = logging.getLogger(__name__)
 
 
 class VaultDecryptionError(RuntimeError):
@@ -36,8 +39,8 @@ class SecretVault:
         key_file.write_bytes(key_bytes)
         try:
             key_file.chmod(0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Could not restrict permissions on vault key file %s: %s", key_file, exc)
         return key_bytes
 
     def encrypt_dict(self, secrets: Mapping[str, Any]) -> str:
